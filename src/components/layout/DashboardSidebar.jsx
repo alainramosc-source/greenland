@@ -112,6 +112,7 @@ const DashboardSidebar = ({ isOpen, onClose, userRole, actualRole, subRole }) =>
     { name: 'Cobertura', href: '/dashboard/cobertura', icon: ShieldCheck, roles: ['super_admin'] },
     { name: 'Planeación de Demanda', href: '/dashboard/planeacion-demanda', icon: TrendingUp, roles: ['super_admin'] },
     { name: 'Compras', href: '/dashboard/cobertura/historial', icon: FileSpreadsheet, roles: ['super_admin'] },
+    { name: 'Comercio Exterior', href: '/dashboard/comercio-exterior', icon: Globe, roles: ['super_admin', 'accountant'] },
     { name: 'Recycling', href: '/dashboard/recycling', icon: Recycle, roles: ['super_admin', 'warehouse_admin'] },
     { name: 'Recepciones', href: '/dashboard/recepciones', icon: Container, roles: ['super_admin'] },
     { name: 'Cotizaciones', href: '/dashboard/cotizaciones', icon: FileText, roles: ['super_admin'] },

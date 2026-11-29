@@ -3,8 +3,12 @@ import { createClient } from '@/utils/supabase/client';
 import { useEffect, useState, useMemo } from 'react';
 import {
   Package, Plus, Search, Loader2, X, Save, Edit3, CheckCircle,
-  AlertTriangle, Grid, List, Factory, DollarSign, Settings
+  AlertTriangle, Grid, List, Factory, DollarSign, Settings, Globe, ShieldCheck
 } from 'lucide-react';
+import {
+  extractProductCustoms,
+  buildDescriptionWithCustoms,
+} from '@/lib/comercio-exterior/product-customs.mjs';
 
 export default function ProductCatalogPage() {
   const supabase = createClient();
@@ -20,7 +24,8 @@ export default function ProductCatalogPage() {
   const [viewMode, setViewMode] = useState('table'); // 'table' | 'grid'
   const [form, setForm] = useState({
     sku: '', name: '', category: '', container_capacity: 0, weight_kg: 0, is_active: true, description: '',
-    manufacturer_id: '', supplier_sku: '', unit_price_usd: ''
+    manufacturer_id: '', supplier_sku: '', unit_price_usd: '',
+    origin_type: 'import', tariff_fraction: '', igi_rate: '', unit_cbm: ''
   });
   // Manufacturer config modal
   const [showMfgModal, setShowMfgModal] = useState(false);
@@ -49,13 +54,15 @@ export default function ProductCatalogPage() {
 
   const resetForm = () => setForm({
     sku: '', name: '', category: '', container_capacity: 0, weight_kg: 0, is_active: true, description: '',
-    manufacturer_id: '', supplier_sku: '', unit_price_usd: ''
+    manufacturer_id: '', supplier_sku: '', unit_price_usd: '',
+    origin_type: 'import', tariff_fraction: '', igi_rate: '', unit_cbm: ''
   });
 
   const openCreate = () => { resetForm(); setEditingId(null); setShowModal(true); };
 
   const openEdit = (prod) => {
     const mapping = skuMappings.find(m => m.product_id === prod.id);
+    const customs = extractProductCustoms(prod);
     setForm({
       sku: prod.sku || '',
       name: prod.name || '',
@@ -63,10 +70,14 @@ export default function ProductCatalogPage() {
       container_capacity: prod.container_capacity || 0,
       weight_kg: prod.weight_kg ?? 0,
       is_active: prod.is_active !== false,
-      description: prod.description || '',
+      description: customs.cleanDescription || '',
       manufacturer_id: mapping?.supplier_id || '',
       supplier_sku: mapping?.supplier_sku || '',
       unit_price_usd: mapping?.unit_price_usd || '',
+      origin_type: customs.origin_type,
+      tariff_fraction: customs.tariff_fraction,
+      igi_rate: customs.igi_rate,
+      unit_cbm: customs.unit_cbm,
     });
     setEditingId(prod.id);
     setShowModal(true);
@@ -76,6 +87,16 @@ export default function ProductCatalogPage() {
     if (!form.sku.trim() || !form.name.trim()) {
       alert('SKU y nombre son obligatorios.');
       return;
+    }
+    if (form.origin_type === 'import') {
+      if (!String(form.tariff_fraction || '').trim()) {
+        alert('Para productos de Importación, la Fracción Arancelaria es obligatoria (punto duro de Glosa).');
+        return;
+      }
+      if (form.igi_rate === '' || form.igi_rate == null || !Number.isFinite(Number(form.igi_rate)) || Number(form.igi_rate) < 0) {
+        alert('Para productos de Importación, el % de IGI es obligatorio (ej. 25, 15, 0).');
+        return;
+      }
     }
     setSaving(true);
     const catMap = {
@@ -91,7 +112,14 @@ export default function ProductCatalogPage() {
       Deco: '288e382e-eaaa-4675-b96f-d576d59e1337',
     };
     const catTrim = form.category.trim();
-    const payload = {
+    const serializedDesc = buildDescriptionWithCustoms(form.description, {
+      origin_type: form.origin_type,
+      tariff_fraction: form.tariff_fraction,
+      igi_rate: form.igi_rate,
+      unit_cbm: form.unit_cbm,
+    });
+
+    const basePayload = {
       sku: form.sku.trim().toUpperCase(),
       name: form.name.trim(),
       category: catTrim || null,
@@ -99,15 +127,30 @@ export default function ProductCatalogPage() {
       container_capacity: parseInt(form.container_capacity) || 0,
       weight_kg: parseFloat(form.weight_kg) || 0,
       is_active: form.is_active,
+      description: serializedDesc,
+    };
+
+    const extendedPayload = {
+      ...basePayload,
+      origin_type: form.origin_type,
+      tariff_fraction: form.origin_type === 'import' ? form.tariff_fraction.trim() : null,
+      igi_rate: form.origin_type === 'import' ? parseFloat(form.igi_rate) : null,
+      unit_cbm: form.unit_cbm !== '' && Number(form.unit_cbm) > 0 ? parseFloat(form.unit_cbm) : null,
     };
 
     let error, productId = editingId;
     if (editingId) {
-      ({ error } = await supabase.from('products').update(payload).eq('id', editingId));
+      ({ error } = await supabase.from('products').update(extendedPayload).eq('id', editingId));
+      if (error && error.message && error.message.includes('column')) {
+        ({ error } = await supabase.from('products').update(basePayload).eq('id', editingId));
+      }
     } else {
-      const { data: newProd, error: insertErr } = await supabase.from('products').insert(payload).select('id').single();
-      error = insertErr;
-      if (newProd) productId = newProd.id;
+      let res = await supabase.from('products').insert(extendedPayload).select('id').single();
+      if (res.error && res.error.message && res.error.message.includes('column')) {
+        res = await supabase.from('products').insert(basePayload).select('id').single();
+      }
+      error = res.error;
+      if (res.data) productId = res.data.id;
     }
     if (error) {
       if (error.message.includes('duplicate')) alert('Ya existe un producto con ese SKU');
@@ -269,6 +312,9 @@ export default function ProductCatalogPage() {
                 <th className="px-5 py-3.5 text-[10px] font-black text-slate-500 uppercase tracking-wider w-24">SKU</th>
                 <th className="px-5 py-3.5 text-[10px] font-black text-slate-500 uppercase tracking-wider">Nombre</th>
                 <th className="px-5 py-3.5 text-[10px] font-black text-slate-500 uppercase tracking-wider">Categoría</th>
+                <th className="px-5 py-3.5 text-[10px] font-black text-slate-500 uppercase tracking-wider text-center">Origen / Aduana</th>
+                <th className="px-5 py-3.5 text-[10px] font-black text-slate-500 uppercase tracking-wider">Fracción Arancelaria</th>
+                <th className="px-5 py-3.5 text-[10px] font-black text-slate-500 uppercase tracking-wider text-center">IGI %</th>
                 <th className="px-5 py-3.5 text-[10px] font-black text-slate-500 uppercase tracking-wider">Fabricante</th>
                 <th className="px-5 py-3.5 text-[10px] font-black text-slate-500 uppercase tracking-wider text-right">Precio FOB</th>
                 <th className="px-5 py-3.5 text-[10px] font-black text-slate-500 uppercase tracking-wider text-center">Cap. Contenedor</th>
@@ -280,12 +326,15 @@ export default function ProductCatalogPage() {
             <tbody className="divide-y divide-slate-100">
               {filtered.length === 0 ? (
                 <tr>
-                  <td colSpan={7} className="px-6 py-12 text-center text-slate-400 font-medium">
+                  <td colSpan={12} className="px-6 py-12 text-center text-slate-400 font-medium">
                     {search ? 'No se encontraron productos' : 'No hay productos registrados'}
                   </td>
                 </tr>
               ) : filtered.map(prod => {
                 const mfg = getMfgForProduct(prod.id);
+                const customs = extractProductCustoms(prod);
+                const isNational = customs.origin_type === 'national';
+                const missingCustoms = !isNational && (!customs.tariff_fraction || customs.igi_rate === '');
                 return (
                   <tr key={prod.id} className={`hover:bg-slate-50/50 transition-colors ${!prod.is_active ? 'opacity-50' : ''}`} style={{cursor:'default'}}>
                     <td className="px-5 py-3 font-mono text-sm font-black text-[#6a9a04]">{prod.sku}</td>
@@ -296,6 +345,45 @@ export default function ProductCatalogPage() {
                           {prod.category}
                         </span>
                       ) : <span className="text-xs text-slate-300">—</span>}
+                    </td>
+                    <td className="px-5 py-3 text-center">
+                      {isNational ? (
+                        <span className="inline-flex items-center gap-1 text-[10px] font-bold px-2 py-0.5 rounded-full bg-slate-100 text-slate-600">
+                          Nacional
+                        </span>
+                      ) : (
+                        <span className="inline-flex items-center gap-1 text-[10px] font-bold px-2 py-0.5 rounded-full bg-violet-50 text-violet-700 border border-violet-200/70">
+                          <Globe size={10} /> Importación
+                        </span>
+                      )}
+                    </td>
+                    <td className="px-5 py-3">
+                      {isNational ? (
+                        <span className="text-[11px] text-slate-400 italic">No aplica</span>
+                      ) : customs.tariff_fraction ? (
+                        <span className="font-mono text-xs font-bold text-slate-800 bg-slate-100 px-2 py-0.5 rounded">
+                          {customs.tariff_fraction}
+                        </span>
+                      ) : (
+                        <button
+                          onClick={() => openEdit(prod)}
+                          className="inline-flex items-center gap-1 text-[10px] font-bold px-2 py-0.5 rounded bg-amber-50 text-amber-700 border border-amber-200 cursor-pointer hover:bg-amber-100"
+                          title="Haz clic para capturar Fracción Arancelaria e IGI"
+                        >
+                          <AlertTriangle size={10} /> Capturar fracción
+                        </button>
+                      )}
+                    </td>
+                    <td className="px-5 py-3 text-center">
+                      {isNational ? (
+                        <span className="text-[11px] text-slate-400">—</span>
+                      ) : customs.igi_rate !== '' ? (
+                        <span className="font-mono text-xs font-black text-violet-800 bg-violet-50 px-2 py-0.5 rounded">
+                          {customs.igi_rate}%
+                        </span>
+                      ) : (
+                        <span className="text-[10px] font-bold text-amber-600">Pendiente</span>
+                      )}
                     </td>
                     <td className="px-5 py-3">
                       {mfg ? (
@@ -445,6 +533,102 @@ export default function ProductCatalogPage() {
                     <p className="text-[10px] text-slate-400 mt-1">Precio unitario para Órdenes de Compra</p>
                   </div>
                 ) : <div />}
+              </div>
+
+              {/* Origen y Clasificación Arancelaria (Comercio Exterior / Glosa) */}
+              <div className="rounded-2xl border border-violet-200/80 bg-violet-50/40 p-4 space-y-3">
+                <div className="flex items-center justify-between gap-2">
+                  <div>
+                    <span className="text-[10px] font-black uppercase tracking-wider text-violet-700 flex items-center gap-1">
+                      <Globe size={12} /> Comercio Exterior y Glosa Aduanal
+                    </span>
+                    <p className="text-[11px] text-slate-500 m-0 mt-0.5">
+                      Define si el SKU es de importación (exige Fracción Arancelaria e IGI) o compra nacional
+                    </p>
+                  </div>
+                  <div className="inline-flex rounded-xl bg-white p-1 border border-slate-200 shadow-sm">
+                    <button
+                      type="button"
+                      onClick={() => setForm(f => ({ ...f, origin_type: 'import' }))}
+                      className={`px-3 py-1 rounded-lg text-xs font-bold cursor-pointer border-none transition-all ${
+                        form.origin_type === 'import'
+                          ? 'bg-violet-700 text-white shadow-sm'
+                          : 'bg-transparent text-slate-600 hover:text-slate-900'
+                      }`}
+                    >
+                      Importación
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setForm(f => ({ ...f, origin_type: 'national' }))}
+                      className={`px-3 py-1 rounded-lg text-xs font-bold cursor-pointer border-none transition-all ${
+                        form.origin_type === 'national'
+                          ? 'bg-slate-800 text-white shadow-sm'
+                          : 'bg-transparent text-slate-600 hover:text-slate-900'
+                      }`}
+                    >
+                      Nacional
+                    </button>
+                  </div>
+                </div>
+
+                {form.origin_type === 'import' ? (
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-1">
+                    <div className="sm:col-span-1">
+                      <label className="block text-[11px] font-bold text-violet-900 uppercase tracking-wider mb-1">
+                        Fracción Arancelaria *
+                      </label>
+                      <input
+                        type="text"
+                        value={form.tariff_fraction}
+                        onChange={e => setForm(f => ({ ...f, tariff_fraction: e.target.value }))}
+                        placeholder="Ej. 9403.70.03"
+                        className="w-full px-3 py-2 bg-white border border-violet-300 rounded-xl text-xs text-slate-900 outline-none focus:ring-2 focus:ring-violet-500/30 font-mono font-bold"
+                      />
+                      <p className="text-[10px] text-slate-500 mt-1 m-0">Punto duro para Glosa</p>
+                    </div>
+
+                    <div>
+                      <label className="block text-[11px] font-bold text-violet-900 uppercase tracking-wider mb-1">
+                        Arancel IGI (%) *
+                      </label>
+                      <div className="relative">
+                        <input
+                          type="number"
+                          step="0.1"
+                          min="0"
+                          max="100"
+                          value={form.igi_rate}
+                          onChange={e => setForm(f => ({ ...f, igi_rate: e.target.value }))}
+                          placeholder="Ej. 25 o 0"
+                          className="w-full px-3 py-2 bg-white border border-violet-300 rounded-xl text-xs text-slate-900 outline-none focus:ring-2 focus:ring-violet-500/30 font-mono font-bold"
+                        />
+                        <span className="absolute right-3 top-1/2 -translate-y-1/2 text-xs font-bold text-slate-400">%</span>
+                      </div>
+                      <p className="text-[10px] text-slate-500 mt-1 m-0">Directo al costo del SKU</p>
+                    </div>
+
+                    <div>
+                      <label className="block text-[11px] font-bold text-slate-600 uppercase tracking-wider mb-1">
+                        Volumen (m³ / pza)
+                      </label>
+                      <input
+                        type="number"
+                        step="0.0001"
+                        min="0"
+                        value={form.unit_cbm}
+                        onChange={e => setForm(f => ({ ...f, unit_cbm: e.target.value }))}
+                        placeholder="Opcional"
+                        className="w-full px-3 py-2 bg-white border border-slate-200 rounded-xl text-xs text-slate-800 outline-none focus:ring-2 focus:ring-[#6a9a04]/30 font-mono"
+                      />
+                      <p className="text-[10px] text-slate-400 mt-1 m-0">Para prorrateo de flete</p>
+                    </div>
+                  </div>
+                ) : (
+                  <p className="text-xs text-slate-600 bg-white/80 px-3 py-2 rounded-xl border border-slate-200/80 m-0">
+                    Producto de <strong>Compra Nacional</strong>: no requiere Fracción Arancelaria ni cálculo de IGI en pedimento.
+                  </p>
+                )}
               </div>
 
               <div className="flex items-center gap-3 bg-slate-50 rounded-xl p-3">

@@ -21,7 +21,7 @@ export default function ManufacturersPage() {
   const [toast, setToast] = useState(null);
   const [form, setForm] = useState({
     company_name: '', short_name: '', contact_name: '', email: '', phone: '',
-    address: '', production_lead_weeks: 4, transit_lead_weeks: 5, notes: '',
+    address: '', zip_code: '', production_lead_weeks: 4, transit_lead_weeks: 5, notes: '',
     tax_id: '', default_incoterm: 'FOB', payment_terms: ''
   });
   // SKU mapping editing
@@ -52,20 +52,23 @@ export default function ManufacturersPage() {
 
   const resetForm = () => setForm({
     company_name: '', short_name: '', contact_name: '', email: '', phone: '',
-    address: '', production_lead_weeks: 4, transit_lead_weeks: 5, notes: '',
+    address: '', zip_code: '', production_lead_weeks: 4, transit_lead_weeks: 5, notes: '',
     tax_id: '', default_incoterm: 'FOB', payment_terms: ''
   });
 
   const openCreate = () => { resetForm(); setEditingId(null); setShowModal(true); };
 
   const openEdit = (mfg) => {
+    const rawAddr = mfg.address || '';
+    const zipMatch = rawAddr.match(/\b(\d{5,6})\b/);
     setForm({
       company_name: mfg.company_name || mfg.name || '',
       short_name: mfg.short_name || '',
       contact_name: mfg.contact_name || '',
       email: mfg.email || '',
       phone: mfg.phone || '',
-      address: mfg.address || '',
+      address: rawAddr,
+      zip_code: mfg.postal_code || mfg.zip_code || (zipMatch ? zipMatch[1] : ''),
       production_lead_weeks: mfg.production_lead_weeks || 4,
       transit_lead_weeks: mfg.transit_lead_weeks || 5,
       notes: mfg.notes || '',
@@ -83,6 +86,13 @@ export default function ManufacturersPage() {
       return;
     }
     setSaving(true);
+    let fullAddress = form.address.trim();
+    const cleanZip = (form.zip_code || '').trim();
+    if (cleanZip && fullAddress && !fullAddress.includes(cleanZip)) {
+      fullAddress = `${fullAddress}, C.P. ${cleanZip}`;
+    } else if (cleanZip && !fullAddress) {
+      fullAddress = `C.P. ${cleanZip}`;
+    }
     const payload = {
       company_name: form.company_name.trim(),
       name: form.company_name.trim(),
@@ -90,7 +100,7 @@ export default function ManufacturersPage() {
       contact_name: form.contact_name.trim() || null,
       email: form.email.trim() || null,
       phone: form.phone.trim() || null,
-      address: form.address.trim() || null,
+      address: fullAddress || null,
       production_lead_weeks: parseInt(form.production_lead_weeks) || 4,
       transit_lead_weeks: parseInt(form.transit_lead_weeks) || 5,
       notes: form.notes.trim() || null,
@@ -390,7 +400,7 @@ export default function ManufacturersPage() {
                 </div>
               </div>
 
-              <div className="grid grid-cols-2 gap-4">
+              <div className="grid grid-cols-3 gap-4">
                 <div>
                   <label className="block text-xs font-bold text-slate-600 uppercase tracking-wider mb-1.5">Teléfono</label>
                   <input type="tel" value={form.phone}
@@ -398,13 +408,25 @@ export default function ManufacturersPage() {
                     placeholder="+86 123 456 7890"
                     className="w-full px-4 py-2.5 bg-white border border-slate-200 rounded-xl text-sm text-slate-800 outline-none focus:ring-2 focus:ring-[#6a9a04]/30 shadow-sm" />
                 </div>
-                <div>
-                  <label className="block text-xs font-bold text-slate-600 uppercase tracking-wider mb-1.5">Dirección</label>
-                  <input type="text" value={form.address}
-                    onChange={e => setForm(f => ({ ...f, address: e.target.value }))}
-                    placeholder="Dongguan, Guangdong, China"
-                    className="w-full px-4 py-2.5 bg-white border border-slate-200 rounded-xl text-sm text-slate-800 outline-none focus:ring-2 focus:ring-[#6a9a04]/30 shadow-sm" />
+                <div className="col-span-2">
+                  <label className="block text-xs font-bold text-slate-600 uppercase tracking-wider mb-1.5">
+                    Código Postal / Zip Code (Anexo 22 Aduana)
+                  </label>
+                  <input type="text" value={form.zip_code}
+                    onChange={e => setForm(f => ({ ...f, zip_code: e.target.value }))}
+                    placeholder="Ej. 523181, 313000, 276000 (se incluye en domicilio para glosa)"
+                    className="w-full px-4 py-2.5 bg-white border border-slate-200 rounded-xl text-sm font-mono text-slate-800 outline-none focus:ring-2 focus:ring-[#6a9a04]/30 shadow-sm" />
                 </div>
+              </div>
+
+              <div>
+                <label className="block text-xs font-bold text-slate-600 uppercase tracking-wider mb-1.5">
+                  Dirección Fiscal Completa (para PO y Glosa de Pedimento Art. 151 VI LA)
+                </label>
+                <input type="text" value={form.address}
+                  onChange={e => setForm(f => ({ ...f, address: e.target.value }))}
+                  placeholder="Building 2, Xiaohe Science Park, No.24, Daxin East Road, Daojiao Town, Dongguan, Guangdong, China. 523181"
+                  className="w-full px-4 py-2.5 bg-white border border-slate-200 rounded-xl text-sm text-slate-800 outline-none focus:ring-2 focus:ring-[#6a9a04]/30 shadow-sm" />
               </div>
 
               {/* Lead Times */}
