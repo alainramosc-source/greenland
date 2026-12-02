@@ -51,12 +51,15 @@ export default function DashboardLayout({ children }) {
           const testRole = typeof window !== 'undefined' ? sessionStorage.getItem('test_view_role') : null;
           if (profile.sub_role === 'super_admin' && testRole === 'distributor') {
             setUserRole('distributor');
+          } else if (profile.sub_role === 'super_admin' && testRole === 'supplier') {
+            setUserRole('supplier');
           } else {
             // Not a super_admin or no impersonation active — clear any stale data
             if (testRole) {
               sessionStorage.removeItem('test_view_role');
               sessionStorage.removeItem('test_view_distributor_id');
               sessionStorage.removeItem('test_distributor_name');
+              sessionStorage.removeItem('test_view_manufacturer_id');
             }
             setUserRole(profile.role);
           }

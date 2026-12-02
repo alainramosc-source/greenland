@@ -1,0 +1,1361 @@
+// Engine for Foreign Trade Operations Ambiente (PO -> Manufacturer Portal -> Containers/Dispatches -> Regla 3.1.8 & Art. 81 RLA Compliance -> Customs Letters -> Quoter & Glosa)
+
+export const OPERATION_STAGES = [
+  { id: 'po_issued', step: 1, label: '1. OC Emitida', enLabel: '1. PO Issued', color: 'slate' },
+  { id: 'in_production', step: 2, label: '2. Confirmada / Producción', enLabel: '2. Confirmed / In Production', color: 'blue' },
+  { id: 'docs_uploaded', step: 3, label: '3. Factura 3.1.8 y Packing', enLabel: '3. Invoice & Packing Uploaded', color: 'indigo' },
+  { id: 'in_transit', step: 4, label: '4. Embarcado (BL / Forwarder)', enLabel: '4. Shipped (BL / In Transit)', color: 'amber' },
+  { id: 'customs_glosa', step: 5, label: '5. Puerto · Glosa y Cartas', enLabel: '5. Port · Customs Glosa', color: 'violet' },
+  { id: 'dispatched', step: 6, label: '6. Despachado a Bodega', enLabel: '6. Customs Cleared', color: 'emerald' },
+  { id: 'closed', step: 7, label: '7. Recibido y Expediente Cerrado', enLabel: '7. Received & Closed', color: 'green' },
+];
+
+export const REQUIRED_DOCUMENT_SLOTS = [
+  {
+    type: 'po',
+    actor: 'importer',
+    actorLabel: 'Importador / Compras',
+    label: 'Orden de Compra / Contrato (Art. 81 VII RLA)',
+    enLabel: 'Purchase Order / Contract',
+    legalBasis: 'Art. 59 III LA y Art. 81 VII RLA',
+    mandatory: true,
+  },
+  {
+    type: 'pi_confirmation',
+    actor: 'manufacturer',
+    actorLabel: 'Fabricante',
+    label: 'Acuse de Aceptación OC / Proforma Invoice (PI)',
+    enLabel: 'Signed PO Confirmation / Proforma Invoice (PI)',
+    legalBasis: 'Art. 64 LA y Art. 81 RLA (Acuerdo de voluntades)',
+    mandatory: true,
+  },
+  {
+    type: 'invoice',
+    actor: 'manufacturer',
+    actorLabel: 'Fabricante',
+    label: 'Commercial Invoice / Documento Equivalente (COVE)',
+    enLabel: 'Commercial Invoice (Final)',
+    legalBasis: 'Art. 36-A I a) LA y Regla 3.1.8 RGCE',
+    mandatory: true,
+  },
+  {
+    type: 'packing_list',
+    actor: 'manufacturer',
+    actorLabel: 'Fabricante',
+    label: 'Packing List (General y Desglose por Contenedor)',
+    enLabel: 'Packing List (with Container Breakdown)',
+    legalBasis: 'Art. 36-A I LA y Anexo 22 RGCE',
+    mandatory: true,
+  },
+  {
+    type: 'bl',
+    actor: 'forwarder',
+    actorLabel: 'Forwarder / Naviera',
+    label: 'Bill of Lading (MBL / HBL Revalidado)',
+    enLabel: 'Bill of Lading (B/L)',
+    legalBasis: 'Art. 36-A I b) LA',
+    mandatory: true,
+  },
+  {
+    type: 'debit_note',
+    actor: 'forwarder',
+    actorLabel: 'Forwarder / Naviera',
+    label: 'Debit Note / Factura de Flete Marítimo (Incrementable)',
+    enLabel: 'Ocean Freight Debit Note / Invoice',
+    legalBasis: 'Art. 65 LA (Incrementables)',
+    mandatory: true,
+  },
+  {
+    type: 'carta_318',
+    actor: 'customs',
+    actorLabel: 'Comercio Exterior',
+    label: 'Carta Regla 3.1.8 / Carta No Previo / Aclaratoria',
+    enLabel: 'Customs Letters (Rule 3.1.8 / No Previo)',
+    legalBasis: 'Regla 3.1.8 RGCE',
+    mandatory: false,
+  },
+  {
+    type: 'pedimento',
+    actor: 'customs',
+    actorLabel: 'Agencia Aduanal',
+    label: 'Proforma y Pedimento Pagado + Acuses COVE/ED',
+    enLabel: 'Customs Pedimento & VUCEM Receipts',
+    legalBasis: 'Art. 36 y 59 LA',
+    mandatory: true,
+  },
+];
+
+const AMBIENTE_TAG_PREFIX = '<!--FT_AMBIENTE:';
+const AMBIENTE_TAG_SUFFIX = '-->';
+
+export const DEFAULT_CUSTOMS_OFFICES = [
+  {
+    code: '160',
+    label: 'Aduana de Manzanillo (160)',
+    shortName: 'MANZANILLO, COL.',
+    titular: 'CAP.NAV.CG. DEM. RODOLFO TORRES CHAVEZ.',
+    cargo: 'C. TITULAR DE LA ADUANA DE MANZANILLO, COL.',
+  },
+  {
+    code: '510',
+    label: 'Aduana de Lázaro Cárdenas (510)',
+    shortName: 'LAZARO CARDENAS, MICH.',
+    titular: 'ING. RAFAEL EDUARDO GARCIA URBINA',
+    cargo: 'TITULAR DE LA ADUANA DE LAZARO CARDENAS',
+  },
+];
+
+export const DEFAULT_CUSTOMS_BROKERS = [
+  {
+    patent: '3904',
+    name: 'ROBERTO ROCHA GONZALEZ',
+    agency: 'BSL NUEVO LAREDO, S.C. (Manzanillo)',
+  },
+  {
+    patent: '3772',
+    name: 'MARIO H. VENEGAS CUBERO',
+    agency: 'Lázaro Cárdenas',
+  },
+  {
+    patent: '1931',
+    name: 'PAMELA GEORGINA ENCISO HERNANDEZ',
+    agency: '',
+  },
+];
+
+export function getDefaultImporterProfile(overrides = {}) {
+  const base = {
+    name: 'GREENLAND PRODUCTS, S.A. DE C.V.',
+    rfc: 'GPR230911971',
+    address:
+      'BLVD. VITO ALESSIO ROBLES No. Ext. 3550 No. Int. 9 COL. NAZARIO S. ORTIZ GARZA, SALTILLO C.P. 25100 COAHUILA DE ZARAGOZA MEXICO (ESTADOS UNIDOS MEXICANOS)',
+    cityState: 'Saltillo, Coahuila',
+    legalRepName: 'Alain Alejandro Ramos Cervantes',
+    legalRepTitlePrefix: 'LIC.',
+    legalRepRfc: 'RACA880428L17',
+    phone: '(844) 105 8692',
+    email: 'alain.ramos@greenland-products.com.mx',
+    notaryDeed:
+      'escritura pública 451 de fecha 11 de septiembre de 2023, otorgada ante la fe del Notario Público Lic. José Rubén Villarreal González, Notario Público número 24 de la Ciudad de Piedras Negras, Coahuila de Zaragoza, México.',
+    brands: ['GREENLAND'],
+    letterheadLogoUrl: '/greenland-logo.png',
+    letterheadBgDataUrl: '',
+    signatureDataUrl: '',
+    customsOffices: DEFAULT_CUSTOMS_OFFICES,
+    customsBrokers: DEFAULT_CUSTOMS_BROKERS,
+  };
+  const merged = { ...base, ...(overrides || {}) };
+  if (!Array.isArray(merged.brands) || merged.brands.length === 0) {
+    merged.brands = ['GREENLAND'];
+  }
+  if (!Array.isArray(merged.customsOffices) || merged.customsOffices.length === 0) {
+    merged.customsOffices = DEFAULT_CUSTOMS_OFFICES;
+  }
+  if (!Array.isArray(merged.customsBrokers) || merged.customsBrokers.length === 0) {
+    merged.customsBrokers = DEFAULT_CUSTOMS_BROKERS;
+  }
+  return merged;
+}
+
+export function createDefaultAmbiente(po = {}, supplier = null, importerProfile = null) {
+  const supplierContract = supplier ? extractSupplierContract(supplier) : null;
+  const supplierPorts = Array.isArray(supplierContract?.loadingPorts)
+    ? supplierContract.loadingPorts
+    : [];
+  const defaultBrand =
+    (Array.isArray(importerProfile?.brands) && importerProfile.brands[0]) || 'GREENLAND';
+
+  return {
+    operationNumber: po.operation_number || '',
+    customsBrokerRef: '',
+    stage: po.status === 'received' ? 'closed' : po.status === 'sent' ? 'in_production' : 'po_issued',
+    customsOfficeCode: '160',
+    customsOffice: 'Aduana de Manzanillo (160)',
+    brokerName: 'ROBERTO ROCHA GONZALEZ',
+    brokerPatent: '3904',
+
+    // 1. Art. 81 & 81-A RLA (Contract, PO & MVE Value Materiality)
+    contractBackingType: 'contrato_digitalizado', // 'contrato_digitalizado' | 'marco_e15' | 'solo_oc' | 'sin_respaldo'
+    contractFolio: supplier?.short_name
+      ? `CM-2027-${String(supplier.short_name).toUpperCase().replace(/[^A-Z0-9]/g, '')}`
+      : 'CM-2027-001',
+    contractDate: '01/01/2027',
+    contractValidUntil: '31/12/2027',
+    e15Transmitted: false,
+    vinculacion: 'NO',
+    supplierAccepted: false,
+    supplierAcceptedAt: '',
+    supplierAcceptedBy: supplier?.contact_name || '',
+    proformaInvoiceNumber: '',
+    paymentTerms: supplier?.payment_terms || '30% T/T Anticipo, 70% T/T contra copia de BL',
+    paymentProofsRef: '',
+    royaltiesUsd: '0',
+    commissionsUsd: '0',
+    discountsUsd: '0',
+    discountCreditNoteRef: '',
+    priceMatchesPoConfirmed: true,
+
+    // 2. Commercial Invoice / Documento Equivalente (Regla 3.1.8 RGCE - 8 Mandatory Points)
+    invoiceNumber: '',
+    invoiceDate: '',
+    invoicePlaceOfIssue: supplier?.address || '',
+    incoterm: supplier?.default_incoterm || 'FOB',
+    incotermPort: supplierPorts[0] || '',
+    originCountry: 'CHINA',
+    umcLabel: 'PIEZA',
+    currency: 'USD',
+    invoiceOmittedIncoterm: false,
+    invoiceOmittedPlaceOfIssue: false,
+    invoiceShortDescriptionNeeds318: false,
+    invoiceBrandModelStatus: 'declarado', // 'declarado' | 'sin_marca_modelo' | 'omitido_subsanar_318'
+    brandName: defaultBrand,
+    modelNotes: 'SEGÚN CATÁLOGO Y FACTURA',
+    commercialDescriptionsNote: '',
+
+    // 2b. Official Customs Letters customizations
+    includePoInLetters: true,
+    letterMerchandiseDescription: '',
+    clarificationFraction: '94037003.00',
+    clarificationDescription: 'MESA PLEGABLE DE PLASTICO',
+    clarificationNom: 'NOM-133/3-SCFI-1999 (Únicamente corrales y/o encierros para infantes)',
+    clarificationNomShort: 'NOM-133/3-SCFI-1999',
+    clarificationReason: 'no se trata de corrales y/o encierros para infantes',
+    clarificationUse: 'Venta al Público',
+
+    // 3. Transport, Forwarder & Incrementables (Art. 65 LA)
+    forwarderName: '',
+    vesselVoyage: '',
+    blNumber: '',
+    etdDate: '',
+    etaDate: '',
+    oceanFreightPureUsd: '',
+    oceanCarrierChargesUsd: '',
+    forwardingFeeUsd: '',
+    insuranceUsd: '',
+    inlandFreightMxn: '',
+
+    // 4. Container-by-Container Packing List & Multi-Dispatch (-00, -01)
+    containers: [],
+  };
+}
+
+export function extractAmbienteFromPO(po = {}, supplier = null, importerProfile = null) {
+  const base = createDefaultAmbiente(po, supplier, importerProfile);
+  let stored = null;
+
+  if (po?.ambiente_data && typeof po.ambiente_data === 'object' && Object.keys(po.ambiente_data).length > 0) {
+    stored = po.ambiente_data;
+  } else if (typeof po?.notes === 'string') {
+    const startIdx = po.notes.indexOf(AMBIENTE_TAG_PREFIX);
+    if (startIdx !== -1) {
+      const endIdx = po.notes.indexOf(AMBIENTE_TAG_SUFFIX, startIdx);
+      if (endIdx !== -1) {
+        try {
+          stored = JSON.parse(po.notes.slice(startIdx + AMBIENTE_TAG_PREFIX.length, endIdx));
+        } catch {}
+      }
+    }
+  }
+
+  const merged = {
+    ...base,
+    ...(stored || {}),
+    containers: Array.isArray(stored?.containers) ? stored.containers : [],
+  };
+
+  // Clean up legacy hardcoded defaults if present
+  if (merged.incotermPort === 'Shenzhen / Ningbo, China') {
+    merged.incotermPort = base.incotermPort;
+  }
+  if (!merged.brandName || merged.brandName === 'SIN MARCA') {
+    merged.brandName = base.brandName;
+  }
+
+  return merged;
+}
+
+export function stripAmbienteTagFromNotes(notes = '') {
+  if (typeof notes !== 'string') return '';
+  const startIdx = notes.indexOf(AMBIENTE_TAG_PREFIX);
+  if (startIdx === -1) return notes.trim();
+  const endIdx = notes.indexOf(AMBIENTE_TAG_SUFFIX, startIdx);
+  if (endIdx === -1) return notes.trim();
+  return (notes.slice(0, startIdx) + notes.slice(endIdx + AMBIENTE_TAG_SUFFIX.length)).trim();
+}
+
+export function embedAmbienteInNotes(cleanNotes = '', ambiente = {}) {
+  const base = stripAmbienteTagFromNotes(cleanNotes);
+  const tag = `${AMBIENTE_TAG_PREFIX}${JSON.stringify(ambiente)}${AMBIENTE_TAG_SUFFIX}`;
+  return base ? `${base}\n${tag}` : tag;
+}
+
+// Audits the 8 mandatory requirements of Regla 3.1.8 RGCE (Documento Equivalente / COVE) and Art. 81/81-A RLA (Contract & PO Materiality)
+export function evaluateComplianceRegla318AndArt81({
+  ambiente = {},
+  po = {},
+  supplier = {},
+  importerProfile = {},
+  poItems = [],
+}) {
+  const supplierName = String(supplier?.company_name || supplier?.name || '').trim();
+  const supplierTaxId = String(supplier?.tax_id || '').trim();
+  const supplierAddress = String(supplier?.address || '').trim();
+  const supplierHasZip = /\b\d{5,6}\b/.test(supplierAddress) || Boolean(supplier?.postal_code);
+
+  const importerName = String(importerProfile?.name || '').trim();
+  const importerRfc = String(importerProfile?.rfc || '').trim();
+  const importerAddress = String(importerProfile?.address || '').trim();
+
+  // Check if any product has only a short SKU code without a descriptive commercial name (>6 chars)
+  const shortDescSkus = (poItems || [])
+    .filter((it) => Number(it.quantity) > 0)
+    .filter((it) => {
+      const desc = String(it.name || it.products?.name || '').trim();
+      return desc.length < 6 || desc.toUpperCase() === String(it.sku || it.products?.sku || '').toUpperCase();
+    })
+    .map((it) => it.sku || it.products?.sku || 'SKU');
+
+  const regla318Checks = [
+    {
+      num: 1,
+      field: '1. Lugar y Fecha de Expedición',
+      requirement: 'Ciudad/país y fecha exacta en que el proveedor emite la factura.',
+      value:
+        ambiente.invoiceDate && ambiente.invoicePlaceOfIssue
+          ? `${ambiente.invoiceDate} · ${ambiente.invoicePlaceOfIssue}`
+          : ambiente.invoiceDate || 'Pendiente de capturar fecha y lugar',
+      status:
+        !ambiente.invoiceDate
+          ? 'missing'
+          : ambiente.invoiceOmittedPlaceOfIssue || !ambiente.invoicePlaceOfIssue
+          ? 'fixable_318'
+          : 'ok',
+      remedy:
+        !ambiente.invoiceDate
+          ? 'Capturar fecha de factura'
+          : ambiente.invoiceOmittedPlaceOfIssue || !ambiente.invoicePlaceOfIssue
+          ? 'Subsanable con Carta Regla 3.1.8 (aclarar lugar de expedición)'
+          : 'Completo para COVE',
+    },
+    {
+      num: 2,
+      field: '2. Número de Identificación (Folio Factura)',
+      requirement: 'Número de folio o serie de la factura comercial (no puede venir en blanco).',
+      value: ambiente.invoiceNumber || 'Sin folio de factura',
+      status: ambiente.invoiceNumber ? 'ok' : 'missing',
+      remedy: ambiente.invoiceNumber
+        ? 'Folio registrado'
+        : 'Obligatorio: el proveedor debe asignar número de factura',
+    },
+    {
+      num: 3,
+      field: '3. Datos del Proveedor / Vendedor',
+      requirement: 'Razón social, Tax ID y domicilio completo en el extranjero con C.P. (Art. 151 VI LA).',
+      value: supplierName
+        ? `${supplierName} · Tax ID: ${supplierTaxId || 'Falta'} · ${supplierAddress || 'Sin domicilio'}`
+        : 'Sin proveedor',
+      status:
+        !supplierName
+          ? 'refacturar'
+          : !supplierTaxId || !supplierAddress || !supplierHasZip
+          ? 'fixable_318'
+          : 'ok',
+      remedy:
+        !supplierName
+          ? 'NO subsanable con Carta 3.1.8: si el nombre del proveedor está mal en factura, debe refacturar'
+          : !supplierTaxId || !supplierAddress || !supplierHasZip
+          ? 'Completar Tax ID / C.P. en Fabricantes y respaldar con Carta 3.1.8 si se omitió en factura'
+          : 'Proveedor, Tax ID y C.P. completos',
+    },
+    {
+      num: 4,
+      field: '4. Datos del Destinatario y Comprador',
+      requirement: 'Razón social, RFC y domicilio fiscal de quien recibe y compra la mercancía.',
+      value: importerName ? `${importerName} · RFC ${importerRfc} · ${importerAddress}` : 'Pendiente',
+      status: importerName && importerRfc && importerAddress ? 'ok' : 'refacturar',
+      remedy:
+        importerName && importerRfc && importerAddress
+          ? 'Destinatario verificado'
+          : 'NO subsanable con Carta 3.1.8: si el destinatario está equivocado en factura, el proveedor debe refacturar',
+    },
+    {
+      num: 5,
+      field: '5. Descripción Comercial Detallada, Cantidad, UMC y Valor',
+      requirement:
+        'Clase, cantidad, UMC, valor unitario y total. Prohibido describir solo con claves o códigos internos.',
+      value:
+        ambiente.priceMatchesPoConfirmed === false
+          ? 'Discrepancia en precios o cantidades vs. OC'
+          : shortDescSkus.length > 0 || ambiente.invoiceShortDescriptionNeeds318
+          ? `Requiere ampliar descripción comercial (${shortDescSkus.join(', ') || 'marcada por usuario'})`
+          : `${(poItems || []).length} partida(s) con descripción comercial, UMC (PZA) y precios unitarios`,
+      status:
+        ambiente.priceMatchesPoConfirmed === false
+          ? 'refacturar'
+          : shortDescSkus.length > 0 || ambiente.invoiceShortDescriptionNeeds318
+          ? 'fixable_318'
+          : 'ok',
+      remedy:
+        ambiente.priceMatchesPoConfirmed === false
+          ? 'CRÍTICO (NO subsanable con Carta 3.1.8): errores en precios o cantidades exigen REFACTURACIÓN del proveedor'
+          : shortDescSkus.length > 0 || ambiente.invoiceShortDescriptionNeeds318
+          ? 'Subsanable con Carta Regla 3.1.8 (detallar descripción comercial completa de cada SKU)'
+          : 'Descripciones comerciales, cantidades y precios consistentes con OC',
+    },
+    {
+      num: 6,
+      field: '6. Identificación Individual (Marca, Modelo, Serie)',
+      requirement: 'Marca, modelo y serie (o especificaciones técnicas) cuando sea aplicable.',
+      value:
+        ambiente.invoiceBrandModelStatus === 'omitido_subsanar_318'
+          ? `Omitido en factura → Subsanar: Marca "${ambiente.brandName || 'S/M'}" · Modelo "${ambiente.modelNotes || 'S/M'}"`
+          : `Marca: ${ambiente.brandName || 'SIN MARCA'} · Modelo: ${ambiente.modelNotes || 'SEGÚN FACTURA'}`,
+      status:
+        ambiente.invoiceBrandModelStatus === 'omitido_subsanar_318' ? 'fixable_318' : 'ok',
+      remedy:
+        ambiente.invoiceBrandModelStatus === 'omitido_subsanar_318'
+          ? 'Subsanable con Carta Regla 3.1.8 (declarar marca, modelo o series bajo protesta de decir verdad)'
+          : 'Identificación declarada',
+    },
+    {
+      num: 7,
+      field: '7. INCOTERM Aplicable',
+      requirement: 'Clave INCOTERM (EXW, FOB, CIF, CFR, DDP) acorde a la operación y gastos declarados.',
+      value: `${ambiente.incoterm || 'FOB'} · ${ambiente.incotermPort || ''}`,
+      status:
+        !ambiente.incoterm || ambiente.invoiceOmittedIncoterm ? 'fixable_318' : 'ok',
+      remedy:
+        !ambiente.incoterm || ambiente.invoiceOmittedIncoterm
+          ? 'Subsanable con Carta Regla 3.1.8 (declarar INCOTERM correcto bajo protesta de decir verdad)'
+          : 'INCOTERM declarado en factura y consistente con incrementables Art. 65 LA',
+    },
+    {
+      num: 8,
+      field: '8. Moneda y Descuentos (Art. 66 LA / Art. 81 RLA)',
+      requirement: 'Tipo de moneda pactada y desglose de descuentos/bonificaciones si existen.',
+      value:
+        Number(ambiente.discountsUsd) > 0
+          ? `${ambiente.currency || 'USD'} · Descuento: USD ${Number(ambiente.discountsUsd).toFixed(2)} (${ambiente.discountCreditNoteRef || 'Falta Nota de Crédito'})`
+          : `${ambiente.currency || 'USD'} · Sin descuentos ni decrementables`,
+      status:
+        Number(ambiente.discountsUsd) > 0 && !ambiente.discountCreditNoteRef
+          ? 'missing'
+          : 'ok',
+      remedy:
+        Number(ambiente.discountsUsd) > 0 && !ambiente.discountCreditNoteRef
+          ? 'Art. 81 RLA: todo descuento o bonificación debe respaldarse en factura o con Nota de Crédito'
+          : 'Moneda verificada',
+    },
+  ];
+
+  // Art. 81 & 81-A RLA (Contract & PO Materiality for Manifestación de Valor)
+  const art81Checks = [
+    {
+      key: 'contract_po',
+      label: 'Contrato Marco 2027 y Orden de Compra (Art. 59 III LA y Art. 81 VII RLA)',
+      ok:
+        ambiente.contractBackingType !== 'sin_respaldo' &&
+        Boolean(po?.po_number),
+      detail:
+        ambiente.contractBackingType === 'contrato_digitalizado'
+          ? `Contrato Marco 2027 (${ambiente.contractFolio || 'Vigente 01/Ene/2027 - 31/Dic/2027'}) + OC ${po?.po_number || '—'}`
+          : ambiente.contractBackingType === 'marco_e15'
+          ? `OC ${po?.po_number || '—'} + Transición Formato E15 (Solo aplicable hasta 31/dic/2026)`
+          : `OC ${po?.po_number || '—'}`,
+    },
+    {
+      key: 'supplier_acceptance',
+      label: 'Acuse de Aceptación del Proveedor / Acuerdo de Voluntades',
+      ok: Boolean(ambiente.supplierAccepted || ambiente.proformaInvoiceNumber),
+      detail: ambiente.supplierAccepted
+        ? `Confirmada por ${ambiente.supplierAcceptedBy || 'Fabricante'}${ambiente.supplierAcceptedAt ? ` (${ambiente.supplierAcceptedAt})` : ''}${ambiente.proformaInvoiceNumber ? ` · PI: ${ambiente.proformaInvoiceNumber}` : ''}`
+        : 'Pendiente que el fabricante confirme aceptación de la OC o suba Proforma Invoice (PI)',
+    },
+    {
+      key: 'cross_reference',
+      label: 'Trazabilidad Cruzada (OC ↔ Factura Comercial ↔ Pago Bancario)',
+      ok: Boolean(po?.po_number && ambiente.invoiceNumber),
+      detail: `OC: ${po?.po_number || '—'} ↔ Factura: ${ambiente.invoiceNumber || 'Pendiente'} ↔ Condición Pago: ${ambiente.paymentTerms || '—'}${ambiente.paymentProofsRef ? ` (${ambiente.paymentProofsRef})` : ''}`,
+    },
+    {
+      key: 'vinculacion_royalties',
+      label: 'Vinculación Corporativa, Regalías y Comisiones (Arts. 64 a 68 LA)',
+      ok: Boolean(ambiente.vinculacion),
+      detail: `Vinculación: ${ambiente.vinculacion || 'NO'} · Regalías: USD ${Number(ambiente.royaltiesUsd || 0).toFixed(2)} · Comisiones: USD ${Number(ambiente.commissionsUsd || 0).toFixed(2)}`,
+    },
+  ];
+
+  const needsCarta318 = regla318Checks.some((c) => c.status === 'fixable_318');
+  const needsRefacturacion = regla318Checks.some((c) => c.status === 'refacturar');
+
+  return {
+    regla318Checks,
+    art81Checks,
+    needsCarta318,
+    needsRefacturacion,
+    fixableItems: regla318Checks.filter((c) => c.status === 'fixable_318'),
+  };
+}
+
+// Groups containers by dispatchCode (-00, -01, etc.) and calculates total gross weight, packages, SKU quantities, and split freight/insurance
+export function aggregateDispatchesFromContainers(
+  containers = [],
+  totalOceanFreightPureUsd = 0,
+  totalOceanCarrierChargesUsd = 0,
+  totalInsuranceUsd = 0
+) {
+  const valid = Array.isArray(containers) ? containers : [];
+  if (valid.length === 0) return [];
+
+  const totalCntCount = valid.length;
+  const byDispatch = new Map();
+
+  for (const cnt of valid) {
+    const code = String(cnt.dispatchCode || '-00').trim() || '-00';
+    if (!byDispatch.has(code)) {
+      byDispatch.set(code, {
+        dispatchCode: code,
+        containers: [],
+        totalGrossWeightKg: 0,
+        totalNetWeightKg: 0,
+        totalPackages: 0,
+        totalCbm: 0,
+        skuQuantities: {},
+      });
+    }
+    const group = byDispatch.get(code);
+    group.containers.push(cnt);
+    group.totalGrossWeightKg += Number(cnt.grossWeightKg) || 0;
+    group.totalNetWeightKg += Number(cnt.netWeightKg) || 0;
+    group.totalPackages += Number(cnt.packages) || 0;
+    group.totalCbm += Number(cnt.cbm) || 0;
+
+    if (Array.isArray(cnt.skuBreakdown)) {
+      for (const sb of cnt.skuBreakdown) {
+        if (!sb.sku && !sb.productId) continue;
+        const key = sb.sku || sb.productId;
+        group.skuQuantities[key] = (group.skuQuantities[key] || 0) + (Number(sb.qty) || 0);
+      }
+    }
+  }
+
+  return Array.from(byDispatch.values()).map((grp) => {
+    const share = totalCntCount > 0 ? grp.containers.length / totalCntCount : 1;
+    return {
+      ...grp,
+      containerListStr: grp.containers
+        .map((c) => String(c.containerNumber || '').toUpperCase().trim())
+        .filter(Boolean)
+        .join(', '),
+      allocatedOceanPureUsd: Math.round(Number(totalOceanFreightPureUsd || 0) * share * 100) / 100,
+      allocatedOceanCarrierUsd:
+        Math.round(Number(totalOceanCarrierChargesUsd || 0) * share * 100) / 100,
+      allocatedInsuranceUsd: Math.round(Number(totalInsuranceUsd || 0) * share * 100) / 100,
+    };
+  });
+}
+
+// Generates the 3 official customs letters for Greenland / Importer (Carta 3.1.8, Carta de No Previo, Carta Aclaratoria)
+export function formatSpanishLetterDate(dateInput = new Date()) {
+  const d = dateInput instanceof Date ? dateInput : new Date(dateInput);
+  if (Number.isNaN(d.getTime())) return '';
+  const months = [
+    'enero', 'febrero', 'marzo', 'abril', 'mayo', 'junio',
+    'julio', 'agosto', 'septiembre', 'octubre', 'noviembre', 'diciembre',
+  ];
+  return `${d.getDate()} de ${months[d.getMonth()]} del ${d.getFullYear()}`;
+}
+
+export function formatInvoiceDateDdMmYyyy(raw = '') {
+  const s = String(raw || '').trim();
+  if (!s) return '—';
+  // YYYY-MM-DD -> DD-MM-YYYY
+  const iso = s.match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (iso) return `${iso[3]}-${iso[2]}-${iso[1]}`;
+  // DD/MM/YYYY -> DD-MM-YYYY
+  const dmy = s.match(/^(\d{2})\/(\d{2})\/(\d{4})/);
+  if (dmy) return `${dmy[1]}-${dmy[2]}-${dmy[3]}`;
+  return s;
+}
+
+export function toIsoDateInput(raw = '') {
+  const s = String(raw || '').trim();
+  if (!s) return '';
+  if (/^\d{4}-\d{2}-\d{2}$/.test(s)) return s;
+  const dmy = s.match(/^(\d{1,2})[/-](\d{1,2})[/-](\d{4})$/);
+  if (dmy) {
+    return `${dmy[3]}-${dmy[2].padStart(2, '0')}-${dmy[1].padStart(2, '0')}`;
+  }
+  return '';
+}
+
+export function detectNeedsClarificationLetter(poItems = [], products = []) {
+  const prodMap = new Map((products || []).map((p) => [String(p.sku || '').toUpperCase(), p]));
+  for (const it of poItems || []) {
+    const sku = String(it.sku || it.products?.sku || '').toUpperCase();
+    const name = String(it.name || it.products?.name || '').toUpperCase();
+    const catalogProd = prodMap.get(sku);
+    const desc = `${name} ${String(catalogProd?.name || '').toUpperCase()} ${String(catalogProd?.tariff_fraction || '')}`;
+    if (
+      desc.includes('94037003') ||
+      desc.includes('9403.70') ||
+      desc.includes('MESA') ||
+      desc.includes('TABLE')
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function inferLetterMerchandiseDescription(poItems = [], brand = 'GREENLAND') {
+  const names = (poItems || [])
+    .map((it) => String(it.name || it.products?.name || '').toUpperCase())
+    .join(' ');
+  const b = String(brand || 'GREENLAND').toUpperCase();
+  if (names.includes('TOLDO') || names.includes('CARPA') || names.includes('CANOPY')) {
+    return `TOLDOS DE FIBRAS SINTETICAS MARCA ${b}`;
+  }
+  if (names.includes('MESA') || names.includes('SILLA') || names.includes('TABLE')) {
+    return `MESA PLEGABLE MARCA ${b}`;
+  }
+  return `MERCANCIA COMERCIAL MARCA ${b}`;
+}
+
+export function buildCustomsLetterModel({
+  letterType = 'carta_318',
+  ambiente = {},
+  po = {},
+  supplier = {},
+  importerProfile = {},
+  poItems = [],
+  dispatchCode = 'ALL',
+  letterDate = new Date(),
+}) {
+  const imp = getDefaultImporterProfile(importerProfile);
+  const dateStr = formatSpanishLetterDate(letterDate);
+
+  const offices = imp.customsOffices || DEFAULT_CUSTOMS_OFFICES;
+  const officeCode = String(ambiente.customsOfficeCode || '').trim();
+  const officeLabel = String(ambiente.customsOffice || '').toUpperCase();
+  const selectedOffice =
+    offices.find((o) => o.code === officeCode) ||
+    offices.find(
+      (o) =>
+        officeLabel.includes(o.code) ||
+        officeLabel.includes(o.shortName.split(',')[0])
+    ) ||
+    offices[0];
+
+  const brokers = imp.customsBrokers || DEFAULT_CUSTOMS_BROKERS;
+  const brokerPat = String(ambiente.brokerPatent || '').trim();
+  const selectedBroker =
+    brokers.find((b) => b.patent === brokerPat) ||
+    brokers.find((b) =>
+      String(ambiente.brokerName || '')
+        .toUpperCase()
+        .includes(b.name.split(' ')[0])
+    ) ||
+    brokers[0];
+
+  const supName = String(supplier?.company_name || supplier?.name || 'PROVEEDOR EXTRANJERO').toUpperCase();
+  const supTaxId = String(supplier?.tax_id || 'N/D').trim();
+  const rawSupAddr = String(supplier?.address || ambiente.invoicePlaceOfIssue || 'CHINA').trim();
+  const supAddr = rawSupAddr.toUpperCase().includes('REPUBLICA POPULAR')
+    ? rawSupAddr
+    : rawSupAddr.toUpperCase().includes('CHINA')
+    ? rawSupAddr.replace(/CHINA\.?$/i, 'CHINA (REPUBLICA POPULAR)')
+    : rawSupAddr;
+
+  const dispatches = aggregateDispatchesFromContainers(
+    ambiente.containers,
+    ambiente.oceanFreightPureUsd,
+    ambiente.oceanCarrierChargesUsd,
+    ambiente.insuranceUsd
+  );
+  const selectedDispatch =
+    dispatchCode !== 'ALL' ? dispatches.find((d) => d.dispatchCode === dispatchCode) : null;
+
+  const rawContainers = selectedDispatch
+    ? selectedDispatch.containers.map((c) => c.containerNumber).filter(Boolean)
+    : (ambiente.containers || []).map((c) => c.containerNumber).filter(Boolean);
+
+  const containerListFormatted =
+    rawContainers.length > 1
+      ? `${rawContainers.slice(0, -1).join(', ')} y ${rawContainers[rawContainers.length - 1]}`
+      : rawContainers[0] || 'POR ASIGNAR';
+
+  const fleteUsd = selectedDispatch
+    ? selectedDispatch.allocatedOceanPureUsd
+    : Number(ambiente.oceanFreightPureUsd || 0);
+  const seguroUsd = selectedDispatch
+    ? selectedDispatch.allocatedInsuranceUsd
+    : Number(ambiente.insuranceUsd || 0);
+
+  const poTotalUsd = (poItems || []).reduce(
+    (s, it) => s + Number(it.quantity || 0) * Number(it.unit_price_usd || 0),
+    0
+  );
+  const totalInvoiceUsd =
+    Number(ambiente.finalInvoiceTotalUsd) > 0
+      ? Number(ambiente.finalInvoiceTotalUsd)
+      : poTotalUsd;
+  const brand = String(ambiente.brandName || imp.brands?.[0] || 'GREENLAND').toUpperCase();
+  const merchandiseDesc =
+    String(ambiente.letterMerchandiseDescription || '').trim().toUpperCase() ||
+    inferLetterMerchandiseDescription(poItems, brand);
+
+  const invNo = String(ambiente.invoiceNumber || 'POR CONFIRMAR').trim();
+  const invDate = formatInvoiceDateDdMmYyyy(ambiente.invoiceDate);
+  const poNo = String(po?.po_number || '').trim();
+  const includePo = ambiente.includePoInLetters !== false && Boolean(poNo);
+  const blNo = String(ambiente.blNumber || 'POR CONFIRMAR').trim();
+
+  // Build table rows for Carta de No Previo
+  const noPrevioRows =
+    Array.isArray(ambiente.noPrevioTableRows) && ambiente.noPrevioTableRows.length > 0
+      ? ambiente.noPrevioTableRows
+      : [
+          {
+            factura: invNo,
+            descripcion: merchandiseDesc,
+            valorUsd: totalInvoiceUsd,
+          },
+        ];
+  const noPrevioTotalUsd = noPrevioRows.reduce((s, r) => s + (Number(r.valorUsd) || 0), 0);
+
+  const stripDot = (s) => String(s || '').trim().replace(/\.+$/, '');
+  const cleanImpAddr = stripDot(imp.address);
+  const cleanSupAddr = stripDot(supAddr);
+
+  return {
+    letterType,
+    dateLine: `${imp.cityState} a ${dateStr}`,
+    importer: {
+      ...imp,
+      address: cleanImpAddr,
+    },
+    customsOffice: selectedOffice,
+    broker: {
+      name: String(ambiente.brokerName || selectedBroker?.name || 'ROBERTO ROCHA GONZALEZ')
+        .replace(/·.*$/, '')
+        .trim()
+        .toUpperCase(),
+      patent: String(ambiente.brokerPatent || selectedBroker?.patent || '3904').trim(),
+    },
+    supplier: {
+      name: supName,
+      address: cleanSupAddr,
+      taxId: supTaxId,
+    },
+    invoiceNumber: invNo,
+    invoiceDate: invDate,
+    poNumber: poNo,
+    includePo,
+    originCountry: String(ambiente.originCountry || 'CHINA').toUpperCase(),
+    incoterm: String(ambiente.incoterm || 'FOB').toUpperCase(),
+    brand,
+    umc: String(ambiente.umcLabel || 'PIEZA').toUpperCase(),
+    fleteUsd,
+    seguroUsd,
+    blNumber: blNo,
+    containerList: containerListFormatted,
+    containerCount: rawContainers.length,
+    noPrevioRows,
+    noPrevioTotalUsd,
+    extraNote318: String(ambiente.commercialDescriptionsNote || '').trim(),
+    clarification: {
+      fraction: String(ambiente.clarificationFraction || '94037003.00').trim(),
+      description: String(ambiente.clarificationDescription || 'MESA PLEGABLE DE PLASTICO').trim(),
+      nomFull: String(
+        ambiente.clarificationNom ||
+          'NOM-133/3-SCFI-1999 (Únicamente corrales y/o encierros para infantes)'
+      ).trim(),
+      nomShort: String(ambiente.clarificationNomShort || 'NOM-133/3-SCFI-1999').trim(),
+      reason: String(
+        ambiente.clarificationReason || 'no se trata de corrales y/o encierros para infantes'
+      ).trim(),
+      use: String(ambiente.clarificationUse || 'Venta al Público').trim(),
+    },
+  };
+}
+
+export function generateCustomsLetterText(params = {}) {
+  const m = buildCustomsLetterModel(params);
+  const fmtMoney = (v) =>
+    `$${Number(v || 0).toLocaleString('en-US', {
+      minimumFractionDigits: 2,
+      maximumFractionDigits: 2,
+    })}`;
+
+  if (m.letterType === 'no_previo') {
+    const tableLines = m.noPrevioRows
+      .map((r) => `| ${r.factura} | ${r.descripcion} | ${fmtMoney(r.valorUsd)} |`)
+      .join('\n');
+
+    return [
+      m.dateLine,
+      ``,
+      `A.A. ${m.broker.name}`,
+      `Patente ${m.broker.patent}`,
+      ``,
+      `${m.importer.name} representada por ${m.importer.legalRepName} con domicilio fiscal ubicado en: ${m.importer.address} y RFC: ${m.importer.rfc} acreditando conforme el artículo 19 del Código Fiscal de la Federación mediante ${m.importer.notaryDeed} Por medio del presente expongo la siguiente solicitud: En relación con el despacho aduanero de IMPORTACION que le hemos encomendado por la ${m.customsOffice.label} de la mercancía amparada por las facturas números:`,
+      ``,
+      `| FACTURA | DESCRIPCION | VALOR USD |`,
+      tableLines,
+      `| | | TOTAL: ${fmtMoney(m.noPrevioTotalUsd)} USD |`,
+      ``,
+      `Corresponden a la mercancía importada en los siguientes contenedores: ${m.containerList}, amparados con el B/L Máster // House: ${m.blNumber}${m.includePo ? ` (Orden de Compra: ${m.poNumber})` : ''}.`,
+      ``,
+      `En virtud de que la naturaleza y características de esas mercancías no hace factible realizar la manipulación necesaria para llevar a cabo un reconocimiento previo de las mismas sin que con ello se le ocasionen daños tanto al producto como a su empaque, a través de la presente solicitamos y autorizamos a usted lleve a cabo el trámite de dicha IMPORTACION siguiendo las instrucciones que a continuación detallamos:`,
+      ``,
+      `Deberá efectuar el despacho de esos contenedores SIN EFECTUARLES RECONOCIMIENTO PREVIO, en el entendido de que, mi representada reconoce que usted y su personal al seguir esta instrucción no podrán corroborar físicamente que las cantidades de mercancías y sus descripciones detalladas en las facturas corresponden a las que vienen contenidas en los bultos, ni que los números de identificación individual que le proporcionamos en el listado corresponden total o parcialmente en efecto a los que vienen señalados en las mercancías cuyo despacho le hemos encomendado, misma situación con los sellos de los contenedores asignados desde origen y que no pueden ser corroborados por dicha instrucción de no realizar reconocimiento previo.`,
+      ``,
+      `Se expresa pleno conocimiento de que ustedes como mi agente aduanal autorizado mediante encargo conferido se acogen a los beneficios de excluyentes de responsabilidad expresados en el artículo 54 de la Ley Aduanera en vigor.`,
+      ``,
+      `En este sentido, le manifiesto que conozco las consecuencias legales que pudieran generarse de existir diferencias entre las mercancías declaradas en los documentos y aquellas que físicamente se presenten al despacho, así como los gastos inherentes al contenedor, motivo por el cual, la empresa que represento asume cualquier responsabilidad de carácter económico o legal que de tal inexactitud se pudiera generar, dentro de lo cual se incluye nuestro compromiso de efectuar el pago de las multas y omisión de contribuciones que llegaran a imponerse.`,
+      ``,
+      `Sin más por el momento quedo de usted.`,
+      ``,
+      `ATENTAMENTE`,
+      `________________________________`,
+      `${m.importer.legalRepName}`,
+      `${m.importer.legalRepRfc}`,
+      `Representante Legal de ${m.importer.name}`,
+    ].join('\n');
+  }
+
+  if (m.letterType === 'aclaratoria') {
+    return [
+      `CARTA ACLARATORIA`,
+      m.dateLine,
+      ``,
+      `AGENCIA NACIONAL DE ADUANAS DE MEXICO`,
+      `SECRETARIA DE HACIENDA Y CREDITO PUBLICO`,
+      `${m.customsOffice.titular}`,
+      `${m.customsOffice.cargo}`,
+      `P r e s e n t e.`,
+      ``,
+      `${m.importer.legalRepTitlePrefix ? `${m.importer.legalRepTitlePrefix} ` : ''}${m.importer.legalRepName}, representante legal de la empresa ${m.importer.name} con RFC ${m.importer.rfc} y con domicilio fiscal en ${m.importer.address} así como para oír y recibir todo tipo de notificaciones con número de teléfono ${m.importer.phone}, con personalidad que acredito bajo ${m.importer.notaryDeed} y con correo electrónico ${m.importer.email}, comparezco ante Ud para hacer de su conocimiento lo siguiente:`,
+      ``,
+      `Factura: ${m.invoiceNumber}`,
+      ...(m.includePo ? [`Orden de Compra (PO): ${m.poNumber}`] : []),
+      `Proveedor: ${m.supplier.name}`,
+      ``,
+      `Así mismo que estamos importando:`,
+      `FRACCION: ${m.clarification.fraction}`,
+      `DESCRIPCION: ${m.clarification.description}`,
+      `Mismos que se encuentran sujetos a ${m.clarification.nomFull}`,
+      ``,
+      `El presente es con el fin de aclarar que nuestro producto no se encuentra sujeto a dicha ${m.clarification.nomShort} toda vez que ${m.clarification.reason}.`,
+      `Así mismo que el uso del producto es: ${m.clarification.use}`,
+      ``,
+      `Sin más por el momento me reitero a sus órdenes para cualquier duda o aclaración.`,
+      ``,
+      `Atentamente,`,
+      `${m.importer.legalRepName}`,
+      `Representante Legal de ${m.importer.name}`,
+    ].join('\n');
+  }
+
+  // Default: Carta Regla 3.1.8 RGCE (Exact format from Manzanillo & Lázaro Cárdenas templates)
+  return [
+    m.dateLine,
+    ``,
+    `AGENCIA NACIONAL DE ADUANAS DE MEXICO`,
+    `SECRETARIA DE HACIENDA Y CREDITO PUBLICO`,
+    `${m.customsOffice.titular}`,
+    `${m.customsOffice.cargo}`,
+    `PRESENTE`,
+    ``,
+    `Yo ${m.importer.legalRepName} en mi carácter de representante legal de la empresa ${m.importer.name} con RFC: ${m.importer.rfc} domicilio fiscal ubicado en ${m.importer.address} comparezco y expongo bajo protesta de decir verdad`,
+    ``,
+    `Traducción y desglose conforme al Art 65 y Art 36-A fracción I de la Ley Aduanera en Vigor y Regla 3.1.8 de las Reglas Generales de Comercio Exterior vigentes:`,
+    ``,
+    `Importador: ${m.importer.name}`,
+    `Domicilio fiscal: ${m.importer.address}.`,
+    `RFC: ${m.importer.rfc}`,
+    `Factura Comercial No: ${m.invoiceNumber} de fecha: ${m.invoiceDate}`,
+    ...(m.includePo ? [`Orden de Compra (PO): ${m.poNumber}`] : []),
+    `Proveedor: ${m.supplier.name}`,
+    `Domicilio: ${m.supplier.address}.`,
+    `Tax ID: ${m.supplier.taxId}`,
+    `Origen: ${m.originCountry}`,
+    `Incoterm: ${m.incoterm}`,
+    `Marca: ${m.brand}`,
+    `UMC: ${m.umc}`,
+    `Fletes: ${fmtMoney(m.fleteUsd)} USD`,
+    `Seguro: ${fmtMoney(m.seguroUsd)} USD`,
+    ``,
+    `Declaro bajo protesta de decir verdad:`,
+    ...(m.extraNote318 ? [m.extraNote318, ``] : []),
+    `Sin más por el momento protesto lo necesario`,
+    ``,
+    `${m.importer.legalRepName}`,
+    `Representante Legal de ${m.importer.name}`,
+  ].join('\n');
+}
+
+// Quote-aware TSV/CSV row parser so Excel multi-line cells ("SN-F180-19\nWHITE\n...") stay as ONE cell
+function parseExcelTsvRows(text = '') {
+  const rows = [];
+  let row = [];
+  let cell = '';
+  let inQuotes = false;
+  const s = String(text || '');
+
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    const next = s[i + 1];
+
+    if (inQuotes) {
+      if (ch === '"' && next === '"') {
+        cell += '"';
+        i++;
+      } else if (ch === '"') {
+        inQuotes = false;
+      } else {
+        cell += ch;
+      }
+    } else {
+      if (ch === '"' && cell.trim() === '') {
+        inQuotes = true;
+      } else if (ch === '\t') {
+        row.push(cell.trim());
+        cell = '';
+      } else if (ch === '\r' && next === '\n') {
+        row.push(cell.trim());
+        rows.push(row);
+        row = [];
+        cell = '';
+        i++;
+      } else if (ch === '\n' || ch === '\r') {
+        row.push(cell.trim());
+        rows.push(row);
+        row = [];
+        cell = '';
+      } else {
+        cell += ch;
+      }
+    }
+  }
+  if (cell.length > 0 || row.length > 0) {
+    row.push(cell.trim());
+    rows.push(row);
+  }
+  return rows.filter((r) => r.some((c) => c.length > 0));
+}
+
+// Parses tab-separated rows copied straight from an Excel Commercial Invoice / Packing List Container Breakdown
+export function parseExcelPasteContainers(
+  pastedText = '',
+  defaultDispatchOrOpts = '-00'
+) {
+  const opts =
+    typeof defaultDispatchOrOpts === 'object' && defaultDispatchOrOpts !== null
+      ? defaultDispatchOrOpts
+      : { defaultDispatch: defaultDispatchOrOpts || '-00' };
+  const defaultDispatch = opts.defaultDispatch || '-00';
+  const skuMappings = Array.isArray(opts.skuMappings) ? opts.skuMappings : [];
+  const poItems = Array.isArray(opts.poItems) ? opts.poItems : [];
+
+  const rows = parseExcelTsvRows(pastedText);
+  if (rows.length === 0) return [];
+
+  const num = (val) => {
+    const cleaned = String(val || '').replace(/[^0-9.-]/g, '');
+    if (!cleaned) return NaN;
+    const n = Number(cleaned);
+    return Number.isFinite(n) ? n : NaN;
+  };
+  const isPureNumberCell = (val) =>
+    /^[\s$]*[\d,]+(?:\.\d+)?\s*(?:KGS?|CTNS?|PCS|PKGS?|CBM|M3)?$/i.test(String(val || '').trim());
+
+  // 1. Detect column map from header rows (supports 2-row merged Excel headers like Quantity -> CTNS | PCS | Unit G.W. | G.W. | Unit N.W. | N.W. | Meas.(CBM))
+  const colMap = {
+    ctns: -1,
+    pcs: -1,
+    unitGw: -1,
+    gw: -1,
+    unitNw: -1,
+    nw: -1,
+    cbm: -1,
+  };
+
+  const isHeaderRow = (cols) => {
+    const joined = cols.join(' ').toUpperCase();
+    const hasContainer = /\b[A-Z]{4}\d{7}\b/.test(joined);
+    if (hasContainer) return false;
+    const headerHits = [
+      /\bQUANTITY\b/,
+      /\bCTNS?\b/,
+      /\bCARTONS?\b/,
+      /\bPCS\b/,
+      /\bQTY\b/,
+      /G\.?\s*W\.?/,
+      /N\.?\s*W\.?/,
+      /GROSS\s*WEIGHT/,
+      /NET\s*WEIGHT/,
+      /\bMEAS\b/,
+      /\bCBM\b/,
+      /\bCONTAINER\b/,
+      /\bCONTENEDOR\b/,
+      /\bITEM\s*NO\b/,
+      /\bDESCRIPTION\b/,
+    ].filter((rx) => rx.test(joined)).length;
+    return headerHits >= 2 || (headerHits >= 1 && !cols.some((c) => isPureNumberCell(c)));
+  };
+
+  for (const cols of rows) {
+    if (!isHeaderRow(cols)) continue;
+    cols.forEach((rawCell, idx) => {
+      const c = rawCell.toUpperCase().replace(/\s+/g, ' ');
+      if (!c) return;
+      if (/\b(CTNS?|CARTONS?|PKGS?|PACKAGES?|BULTOS)\b/.test(c)) colMap.ctns = idx;
+      else if (/\b(PCS|PIECES|PIEZAS|QTY)\b/.test(c) && !/UNIT/.test(c)) colMap.pcs = idx;
+      else if (/UNIT.*(G\.?\s*W|GROSS)/.test(c)) colMap.unitGw = idx;
+      else if (/(G\.?\s*W|GROSS\s*WEIGHT|PESO\s*BRUTO)/.test(c) && !/UNIT/.test(c)) colMap.gw = idx;
+      else if (/UNIT.*(N\.?\s*W|NET)/.test(c)) colMap.unitNw = idx;
+      else if (/(N\.?\s*W|NET\s*WEIGHT|PESO\s*NETO)/.test(c) && !/UNIT/.test(c)) colMap.nw = idx;
+      else if (/\b(MEAS|CBM|VOL|M3)\b/.test(c)) colMap.cbm = idx;
+    });
+  }
+
+  // Build normalized lookup list for Supplier SKUs and Internal SKUs (longest match first)
+  const knownRefs = [];
+  for (const m of skuMappings) {
+    const supSku = String(m.supplier_sku || '').trim();
+    const intSku = String(m.internal_sku || m.sku || '').trim();
+    if (supSku) {
+      knownRefs.push({
+        token: supSku.toUpperCase(),
+        label: intSku ? `${supSku} (${intSku})` : supSku,
+      });
+    }
+  }
+  for (const it of poItems) {
+    const intSku = String(it.sku || it.products?.sku || '').trim();
+    const supSku = String(it.supplier_sku || '').trim();
+    if (supSku && !knownRefs.some((k) => k.token === supSku.toUpperCase())) {
+      knownRefs.push({
+        token: supSku.toUpperCase(),
+        label: intSku ? `${supSku} (${intSku})` : supSku,
+      });
+    }
+    if (intSku && !knownRefs.some((k) => k.token === intSku.toUpperCase())) {
+      knownRefs.push({
+        token: intSku.toUpperCase(),
+        label: supSku ? `${supSku} (${intSku})` : intSku,
+      });
+    }
+  }
+  knownRefs.sort((a, b) => b.token.length - a.token.length);
+
+  const matchSkuInText = (rawText) => {
+    const upper = String(rawText || '').toUpperCase();
+    if (!upper) return '';
+    for (const ref of knownRefs) {
+      if (upper.includes(ref.token)) return ref.label;
+    }
+    // Generic supplier model code (e.g. SN-F180-19, FM-3045, GL54)
+    const generic = upper.match(/\b([A-Z]{2,5}-[A-Z0-9]{2,6}(?:-[A-Z0-9]{1,5})?|GL\d{1,3}[A-Z0-9-]*)\b/);
+    if (generic && !/^(UNIT|KGS|PCS|CTNS|CBM|FOB|CIF|EXW|40HQ|40GP|20GP)$/.test(generic[1])) {
+      return generic[1];
+    }
+    return '';
+  };
+
+  // 2. Parse container header rows and product breakdown rows
+  const containersMap = new Map();
+  let activeContainerNo = '';
+
+  for (const cols of rows) {
+    if (isHeaderRow(cols)) continue;
+
+    const joined = cols.join(' ').trim();
+    const upperJoined = joined.toUpperCase();
+
+    // Skip TOTAL / SUBTOTAL rows
+    if (/^\s*(SUB)?TOTAL\b/.test(upperJoined)) continue;
+
+    // Detect ISO container number (4 letters + 7 digits), with optional "/SEAL" right after
+    let foundCnt = '';
+    let foundSeal = '';
+    let cntColIdx = -1;
+    for (let i = 0; i < cols.length; i++) {
+      const m = cols[i]
+        .toUpperCase()
+        .match(/\b([A-Z]{4}\d{7})(?:\s*[/\\-]\s*([A-Z0-9]{4,18}))?\b/);
+      if (m) {
+        foundCnt = m[1];
+        foundSeal = m[2] || '';
+        cntColIdx = i;
+        break;
+      }
+    }
+
+    if (foundCnt) {
+      activeContainerNo = foundCnt;
+      if (!containersMap.has(foundCnt)) {
+        const idx = containersMap.size + 1;
+        containersMap.set(foundCnt, {
+          id: `cnt-paste-${Date.now()}-${idx}`,
+          containerNumber: foundCnt,
+          sealNumber: foundSeal,
+          type: '40HQ',
+          packages: 0,
+          grossWeightKg: 0,
+          netWeightKg: 0,
+          cbm: 0,
+          dispatchCode: idx <= 2 ? defaultDispatch : '-01',
+          skuItems: [],
+        });
+      } else if (foundSeal && !containersMap.get(foundCnt).sealNumber) {
+        containersMap.get(foundCnt).sealNumber = foundSeal;
+      }
+
+      // Check if this same row ALSO has product numbers (single-line format) or if it's a container sub-header row (Image 3 format)
+      const otherNonEmpty = cols.filter((c, i) => i !== cntColIdx && c.length > 0);
+      const hasNumbersOnCntRow = otherNonEmpty.some((c) => isPureNumberCell(c));
+      if (!hasNumbersOnCntRow) {
+        continue; // Pure container header row like "WHSU8155936/WHLX774124"
+      }
+    }
+
+    // Do NOT create phantom CNT-1 before we have seen a real container!
+    if (!activeContainerNo || !containersMap.has(activeContainerNo)) {
+      continue;
+    }
+
+    const entry = containersMap.get(activeContainerNo);
+
+    // Detect container type if mentioned
+    const typeM = upperJoined.match(/\b(20GP|40GP|40HQ|40HC|45HQ)\b/);
+    if (typeM) entry.type = typeM[1] === '40HC' ? '40HQ' : typeM[1];
+
+    // Identify SKU from text columns
+    const textCells = cols.filter((c, i) => i !== cntColIdx && c && !isPureNumberCell(c));
+    const skuLabel = matchSkuInText(textCells.join(' '));
+
+    // Extract quantities & weights using detected column map first, then smart numeric pattern fallback
+    let ctns = colMap.ctns >= 0 ? num(cols[colMap.ctns]) : NaN;
+    let pcs = colMap.pcs >= 0 ? num(cols[colMap.pcs]) : NaN;
+    let gw = colMap.gw >= 0 ? num(cols[colMap.gw]) : NaN;
+    let nw = colMap.nw >= 0 ? num(cols[colMap.nw]) : NaN;
+    let cbm = colMap.cbm >= 0 ? num(cols[colMap.cbm]) : NaN;
+
+    // Fallback when user copied rows WITHOUT headers
+    const numericCells = cols
+      .filter((c, i) => i !== cntColIdx && isPureNumberCell(c))
+      .map((c) => num(c))
+      .filter((n) => !Number.isNaN(n));
+
+    if (Number.isNaN(ctns) && Number.isNaN(gw) && numericCells.length > 0) {
+      if (numericCells.length >= 6) {
+        // Common Chinese Packing List layout: [CTNS, PCS, Unit GW, Total GW, Unit NW, Total NW, CBM?]
+        ctns = numericCells[0];
+        pcs = numericCells[1];
+        gw = numericCells[3];
+        nw = numericCells[5];
+        if (numericCells[6] !== undefined) cbm = numericCells[6];
+      } else if (numericCells.length === 5) {
+        // [CTNS, PCS, Total GW, Total NW, CBM]
+        ctns = numericCells[0];
+        pcs = numericCells[1];
+        gw = numericCells[2];
+        nw = numericCells[3];
+        cbm = numericCells[4];
+      } else if (numericCells.length === 4) {
+        // [CTNS, PCS, Total GW, CBM] or [CTNS, Unit GW, Total GW, CBM]
+        ctns = numericCells[0];
+        pcs = numericCells[1] >= 10 && numericCells[1] >= ctns * 0.5 ? numericCells[1] : ctns;
+        gw = numericCells[2];
+        cbm = numericCells[3];
+      } else if (numericCells.length === 3) {
+        // [PCS/CTNS, CTNS/GW, GW]
+        ctns = numericCells[0];
+        pcs = numericCells[0];
+        gw = numericCells[2] > numericCells[1] ? numericCells[2] : numericCells[1];
+      } else if (numericCells.length === 2) {
+        ctns = numericCells[0];
+        pcs = numericCells[0];
+        gw = numericCells[1];
+      }
+    }
+
+    const rowCtns = Number.isFinite(ctns) && ctns > 0 ? ctns : 0;
+    const rowPcs = Number.isFinite(pcs) && pcs > 0 ? pcs : rowCtns;
+    const rowGw = Number.isFinite(gw) && gw > 0 ? gw : 0;
+    const rowNw = Number.isFinite(nw) && nw > 0 ? nw : 0;
+    const rowCbm = Number.isFinite(cbm) && cbm > 0 ? cbm : 0;
+
+    if (skuLabel && rowPcs > 0) {
+      const existingSku = entry.skuItems.find((s) => s.sku === skuLabel);
+      if (existingSku) {
+        existingSku.qty += rowPcs;
+        existingSku.packages += rowCtns;
+        existingSku.grossWeightKg = Number((existingSku.grossWeightKg + rowGw).toFixed(2));
+      } else {
+        entry.skuItems.push({
+          sku: skuLabel,
+          qty: rowPcs,
+          packages: rowCtns,
+          grossWeightKg: rowGw,
+        });
+      }
+    }
+
+    entry.packages = Number(entry.packages || 0) + rowCtns;
+    entry.grossWeightKg = Number((Number(entry.grossWeightKg || 0) + rowGw).toFixed(2));
+    entry.netWeightKg = Number((Number(entry.netWeightKg || 0) + rowNw).toFixed(2));
+    entry.cbm = Number((Number(entry.cbm || 0) + rowCbm).toFixed(3));
+  }
+
+  return Array.from(containersMap.values()).map((c) => ({
+    ...c,
+    packages: c.packages ? String(c.packages) : '',
+    grossWeightKg: c.grossWeightKg ? c.grossWeightKg.toFixed(2) : '',
+    netWeightKg: c.netWeightKg ? c.netWeightKg.toFixed(2) : '',
+    cbm: c.cbm ? String(c.cbm) : '',
+    skuBreakdownText: (c.skuItems || [])
+      .map((s) => `${s.sku}: ${Number(s.qty).toLocaleString('en-US')}`)
+      .join(', '),
+  }));
+}
+
+const CONTRACT_TAG_PREFIX = '<!--FT_CONTRACT_2027:';
+const CONTRACT_TAG_SUFFIX = '-->';
+
+export function stripSupplierContractTag(rawNotes = '') {
+  if (typeof rawNotes !== 'string') return '';
+  const sIdx = rawNotes.indexOf(CONTRACT_TAG_PREFIX);
+  if (sIdx === -1) return rawNotes.trim();
+  const eIdx = rawNotes.indexOf(CONTRACT_TAG_SUFFIX, sIdx);
+  if (eIdx === -1) return rawNotes.trim();
+  return (rawNotes.slice(0, sIdx) + rawNotes.slice(eIdx + CONTRACT_TAG_SUFFIX.length)).trim();
+}
+
+export function extractSupplierContract(supplier = {}) {
+  const shortCode = String(supplier?.short_name || supplier?.shortName || supplier?.company_name || 'SUP')
+    .toUpperCase()
+    .replace(/[^A-Z0-9]/g, '')
+    .slice(0, 12);
+
+  const defaults = {
+    contractNumber: `CM-2027-${shortCode || '001'}`,
+    startDate: '2027-01-01',
+    endDate: '2027-12-31',
+    status: 'pending_signature', // 'pending_signature' | 'signed'
+    signerName: supplier?.contact_name || '',
+    signerTitle: 'Authorized Legal Representative / Export Director',
+    signedAt: '',
+    signatureDataUrl: '',
+    redChopDataUrl: '',
+    signedPdfPath: '',
+    signedPdfName: '',
+    documentHash: '',
+    incoterm: supplier?.default_incoterm || 'FOB',
+    paymentTerms: supplier?.payment_terms || '30% T/T deposit, 70% T/T against B/L copy',
+    vinculacion: 'NO',
+    profileConfirmed: false,
+    profileConfirmedAt: '',
+    loadingPorts: [],
+  };
+
+  if (typeof supplier?.notes === 'string') {
+    const sIdx = supplier.notes.indexOf(CONTRACT_TAG_PREFIX);
+    if (sIdx !== -1) {
+      const eIdx = supplier.notes.indexOf(CONTRACT_TAG_SUFFIX, sIdx);
+      if (eIdx !== -1) {
+        try {
+          const parsed = JSON.parse(
+            supplier.notes.slice(sIdx + CONTRACT_TAG_PREFIX.length, eIdx)
+          );
+          const merged = { ...defaults, ...parsed };
+          merged.loadingPorts = Array.isArray(merged.loadingPorts)
+            ? merged.loadingPorts.map((p) => String(p || '').trim()).filter(Boolean)
+            : [];
+          return merged;
+        } catch {}
+      }
+    }
+  }
+  return defaults;
+}
+
+export function embedSupplierContractInNotes(rawNotes = '', contractData = {}) {
+  let clean = typeof rawNotes === 'string' ? rawNotes : '';
+  const sIdx = clean.indexOf(CONTRACT_TAG_PREFIX);
+  if (sIdx !== -1) {
+    const eIdx = clean.indexOf(CONTRACT_TAG_SUFFIX, sIdx);
+    if (eIdx !== -1) {
+      clean = (clean.slice(0, sIdx) + clean.slice(eIdx + CONTRACT_TAG_SUFFIX.length)).trim();
+    }
+  }
+  const tag = `${CONTRACT_TAG_PREFIX}${JSON.stringify(contractData)}${CONTRACT_TAG_SUFFIX}`;
+  return clean ? `${clean}\n${tag}` : tag;
+}
+
+// Bilingual (EN / ES) 2027 Master International Supply & Manufacturing Agreement compliant with Mexican Customs Art. 59 III, Arts. 64-68 LA & Art. 81 VII RLA
+export function generateMasterSupplyContract2027Text({
+  supplier = {},
+  importerProfile = {},
+  contractData = {},
+}) {
+  const impName = importerProfile?.name || 'GREENLAND PRODUCTS S.A. DE C.V.';
+  const impRfc = importerProfile?.rfc || 'GPR230911971';
+  const impAddr =
+    importerProfile?.address ||
+    'BLVD. VITO ALESSIO ROBLES No. Ext. 3550 No. Int. 9, COL. NAZARIO S ORTIZ GARZA, SALTILLO, C.P. 25100, COAHUILA, MÉXICO';
+
+  const supName =
+    supplier?.company_name || supplier?.name || 'FOREIGN MANUFACTURER CO., LTD.';
+  const supTaxId = supplier?.tax_id || supplier?.taxId || 'PENDING TAX ID';
+  const supAddr = supplier?.address || 'CHINA';
+  const cNum = contractData?.contractNumber || 'CM-2027-001';
+  const incoterm = contractData?.incoterm || supplier?.default_incoterm || 'FOB';
+  const paymentTerms =
+    contractData?.paymentTerms ||
+    supplier?.payment_terms ||
+    '30% T/T deposit upon PO confirmation, 70% T/T against B/L copy';
+
+  return [
+    `MASTER INTERNATIONAL SUPPLY & MANUFACTURING AGREEMENT (2027)`,
+    `CONTRATO MARCO ANUAL DE SUMINISTRO INTERNACIONAL (ART. 59 III LA Y ART. 81 VII RLA)`,
+    `Contract No. / Folio: ${cNum} | Effective Term / Vigencia: January 1, 2027 – December 31, 2027`,
+    `================================================================================`,
+    ``,
+    `1. IDENTIFICATION OF THE PARTIES & NON-AFFILIATION (IDENTIFICACIÓN DE LAS PARTES Y NO VINCULACIÓN - ART. 64 LA)`,
+    `• BUYER / IMPORTADOR (COMPRADOR):`,
+    `  Legal Name / Razón Social: ${impName}`,
+    `  Mexican Tax ID / RFC: ${impRfc}`,
+    `  Fiscal Address / Domicilio Fiscal: ${impAddr}`,
+    ``,
+    `• SELLER / MANUFACTURER (PROVEEDOR EXTRANJERO):`,
+    `  Legal Name / Razón Social: ${supName}`,
+    `  Unified Social Credit Code / Tax ID: ${supTaxId}`,
+    `  Registered Factory Address & Postal Code / Domicilio Completo: ${supAddr}`,
+    ``,
+    `• CORPORATE NON-AFFILIATION DECLARATION (DECLARACIÓN DE NO VINCULACIÓN):`,
+    `  Both parties expressly declare under oath that NO corporate, shareholding, or management affiliation exists between Buyer and Seller ("VINCULACIÓN: NO") within the meaning of Article 68 of the Mexican Customs Law (Ley Aduanera), and all prices reflect arm's-length transaction values.`,
+    ``,
+    `2. OBJECT, PURCHASE ORDERS & CROSS-TRACEABILITY (OBJETO, ÓRDENES DE COMPRA Y TRAZABILIDAD - ART. 81 VII RLA)`,
+    `  This Master Agreement governs all international sales of merchandise manufactured by Seller for Buyer during the 2027 fiscal year (01/Jan/2027 to 31/Dec/2027).`,
+    `  Each individual shipment shall be requested via a numbered Purchase Order (PO) issued by Buyer and confirmed by Seller, and invoiced via a Commercial Invoice (Documento Equivalente) that strictly references the corresponding PO number and wire transfer payments (T/T Swift).`,
+    ``,
+    `3. MANDATORY COMMERCIAL INVOICE REQUIREMENTS (REQUISITOS DE FACTURA COMERCIAL - ART. 36-A LA & REGLA 3.1.8 RGCE)`,
+    `  Seller agrees that every Commercial Invoice issued under this Agreement must state:`,
+    `  (a) Exact Place and Date of Issue; (b) Unique Invoice Number; (c) Seller's full legal name, Tax ID (${supTaxId}), and complete address including Postal/Zip Code; (d) Buyer's full legal name (${impName}), RFC (${impRfc}), and fiscal address; (e) Detailed commercial description of each item (internal SKU codes alone are prohibited), commercial unit of measure (UMC), quantity, unit price, and total value; (f) Brand, model, or technical specification; (g) Agreed INCOTERM (${incoterm}); and (h) Currency (USD) and any itemized commercial discounts.`,
+    ``,
+    `4. TRANSACTION VALUE, CURRENCY, INCOTERM & PAYMENT TERMS (PRECIO, MONEDA, INCOTERM Y PAGO - ARTS. 64 Y 65 LA)`,
+    `  • Currency / Moneda: United States Dollars (USD).`,
+    `  • Agreed INCOTERM / Incoterm Pactado: ${incoterm} (Incoterms® 2020), defining the exact allocation of inland origin charges, ocean freight, and marine insurance under Article 65 of the Mexican Customs Law.`,
+    `  • Payment Terms / Condiciones de Pago: ${paymentTerms}, payable exclusively via international bank wire transfer (T/T) from Buyer's corporate bank account to Seller's registered corporate bank account.`,
+    ``,
+    `5. ROYALTIES, COMMISSIONS & POST-IMPORTATION ADJUSTMENTS (REGALÍAS, COMISIONES Y DESCUENTOS - ARTS. 65 Y 66 LA)`,
+    `  The parties confirm that NO undisclosed royalties, license fees, subsequent proceeds, or brokerage commissions are payable by Buyer as a condition of sale of the goods (USD $0.00). Any commercial discount or rebate must be explicitly itemized on the Commercial Invoice or supported by a formal Credit Note prior to customs clearance.`,
+    ``,
+    `6. EXECUTION BY HANDWRITTEN SIGNATURE AND/OR OFFICIAL COMPANY RED CHOP (FIRMA AUTÓGRAFA Y SELLO OFICIAL DE LA EMPRESA)`,
+    `  This Master Agreement is executed electronically and/or with the Seller's Official Company Red Chop (公章 / 合同专用章) and the authorized representative's signature, effective January 1, 2027 through December 31, 2027.`,
+  ].join('\n');
+}

@@ -26,7 +26,13 @@ export default async function ForeignTradePage() {
     if (data.length < pageSize) break;
   }
 
-  const [{ data: skuMappings }, { data: rawManufacturers }, { data: fiscalProfile }] = await Promise.all([
+  const [
+    { data: skuMappings },
+    { data: rawManufacturers },
+    { data: fiscalProfile },
+    { data: rawPurchaseOrders },
+    { data: rawReceptions },
+  ] = await Promise.all([
     supabase
       .from('supplier_sku_mapping')
       .select('product_id, supplier_id, supplier_sku, unit_price_usd'),
@@ -41,6 +47,14 @@ export default async function ForeignTradePage() {
       .select('legal_name, full_name, rfc, fiscal_address')
       .eq('user_id', user.id)
       .maybeSingle(),
+    supabase
+      .from('purchase_orders')
+      .select('*, items:purchase_order_items(id, product_id, quantity, unit_price_usd, products(name, sku))')
+      .order('created_at', { ascending: false }),
+    supabase
+      .from('container_receptions')
+      .select('id, purchase_order_id, operation_number, customs_broker_ref, bl_number, status, docs:reception_documents(*)')
+      .order('created_at', { ascending: false }),
   ]);
 
   const mappingByProduct = new Map(
@@ -70,6 +84,7 @@ export default async function ForeignTradePage() {
     zipCode: m.postal_code || m.zip_code || '',
     address: m.address || '',
     defaultIncoterm: m.default_incoterm || 'FOB',
+    notes: m.notes || '',
   }));
 
   const formatFiscalAddress = (fa) => {
@@ -105,6 +120,8 @@ export default async function ForeignTradePage() {
       products={products}
       manufacturers={manufacturers}
       importerFiscalProfile={importerFiscalProfile}
+      purchaseOrders={rawPurchaseOrders || []}
+      receptions={rawReceptions || []}
     />
   );
 }

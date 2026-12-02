@@ -14,51 +14,80 @@ const DashboardSidebar = ({ isOpen, onClose, userRole, actualRole, subRole }) =>
   // Impersonation state
   const [distributors, setDistributors] = useState([]);
   const [selectedDistId, setSelectedDistId] = useState('');
+  const [manufacturers, setManufacturers] = useState([]);
+  const [selectedMfgId, setSelectedMfgId] = useState('');
   const [isImpersonating, setIsImpersonating] = useState(false);
   const [impersonatedName, setImpersonatedName] = useState('');
 
   const isSuperAdmin = actualRole === 'admin' && subRole === 'super_admin';
   const isDistributorPro = userRole === 'distributor' && subRole === 'distributor_pro';
 
-  // Load distributors list and check current impersonation state
+  // Load distributors & manufacturers list and check current impersonation state
   useEffect(() => {
     if (!isSuperAdmin) return;
 
     const testRole = sessionStorage.getItem('test_view_role');
     const testDistId = sessionStorage.getItem('test_view_distributor_id');
+    const testMfgId = sessionStorage.getItem('test_view_manufacturer_id');
     const testDistName = sessionStorage.getItem('test_distributor_name');
     if (testRole === 'distributor' && testDistId) {
       setIsImpersonating(true);
       setSelectedDistId(testDistId);
       setImpersonatedName(testDistName || 'Distribuidor');
+    } else if (testRole === 'supplier' && testMfgId) {
+      setIsImpersonating(true);
+      setSelectedMfgId(testMfgId);
+      setImpersonatedName(testDistName || 'Fabricante');
     }
 
-    // Fetch distributors
-    const fetchDistributors = async () => {
-      const { data } = await supabase
-        .from('profiles')
-        .select('id, full_name, email, client_number')
-        .eq('role', 'distributor')
-        .eq('is_active', true)
-        .order('full_name', { ascending: true });
-      setDistributors(data || []);
+    // Fetch distributors & manufacturers
+    const fetchImpersonationTargets = async () => {
+      const [{ data: distData }, { data: mfgData }] = await Promise.all([
+        supabase
+          .from('profiles')
+          .select('id, full_name, email, client_number')
+          .eq('role', 'distributor')
+          .eq('is_active', true)
+          .order('full_name', { ascending: true }),
+        supabase
+          .from('suppliers')
+          .select('id, short_name, company_name')
+          .eq('type', 'manufacturer')
+          .eq('is_active', true)
+          .order('short_name', { ascending: true }),
+      ]);
+      setDistributors(distData || []);
+      setManufacturers(mfgData || []);
     };
-    fetchDistributors();
+    fetchImpersonationTargets();
   }, [isSuperAdmin]);
 
   const handleStartImpersonation = () => {
     if (!selectedDistId) return;
     const dist = distributors.find(d => d.id === selectedDistId);
     const name = dist?.full_name || dist?.email || 'Distribuidor';
+    sessionStorage.removeItem('test_view_manufacturer_id');
     sessionStorage.setItem('test_view_role', 'distributor');
     sessionStorage.setItem('test_view_distributor_id', selectedDistId);
     sessionStorage.setItem('test_distributor_name', name);
     window.location.href = '/dashboard';
   };
 
+  const handleStartManufacturerImpersonation = () => {
+    if (!selectedMfgId) return;
+    const mfg = manufacturers.find(m => m.id === selectedMfgId);
+    const name = mfg?.short_name || mfg?.company_name || 'Fabricante';
+    sessionStorage.removeItem('test_view_distributor_id');
+    sessionStorage.setItem('test_view_role', 'supplier');
+    sessionStorage.setItem('test_view_manufacturer_id', selectedMfgId);
+    sessionStorage.setItem('test_distributor_name', `Fabricante: ${name}`);
+    window.location.href = '/dashboard/mis-ordenes';
+  };
+
   const handleStopImpersonation = () => {
     sessionStorage.removeItem('test_view_role');
     sessionStorage.removeItem('test_view_distributor_id');
+    sessionStorage.removeItem('test_view_manufacturer_id');
     sessionStorage.removeItem('test_distributor_name');
     window.location.href = '/dashboard';
   };
@@ -215,30 +244,58 @@ const DashboardSidebar = ({ isOpen, onClose, userRole, actualRole, subRole }) =>
         <div className="mt-auto border-t border-[#6a9a04]/10">
           {/* Impersonation Panel — Super Admin Only */}
           {isSuperAdmin && !isImpersonating && (
-            <div className="px-4 py-3 border-b border-slate-200/50">
-              <div className="flex items-center gap-1.5 mb-2">
-                <Eye size={12} className="text-orange-500" />
-                <span className="text-[10px] font-bold uppercase tracking-wider text-orange-500">Ver como Distribuidor</span>
+            <div className="px-4 py-3 border-b border-slate-200/50 space-y-3">
+              <div>
+                <div className="flex items-center gap-1.5 mb-1.5">
+                  <Eye size={12} className="text-orange-500" />
+                  <span className="text-[10px] font-bold uppercase tracking-wider text-orange-500">Ver como Distribuidor</span>
+                </div>
+                <select
+                  value={selectedDistId}
+                  onChange={(e) => setSelectedDistId(e.target.value)}
+                  className="w-full px-2.5 py-1.5 bg-white border border-slate-200 rounded-lg text-xs text-slate-700 outline-none focus:ring-2 focus:ring-orange-300 mb-1.5"
+                >
+                  <option value="">Seleccionar distribuidor...</option>
+                  {distributors.map(d => (
+                    <option key={d.id} value={d.id}>
+                      {d.client_number ? `${d.client_number} — ` : ''}{d.full_name || d.email}
+                    </option>
+                  ))}
+                </select>
+                <button
+                  onClick={handleStartImpersonation}
+                  disabled={!selectedDistId}
+                  className="w-full flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-lg text-[11px] font-bold text-white bg-orange-500 hover:bg-orange-600 disabled:opacity-30 disabled:cursor-not-allowed cursor-pointer transition-all border-none"
+                >
+                  <Eye size={12} /> Activar Vista Distribuidor
+                </button>
               </div>
-              <select
-                value={selectedDistId}
-                onChange={(e) => setSelectedDistId(e.target.value)}
-                className="w-full px-2.5 py-1.5 bg-white border border-slate-200 rounded-lg text-xs text-slate-700 outline-none focus:ring-2 focus:ring-orange-300 mb-2"
-              >
-                <option value="">Seleccionar distribuidor...</option>
-                {distributors.map(d => (
-                  <option key={d.id} value={d.id}>
-                    {d.client_number ? `${d.client_number} — ` : ''}{d.full_name || d.email}
-                  </option>
-                ))}
-              </select>
-              <button
-                onClick={handleStartImpersonation}
-                disabled={!selectedDistId}
-                className="w-full flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-lg text-[11px] font-bold text-white bg-orange-500 hover:bg-orange-600 disabled:opacity-30 disabled:cursor-not-allowed cursor-pointer transition-all border-none"
-              >
-                <Eye size={12} /> Activar Vista
-              </button>
+
+              <div className="pt-2 border-t border-slate-200/50">
+                <div className="flex items-center gap-1.5 mb-1.5">
+                  <Factory size={12} className="text-violet-600" />
+                  <span className="text-[10px] font-bold uppercase tracking-wider text-violet-600">Ver Portal de Fabricante</span>
+                </div>
+                <select
+                  value={selectedMfgId}
+                  onChange={(e) => setSelectedMfgId(e.target.value)}
+                  className="w-full px-2.5 py-1.5 bg-white border border-slate-200 rounded-lg text-xs text-slate-700 outline-none focus:ring-2 focus:ring-violet-300 mb-1.5"
+                >
+                  <option value="">Seleccionar fabricante...</option>
+                  {manufacturers.map(m => (
+                    <option key={m.id} value={m.id}>
+                      {m.short_name || m.company_name}
+                    </option>
+                  ))}
+                </select>
+                <button
+                  onClick={handleStartManufacturerImpersonation}
+                  disabled={!selectedMfgId}
+                  className="w-full flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-lg text-[11px] font-bold text-white bg-violet-700 hover:bg-violet-800 disabled:opacity-30 disabled:cursor-not-allowed cursor-pointer transition-all border-none"
+                >
+                  <Eye size={12} /> Abrir Portal del Fabricante
+                </button>
+              </div>
             </div>
           )}
 

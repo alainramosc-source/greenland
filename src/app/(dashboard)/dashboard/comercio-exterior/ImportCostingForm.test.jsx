@@ -8,6 +8,11 @@ import {
 } from '@/lib/comercio-exterior/pedimento-review.mjs';
 import { generateImportCostingWorkbookBuffer } from '@/lib/comercio-exterior/export-excel.mjs';
 import { compareAddressByFactors, KNOWN_SUPPLIERS } from '@/lib/comercio-exterior/glosa.mjs';
+import {
+  evaluateComplianceRegla318AndArt81,
+  aggregateDispatchesFromContainers,
+  generateCustomsLetterText,
+} from '@/lib/comercio-exterior/operation-ambiente.mjs';
 
 describe('ImportCostingForm & Excel Workbook Model', () => {
   test('reproduces MZ26-9883-00 exact Excel numbers to the centavo', () => {
@@ -228,5 +233,160 @@ describe('ImportCostingForm & Excel Workbook Model', () => {
     expect(mismatchRes.isMismatch).toBe(true);
     expect(mismatchRes.missingFactors).toContain('24');
     expect(mismatchRes.missingFactors).toContain('523181');
+  });
+
+  test('evaluates Regla 3.1.8 RGCE 8 mandatory invoice points, distinguishes fixable 3.1.8 vs refacturacion, aggregates container dispatches, and generates customs letters', () => {
+    const baseInput = {
+      po: { po_number: 'PO-20260910-01' },
+      supplier: {
+        company_name: 'GUANGDONG FREEMAN OUTDOOR CO., LTD.',
+        tax_id: '91441900684402018R',
+        address: 'Building 2, Xiaohe Science Park, No.24, Daxin East Road, Daojiao Town, Dongguan, Guangdong, China. 523181',
+        postal_code: '523181',
+      },
+      importerProfile: {
+        name: 'GREENLAND PRODUCTS S.A. DE C.V.',
+        rfc: 'GPR230911971',
+        address: 'BLVD. VITO ALESSIO ROBLES 3550 INT 9, SALTILLO, C.P. 25100',
+      },
+      poItems: [
+        { sku: 'GL12', name: 'Toldo Plegable 3x4.5 Automatico', quantity: 295, unit_price_usd: 35.98 },
+      ],
+    };
+
+    // Case 1: Omitted INCOTERM -> Fixable via Carta Regla 3.1.8
+    const cmpFixable = evaluateComplianceRegla318AndArt81({
+      ...baseInput,
+      ambiente: {
+        invoiceNumber: 'CI2026910A9',
+        invoiceDate: '10/09/2026',
+        invoicePlaceOfIssue: 'Dongguan, China',
+        incoterm: 'FOB',
+        invoiceOmittedIncoterm: true,
+        priceMatchesPoConfirmed: true,
+      },
+    });
+    expect(cmpFixable.regla318Checks).toHaveLength(8);
+    expect(cmpFixable.needsCarta318).toBe(true);
+    expect(cmpFixable.needsRefacturacion).toBe(false);
+
+    // Case 2: Wrong price/quantity on invoice -> Requires Refacturacion (NOT fixable by Carta 3.1.8)
+    const cmpRefact = evaluateComplianceRegla318AndArt81({
+      ...baseInput,
+      ambiente: {
+        invoiceNumber: 'CI2026910A9',
+        invoiceDate: '10/09/2026',
+        invoicePlaceOfIssue: 'Dongguan, China',
+        incoterm: 'FOB',
+        priceMatchesPoConfirmed: false,
+      },
+    });
+    expect(cmpRefact.needsRefacturacion).toBe(true);
+
+    // Case 3: Multi-container Packing List split across 2 dispatches (-00 and -01)
+    const dispatches = aggregateDispatchesFromContainers(
+      [
+        { containerNumber: 'ONEU4822727', packages: 800, grossWeightKg: 15888, dispatchCode: '-00' },
+        { containerNumber: 'TCNU6894371', packages: 935, grossWeightKg: 9823, dispatchCode: '-00' },
+        { containerNumber: 'GCXU5508548', packages: 1000, grossWeightKg: 14000, dispatchCode: '-01' },
+        { containerNumber: 'ONEU4822218', packages: 869, grossWeightKg: 12727.45, dispatchCode: '-01' },
+      ],
+      20400,
+      320,
+      220
+    );
+    expect(dispatches).toHaveLength(2);
+    expect(dispatches[0].dispatchCode).toBe('-00');
+    expect(dispatches[0].totalGrossWeightKg).toBe(25711);
+    expect(dispatches[0].totalPackages).toBe(1735);
+    expect(dispatches[0].allocatedOceanPureUsd).toBe(10200);
+    expect(dispatches[0].allocatedInsuranceUsd).toBe(110);
+
+    // Case 4: Generate exact official Carta 3.1.8 (Manzanillo & Lazaro Cardenas), Carta Aclaratoria & No Previo
+    const { parseExcelPasteContainers } = require('@/lib/comercio-exterior/operation-ambiente.mjs');
+
+    const carta318Mz = generateCustomsLetterText({
+      letterType: 'carta_318',
+      ...baseInput,
+      ambiente: {
+        customsOfficeCode: '160',
+        invoiceNumber: 'CI2026910A9',
+        invoiceDate: '2026-09-10',
+        incoterm: 'FOB',
+        oceanFreightPureUsd: '13416',
+        insuranceUsd: '101',
+      },
+    });
+    expect(carta318Mz).toContain('Regla 3.1.8 de las Reglas Generales de Comercio Exterior');
+    expect(carta318Mz).toContain('RODOLFO TORRES CHAVEZ');
+    expect(carta318Mz).toContain('Factura Comercial No: CI2026910A9 de fecha: 10-09-2026');
+    expect(carta318Mz).toContain('Marca: GREENLAND');
+
+    const carta318Lc = generateCustomsLetterText({
+      letterType: 'carta_318',
+      ...baseInput,
+      ambiente: {
+        customsOfficeCode: '510',
+        invoiceNumber: 'CI202667X2',
+        invoiceDate: '2026-06-07',
+        incoterm: 'FOB',
+        oceanFreightPureUsd: '5050',
+        insuranceUsd: '55',
+      },
+    });
+    expect(carta318Lc).toContain('RAFAEL EDUARDO GARCIA URBINA');
+    expect(carta318Lc).toContain('Fletes: $5,050.00 USD');
+
+    const cartaAclaratoria = generateCustomsLetterText({
+      letterType: 'aclaratoria',
+      ...baseInput,
+      ambiente: {
+        customsOfficeCode: '160',
+        invoiceNumber: 'SN-26J152-1',
+      },
+    });
+    expect(cartaAclaratoria).toContain('NOM-133/3-SCFI-1999');
+    expect(cartaAclaratoria).toContain('94037003.00');
+
+    const cartaNoPrevio = generateCustomsLetterText({
+      letterType: 'no_previo',
+      ...baseInput,
+      ambiente: {
+        customsOfficeCode: '160',
+        brokerPatent: '1931',
+        brokerName: 'PAMELA GEORGINA ENCISO HERNANDEZ',
+        invoiceNumber: 'CI202667X2',
+        blNumber: '275029877',
+        containers: [{ containerNumber: 'UETU7291039' }],
+      },
+    });
+    expect(cartaNoPrevio).toContain('A.A. PAMELA GEORGINA ENCISO HERNANDEZ');
+    expect(cartaNoPrevio).toContain('Patente 1931');
+    expect(cartaNoPrevio).toContain('UETU7291039');
+    expect(cartaNoPrevio).toContain('RACA880428L17');
+
+    // Case 5: Real Excel Copy-Paste Container & SKU Breakdown (exact Image 3 Huzhou multi-line TSV format)
+    const realExcelTsv = [
+      '\tQuantity\t\tUnit G.W.(KGS)\tG.W.(KGS)\tUnit N.W.(KGS)\tN.W.(KGS)\tMeas.(CBM)',
+      '\tCTNS\tPCS\t\t\t\t\t',
+      'WHSU8155936/WHLX774124',
+      '"SN-F180-19  6FT FOLD IN HALF TABLE\nWHITE\n折叠桌 178*66*74CM"\t1660\t1660\t9.6\t15936.00\t9.00\t14940.00\t68.000',
+      'WHSU8696381/WHLX774125',
+      '"SN-F180-19  6FT FOLD IN HALF TABLE\nWHITE\n折叠桌 178*66*74CM"\t1660\t1660\t9.6\t15936.00\t9.00\t14940.00\t68.000',
+    ].join('\n');
+
+    const pasted = parseExcelPasteContainers(realExcelTsv, {
+      defaultDispatch: '-00',
+      skuMappings: [{ supplier_sku: 'SN-F180-19', internal_sku: 'GL54' }],
+    });
+    expect(pasted).toHaveLength(2);
+    expect(pasted[0].containerNumber).toBe('WHSU8155936');
+    expect(pasted[0].sealNumber).toBe('WHLX774124');
+    expect(pasted[0].skuBreakdownText).toBe('SN-F180-19 (GL54): 1,660');
+    expect(pasted[0].packages).toBe('1660');
+    expect(pasted[0].grossWeightKg).toBe('15936.00');
+    expect(pasted[1].containerNumber).toBe('WHSU8696381');
+    expect(pasted[1].sealNumber).toBe('WHLX774125');
+    expect(pasted[1].grossWeightKg).toBe('15936.00');
   });
 });

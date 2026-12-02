@@ -4,7 +4,7 @@ import React, { useState, useEffect, useMemo } from 'react';
 import {
   Globe, DollarSign, TrendingUp, Package, Truck, Ship, ShieldCheck,
   AlertTriangle, CheckCircle2, Plus, Trash2, Copy, Save, RotateCcw,
-  Calculator, FileText, Eye, EyeOff, Scale, Layers, Info, Download
+  Calculator, FileText, Eye, EyeOff, Scale, Layers, Info, Download, Building2
 } from 'lucide-react';
 import {
   PRESET_SCENARIOS,
@@ -20,7 +20,10 @@ import {
   compareAddressByFactors,
 } from '@/lib/comercio-exterior/glosa.mjs';
 import { generateImportCostingWorkbookBuffer } from '@/lib/comercio-exterior/export-excel.mjs';
+import { getDefaultImporterProfile } from '@/lib/comercio-exterior/operation-ambiente.mjs';
 import { createClient } from '@/utils/supabase/client';
+import OperationAmbienteView from './OperationAmbienteView';
+import ImporterProfileSettingsView from './ImporterProfileSettingsView';
 
 const fmtMxn = (val, decimals = 2) => {
   if (val == null || !Number.isFinite(Number(val))) return '—';
@@ -154,8 +157,11 @@ export default function ImportCostingForm({
   products = EMPTY_ARRAY,
   manufacturers = EMPTY_ARRAY,
   importerFiscalProfile = null,
+  purchaseOrders = EMPTY_ARRAY,
+  receptions = EMPTY_ARRAY,
   initialScenario = null,
 }) {
+  const [activeModuleTab, setActiveModuleTab] = useState('quoter');
   const [sheets, setSheets] = useState(() => [
     initialScenario ? cloneScenario(initialScenario) : createBlankSheet('COT-INICIAL', ''),
   ]);
@@ -166,13 +172,9 @@ export default function ImportCostingForm({
   const [manufacturerDirectory, setManufacturerDirectory] = useState(() =>
     normalizeManufacturersList(manufacturers)
   );
-  const [importerProfile, setImporterProfile] = useState(() => ({
-    name: importerFiscalProfile?.name || 'GREENLAND PRODUCTS S.A. DE C.V.',
-    rfc: importerFiscalProfile?.rfc || 'GPR230911971',
-    address:
-      importerFiscalProfile?.address ||
-      'BLVD. VITO ALESSIO ROBLES 3550 INT 9, COL. NAZARIO S ORTIZ GARZA, SALTILLO, C.P. 25100, COAHUILA',
-  }));
+  const [importerProfile, setImporterProfile] = useState(() =>
+    getDefaultImporterProfile(importerFiscalProfile || {})
+  );
   const [hideZeroRows, setHideZeroRows] = useState(false);
   const [selectedCatalogId, setSelectedCatalogId] = useState('');
   const [toast, setToast] = useState(null);
@@ -208,11 +210,7 @@ export default function ImportCostingForm({
       if (rawImp) {
         const parsedImp = JSON.parse(rawImp);
         if (parsedImp && typeof parsedImp === 'object') {
-          setImporterProfile({
-            name: String(parsedImp.name || ''),
-            rfc: String(parsedImp.rfc || ''),
-            address: String(parsedImp.address || ''),
-          });
+          setImporterProfile(getDefaultImporterProfile(parsedImp));
         }
       }
     } catch {}
@@ -721,12 +719,19 @@ export default function ImportCostingForm({
   };
 
   const handleSaveImporterProfile = (updatedProfile) => {
-    setImporterProfile(updatedProfile);
+    const merged = getDefaultImporterProfile({
+      ...importerProfile,
+      ...(updatedProfile || {}),
+    });
+    setImporterProfile(merged);
     try {
-      localStorage.setItem(IMPORTER_PROFILE_KEY, JSON.stringify(updatedProfile));
-    } catch {}
-    setShowEditImporterProfile(false);
-    showToast('Datos fiscales del importador guardados');
+      localStorage.setItem(IMPORTER_PROFILE_KEY, JSON.stringify(merged));
+      showToast('Datos fiscales, membrete y firma del importador guardados');
+    } catch (err) {
+      showToast(
+        'Advertencia: las imágenes son muy pesadas para guardar en navegador. Intenta con una imagen más ligera.'
+      );
+    }
   };
 
   const handleProformaFileUpload = async (e) => {
@@ -1436,6 +1441,88 @@ export default function ImportCostingForm({
     ? model.lines.filter((l) => l.qty > 0)
     : model.lines;
 
+  const handleSendDispatchToQuoter = ({ po, supplier, ambiente, dispatch, poItems }) => {
+    const dispatchTitle = `${ambiente.customsBrokerRef || po.po_number || 'DESPACHO'}${dispatch.dispatchCode || '-00'}`;
+    const builtLines = (poItems || []).map((it, idx) => {
+      const catProd = products.find((p) => p.id === it.product_id);
+      const customs = catProd ? extractProductCustoms(catProd) : {};
+      const skuCode = it.sku || catProd?.sku || `SKU-${idx + 1}`;
+      const nameStr = it.name || catProd?.name || skuCode;
+      const overrideQty =
+        dispatch.skuQuantities && dispatch.skuQuantities[skuCode] != null
+          ? dispatch.skuQuantities[skuCode]
+          : it.quantity;
+      return {
+        id: `po-line-${it.id || idx}`,
+        productId: it.product_id || null,
+        sku: skuCode,
+        supplierSku: catProd?.supplier_sku || '',
+        name: nameStr,
+        category: inferProductFamily(nameStr, catProd?.category || catProd?.family || ''),
+        fraction: customs.tariff_fraction || catProd?.tariff_fraction || '',
+        quantity: String(overrideQty || 0),
+        price: String(it.unit_price_usd || 0),
+        salePriceMxn: catProd?.price != null ? String(catProd.price) : '0',
+        igiRate:
+          customs.igi_rate !== '' && customs.igi_rate != null
+            ? String(customs.igi_rate)
+            : catProd?.igi_rate != null
+            ? String(catProd.igi_rate)
+            : '',
+        unitCbm:
+          customs.unit_cbm !== '' && customs.unit_cbm != null
+            ? String(customs.unit_cbm)
+            : catProd?.unit_cbm != null
+            ? String(catProd.unit_cbm)
+            : '',
+      };
+    });
+
+    const newSheetId = `AMB-${po.id}-${dispatch.dispatchCode || '-00'}`;
+    const newSheet = {
+      ...createBlankSheet(newSheetId, ambiente.operationNumber || po.po_number || ''),
+      title: dispatchTitle,
+      operationRef: ambiente.operationNumber || po.po_number || '',
+      poNumber: po.po_number || '',
+      customsOffice: ambiente.customsOffice || '160 · Manzanillo, Colima',
+      invoiceNumber: ambiente.invoiceNumber || '',
+      invoiceDate: ambiente.invoiceDate || '',
+      incoterm: ambiente.incoterm || 'FOB',
+      blNumber: ambiente.blNumber || '',
+      containers: dispatch.containerListStr || '',
+      expectedGrossWeightKg: dispatch.totalGrossWeightKg
+        ? String(dispatch.totalGrossWeightKg)
+        : '',
+      expectedPackages: dispatch.totalPackages ? String(dispatch.totalPackages) : '',
+      supplierName: supplier?.name || '',
+      supplierTaxId: supplier?.taxId || '',
+      supplierAddress: supplier?.address || ambiente.invoicePlaceOfIssue || '',
+      expectedVinculacion: ambiente.vinculacion || 'NO',
+      oceanFreightPureUsd: dispatch.allocatedOceanPureUsd
+        ? String(dispatch.allocatedOceanPureUsd)
+        : ambiente.oceanFreightPureUsd || '',
+      oceanCarrierChargesUsd: dispatch.allocatedOceanCarrierUsd
+        ? String(dispatch.allocatedOceanCarrierUsd)
+        : ambiente.oceanCarrierChargesUsd || '',
+      insuranceUsd: dispatch.allocatedInsuranceUsd
+        ? String(dispatch.allocatedInsuranceUsd)
+        : ambiente.insuranceUsd || '',
+      inlandFreightMxn: ambiente.inlandFreightMxn || '',
+      lines: builtLines,
+    };
+
+    setSheets((prev) => {
+      const exists = prev.some((s) => s.id === newSheetId);
+      if (exists) {
+        return prev.map((s) => (s.id === newSheetId ? { ...s, ...newSheet } : s));
+      }
+      return [...prev, newSheet];
+    });
+    setActiveSheetId(newSheetId);
+    setActiveModuleTab('quoter');
+    showToast(`Despacho ${dispatchTitle} cargado en Cotizador y Matriz de Glosa`);
+  };
+
   return (
     <div className="max-w-[1600px] mx-auto p-3 sm:p-5 space-y-4 text-slate-900">
       {toast && (
@@ -1444,6 +1531,79 @@ export default function ImportCostingForm({
           <span>{toast}</span>
         </div>
       )}
+
+      {/* SELECTOR DE MÓDULO: 1) BANDEJA DE OPERACIONES / AMBIENTE POR OC vs 2) COTIZADOR DUAL Y MATRIZ DE GLOSA */}
+      <div className="bg-white border border-slate-200/90 rounded-2xl p-2 shadow-sm flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center gap-1.5">
+          <button
+            type="button"
+            onClick={() => setActiveModuleTab('ambiente')}
+            className={`inline-flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-black transition-all cursor-pointer border-none ${
+              activeModuleTab === 'ambiente'
+                ? 'bg-[#6a9a04] text-white shadow-sm'
+                : 'bg-slate-100 text-slate-700 hover:bg-slate-200/70'
+            }`}
+          >
+            <Layers className="w-4 h-4" />
+            <span>
+              1. Bandeja de Operaciones y Ambiente por OC ({purchaseOrders.length})
+            </span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveModuleTab('quoter')}
+            className={`inline-flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-black transition-all cursor-pointer border-none ${
+              activeModuleTab === 'quoter'
+                ? 'bg-slate-900 text-[#a3e635] shadow-sm'
+                : 'bg-slate-100 text-slate-700 hover:bg-slate-200/70'
+            }`}
+          >
+            <Calculator className="w-4 h-4" />
+            <span>
+              2. Cotizador Dual Landed Cost y Matriz de Glosa del Pedimento
+            </span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveModuleTab('importer')}
+            className={`inline-flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-black transition-all cursor-pointer border-none ${
+              activeModuleTab === 'importer'
+                ? 'bg-violet-700 text-white shadow-sm'
+                : 'bg-slate-100 text-slate-700 hover:bg-slate-200/70'
+            }`}
+          >
+            <Building2 className="w-4 h-4" />
+            <span>
+              3. Perfil del Importador (Membrete · Firma · Marcas · Aduanas)
+            </span>
+          </button>
+        </div>
+        <span className="text-[11px] font-bold text-slate-500 px-2">
+          {activeModuleTab === 'ambiente'
+            ? 'Cumplimiento Regla 3.1.8 RGCE · Art. 81/81-A RLA · Packing List por Contenedor · Cartas Aduanales'
+            : activeModuleTab === 'importer'
+            ? 'Datos Fiscales · Firma Digitalizada · Hoja Membretada · Marcas · Aduanas y Patentes'
+            : 'Simulador Dual Comercial / Aduana · Lector PDF de Proformas · Exportador Excel (.xlsx)'}
+        </span>
+      </div>
+
+      {activeModuleTab === 'ambiente' ? (
+        <OperationAmbienteView
+          purchaseOrders={purchaseOrders}
+          manufacturers={manufacturerDirectory}
+          products={products}
+          importerFiscalProfile={importerProfile}
+          onOpenImporterSettings={() => setActiveModuleTab('importer')}
+          receptions={receptions}
+          onSendDispatchToQuoter={handleSendDispatchToQuoter}
+        />
+      ) : activeModuleTab === 'importer' ? (
+        <ImporterProfileSettingsView
+          importerProfile={importerProfile}
+          onSaveProfile={handleSaveImporterProfile}
+        />
+      ) : (
+        <>
 
       {/* 1. EXECUTIVE HEADER & SCENARIO BAR */}
       <header className="bg-white border border-slate-200/90 rounded-2xl p-4 sm:p-5 shadow-sm space-y-4">
@@ -3545,6 +3705,8 @@ export default function ImportCostingForm({
           </section>
         </div>
       </div>
+      </>
+      )}
     </div>
   );
 }

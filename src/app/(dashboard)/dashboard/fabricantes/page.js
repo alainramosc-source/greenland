@@ -4,8 +4,13 @@ import { useEffect, useState, useMemo } from 'react';
 import Link from 'next/link';
 import {
   Factory, Plus, Search, Loader2, X, Save, Edit3, Mail, Phone, MapPin,
-  CheckCircle, Package, Trash2, ChevronDown, ChevronUp, FileSpreadsheet, Clock
+  CheckCircle, Package, Trash2, ChevronDown, ChevronUp, FileSpreadsheet, Clock, Ship
 } from 'lucide-react';
+import {
+  extractSupplierContract,
+  embedSupplierContractInNotes,
+  stripSupplierContractTag,
+} from '@/lib/comercio-exterior/operation-ambiente.mjs';
 
 export default function ManufacturersPage() {
   const supabase = createClient();
@@ -22,8 +27,9 @@ export default function ManufacturersPage() {
   const [form, setForm] = useState({
     company_name: '', short_name: '', contact_name: '', email: '', phone: '',
     address: '', zip_code: '', production_lead_weeks: 4, transit_lead_weeks: 5, notes: '',
-    tax_id: '', default_incoterm: 'FOB', payment_terms: ''
+    tax_id: '', default_incoterm: 'FOB', payment_terms: '', loading_ports: [], new_port: ''
   });
+  const [editingRawMfg, setEditingRawMfg] = useState(null);
   // SKU mapping editing
   const [editingMappings, setEditingMappings] = useState(false);
   const [mappingChanges, setMappingChanges] = useState({});
@@ -53,14 +59,16 @@ export default function ManufacturersPage() {
   const resetForm = () => setForm({
     company_name: '', short_name: '', contact_name: '', email: '', phone: '',
     address: '', zip_code: '', production_lead_weeks: 4, transit_lead_weeks: 5, notes: '',
-    tax_id: '', default_incoterm: 'FOB', payment_terms: ''
+    tax_id: '', default_incoterm: 'FOB', payment_terms: '', loading_ports: [], new_port: ''
   });
 
-  const openCreate = () => { resetForm(); setEditingId(null); setShowModal(true); };
+  const openCreate = () => { resetForm(); setEditingId(null); setEditingRawMfg(null); setShowModal(true); };
 
   const openEdit = (mfg) => {
     const rawAddr = mfg.address || '';
     const zipMatch = rawAddr.match(/\b(\d{5,6})\b/);
+    const contractMeta = extractSupplierContract(mfg);
+    setEditingRawMfg(mfg);
     setForm({
       company_name: mfg.company_name || mfg.name || '',
       short_name: mfg.short_name || '',
@@ -71,13 +79,32 @@ export default function ManufacturersPage() {
       zip_code: mfg.postal_code || mfg.zip_code || (zipMatch ? zipMatch[1] : ''),
       production_lead_weeks: mfg.production_lead_weeks || 4,
       transit_lead_weeks: mfg.transit_lead_weeks || 5,
-      notes: mfg.notes || '',
+      notes: stripSupplierContractTag(mfg.notes || ''),
       tax_id: mfg.tax_id || '',
       default_incoterm: mfg.default_incoterm || 'FOB',
       payment_terms: mfg.payment_terms || '',
+      loading_ports: Array.isArray(contractMeta.loadingPorts) ? contractMeta.loadingPorts : [],
+      new_port: '',
     });
     setEditingId(mfg.id);
     setShowModal(true);
+  };
+
+  const handleAddPortChip = () => {
+    const p = (form.new_port || '').trim();
+    if (!p) return;
+    setForm((f) => ({
+      ...f,
+      loading_ports: f.loading_ports.includes(p) ? f.loading_ports : [...f.loading_ports, p],
+      new_port: '',
+    }));
+  };
+
+  const handleRemovePortChip = (portToRemove) => {
+    setForm((f) => ({
+      ...f,
+      loading_ports: f.loading_ports.filter((p) => p !== portToRemove),
+    }));
   };
 
   const handleSave = async () => {
@@ -93,6 +120,25 @@ export default function ManufacturersPage() {
     } else if (cleanZip && !fullAddress) {
       fullAddress = `C.P. ${cleanZip}`;
     }
+
+    const pendingPort = (form.new_port || '').trim();
+    const finalPorts = pendingPort && !form.loading_ports.includes(pendingPort)
+      ? [...form.loading_ports, pendingPort]
+      : form.loading_ports;
+
+    const existingContract = extractSupplierContract(editingRawMfg || {
+      short_name: form.short_name.trim(),
+      company_name: form.company_name.trim(),
+      contact_name: form.contact_name.trim(),
+      default_incoterm: form.default_incoterm.trim() || 'FOB',
+      payment_terms: form.payment_terms.trim(),
+    });
+    const updatedContract = {
+      ...existingContract,
+      loadingPorts: finalPorts,
+    };
+    const finalNotes = embedSupplierContractInNotes(form.notes.trim(), updatedContract);
+
     const payload = {
       company_name: form.company_name.trim(),
       name: form.company_name.trim(),
@@ -103,7 +149,7 @@ export default function ManufacturersPage() {
       address: fullAddress || null,
       production_lead_weeks: parseInt(form.production_lead_weeks) || 4,
       transit_lead_weeks: parseInt(form.transit_lead_weeks) || 5,
-      notes: form.notes.trim() || null,
+      notes: finalNotes || null,
       type: 'manufacturer',
       is_active: true,
       tax_id: form.tax_id.trim() || null,
@@ -484,6 +530,59 @@ export default function ManufacturersPage() {
                       onChange={e => setForm(f => ({ ...f, payment_terms: e.target.value }))}
                       placeholder="30% deposit, 70% T/T before shipment"
                       className="w-full px-4 py-2.5 bg-white border border-blue-200 rounded-xl text-sm text-slate-800 outline-none focus:ring-2 focus:ring-blue-300 shadow-sm" />
+                  </div>
+                </div>
+
+                {/* Puertos de Embarque Autorizados (Dinámicos para desplegable en Portal de Fabricante) */}
+                <div className="mt-3 pt-3 border-t border-blue-200/70">
+                  <label className="block text-[10px] text-blue-700 font-extrabold uppercase tracking-wider mb-1.5 flex items-center gap-1">
+                    <Ship size={12} /> Puertos de Embarque Autorizados (Port of Loading — Dropdown en Portal del Fabricante)
+                  </label>
+                  <div className="flex gap-2">
+                    <input
+                      type="text"
+                      value={form.new_port}
+                      onChange={(e) => setForm((f) => ({ ...f, new_port: e.target.value }))}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault();
+                          handleAddPortChip();
+                        }
+                      }}
+                      placeholder="Ej. Shekou, Shenzhen · Ningbo · Shanghai · Qingdao"
+                      className="flex-1 px-3 py-2 bg-white border border-blue-200 rounded-xl text-xs text-slate-800 outline-none focus:ring-2 focus:ring-blue-300"
+                    />
+                    <button
+                      type="button"
+                      onClick={handleAddPortChip}
+                      className="px-3 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold border-none cursor-pointer shrink-0"
+                    >
+                      + Agregar Puerto
+                    </button>
+                  </div>
+                  <div className="flex flex-wrap gap-1.5 mt-2">
+                    {(form.loading_ports || []).length === 0 ? (
+                      <span className="text-[11px] text-blue-600/70 italic">
+                        Agrega los 1 o 2 puertos habituales de este fabricante para que los elija con 1 clic en su portal.
+                      </span>
+                    ) : (
+                      form.loading_ports.map((port) => (
+                        <span
+                          key={port}
+                          className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-white border border-blue-300 text-blue-900 text-xs font-bold shadow-xs"
+                        >
+                          <Ship size={11} className="text-blue-600" />
+                          <span>{port}</span>
+                          <button
+                            type="button"
+                            onClick={() => handleRemovePortChip(port)}
+                            className="text-blue-400 hover:text-rose-600 bg-transparent border-none cursor-pointer p-0 flex items-center"
+                          >
+                            <X size={12} />
+                          </button>
+                        </span>
+                      ))
+                    )}
                   </div>
                 </div>
               </div>

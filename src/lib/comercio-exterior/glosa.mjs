@@ -50,6 +50,7 @@ export function normalizeManufacturersList(rawList = []) {
         zipCode: String(m.zipCode || m.postal_code || m.zip_code || (zipFromAddr ? zipFromAddr[1] : '')).trim(),
         address,
         defaultIncoterm: String(m.defaultIncoterm || m.default_incoterm || 'FOB').trim(),
+        notes: String(m.notes || ''),
       };
     })
     .filter((m) => m.name || m.shortName);
