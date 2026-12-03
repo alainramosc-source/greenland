@@ -18,22 +18,10 @@ export const DEFAULT_AGENCY_EXPENSES = [
   { id: 'honorarios', name: 'HONORARIOS AGENCIA', amount: '11600', basis: 'value' },
 ];
 
+// Dynamic inland freight tariffs are now configured per carrier in /dashboard/proveedores (SIN IVA).
+// Keep only the manual entry here so no legacy hardcoded broker names (BSL/ENCISO) or VAT-inclusive amounts leak into UI selectors.
 export const INLAND_FREIGHT_TARIFFS = [
-  { id: 'manual', carrier: 'Captura Manual / Directa', destination: 'Saltillo / Directo', mode: 'FULL', amount: 107500 },
-  { id: 'bsl_slw_full', carrier: 'BSL', destination: 'Saltillo', mode: 'FULL', amount: 102080 },
-  { id: 'bsl_slw_senc', carrier: 'BSL', destination: 'Saltillo', mode: 'SENCILLO', amount: 69600 },
-  { id: 'bsl_tla_full', carrier: 'BSL', destination: 'Tlalnepantla', mode: 'FULL', amount: 86420 },
-  { id: 'bsl_tla_senc', carrier: 'BSL', destination: 'Tlalnepantla', mode: 'SENCILLO', amount: 60900 },
-  { id: 'bsl_mro_full', carrier: 'BSL', destination: 'Morelia', mode: 'FULL', amount: 74000 },
-  { id: 'bsl_mro_senc', carrier: 'BSL', destination: 'Morelia', mode: 'SENCILLO', amount: 50460 },
-  { id: 'enc24_slw_full', carrier: 'ENCISO Actualizada', destination: 'Saltillo', mode: 'FULL', amount: 106720 },
-  { id: 'enc24_slw_senc', carrier: 'ENCISO Actualizada', destination: 'Saltillo', mode: 'SENCILLO', amount: 68440 },
-  { id: 'enc24_tla_full', carrier: 'ENCISO Actualizada', destination: 'Tlalnepantla', mode: 'FULL', amount: 91640 },
-  { id: 'enc24_tla_senc', carrier: 'ENCISO Actualizada', destination: 'Tlalnepantla', mode: 'SENCILLO', amount: 62640 },
-  { id: 'enc24_mro_full', carrier: 'ENCISO Actualizada', destination: 'Morelia', mode: 'FULL', amount: 77720 },
-  { id: 'enc24_mro_senc', carrier: 'ENCISO Actualizada', destination: 'Morelia', mode: 'SENCILLO', amount: 52200 },
-  { id: 'enc_lzc_mro_senc', carrier: 'ENCISO LZC', destination: 'Morelia', mode: 'SENCILLO', amount: 45936 },
-  { id: 'enc_lzc_tla_senc', carrier: 'ENCISO LZC', destination: 'Tlalnepantla', mode: 'SENCILLO', amount: 64960 },
+  { id: 'manual', carrier: 'Captura Manual / Directa', destination: 'Tarifa SIN IVA', mode: 'MANUAL', amount: 0 },
 ];
 
 export const PRESET_SCENARIOS = {
@@ -63,6 +51,9 @@ export const PRESET_SCENARIOS = {
     inlandFreightMxn: '107500',
     inlandTariffId: 'manual',
     insuranceUsd: '110',
+    includeInsuranceInCommercialCost: false,
+    salePricesIncludeVat: false,
+    agencyExpensesIncludeVat: false,
     dtaRatePermille: '8',
     prvMxn: '290',
     declaredPrvMxn: '330',
@@ -106,6 +97,9 @@ export const PRESET_SCENARIOS = {
     inlandFreightMxn: '107500',
     inlandTariffId: 'manual',
     insuranceUsd: '110',
+    includeInsuranceInCommercialCost: false,
+    salePricesIncludeVat: false,
+    agencyExpensesIncludeVat: false,
     dtaRatePermille: '8',
     prvMxn: '330',
     declaredPrvMxn: '330',
@@ -276,10 +270,15 @@ export function calculateExcelWorkbookModel(scenario) {
   const forwardingFeeMxn = forwardingFeeUsd * tdcOcean;
   const inlandFreightMxn = Number(scenario.inlandFreightMxn) || 0;
   const insuranceUsd = Number(scenario.insuranceUsd) || 0;
+  const includeInsuranceInCommercialCost = scenario.includeInsuranceInCommercialCost !== false;
+  const insuranceCommercialMxn = includeInsuranceInCommercialCost ? insuranceUsd * tdcOcean : 0;
 
   const dtaRate = (Number(scenario.dtaRatePermille) || 8) / 1000;
   const prvMxn = Number(scenario.prvMxn) || 0;
   const ivaRate = (Number(scenario.ivaRatePct) || 16) / 100;
+  // NIF C-4 / IAS 2 defaults for real operations (legacy Op47 presets explicitly pass false for historical Excel parity)
+  const salePricesIncludeVat = scenario.salePricesIncludeVat !== false;
+  const agencyExpensesIncludeVat = scenario.agencyExpensesIncludeVat !== false;
 
   const rawLines = (scenario.lines || []).map((line) => {
     const qty = Math.max(0, parseInt(line.quantity, 10) || 0);
@@ -413,25 +412,44 @@ export function calculateExcelWorkbookModel(scenario) {
   const ivaPrvMxn = effectivePrvMxn * ivaRate;
   const ivaImportacionMxn = (valorAduanaMxn + dtaMxn + totalIgiMxn) * ivaRate;
 
-  const agencyExpenses = (scenario.agencyExpenses || DEFAULT_AGENCY_EXPENSES).map((e) => ({
-    ...e,
-    amountNum: Math.max(0, Number(e.amount) || 0),
-  }));
+  const agencyExpenses = (scenario.agencyExpenses || DEFAULT_AGENCY_EXPENSES).map((e) => {
+    const grossNum = Math.max(0, Number(e.amount) || 0);
+    const netSinIvaNum = agencyExpensesIncludeVat && ivaRate > 0 ? grossNum / (1 + ivaRate) : grossNum;
+    const vatNum = grossNum - netSinIvaNum;
+    return {
+      ...e,
+      amountNum: grossNum,
+      netSinIvaNum,
+      vatNum,
+    };
+  });
   const totalAgencyExpensesMxn = agencyExpenses.reduce((s, e) => s + e.amountNum, 0);
+  const totalAgencyNetSinIvaMxn = agencyExpenses.reduce((s, e) => s + e.netSinIvaNum, 0);
+  const agencyVatMxn = totalAgencyExpensesMxn - totalAgencyNetSinIvaMxn;
   const agencyCbmExpensesMxn = agencyExpenses
     .filter((e) => e.basis === 'cbm')
-    .reduce((s, e) => s + e.amountNum, 0);
-  const agencyValueExpensesMxn = totalAgencyExpensesMxn - agencyCbmExpensesMxn;
+    .reduce((s, e) => s + e.netSinIvaNum, 0);
+  const agencyValueExpensesMxn = totalAgencyNetSinIvaMxn - agencyCbmExpensesMxn;
 
   const totalContributionsMxn = dtaMxn + effectivePrvMxn + ivaPrvMxn + totalIgiMxn + ivaImportacionMxn;
   const totalRevisionPedimentoMxn = totalContributionsMxn + totalAgencyExpensesMxn;
-  const totalRecoverableVatMxn = ivaImportacionMxn + ivaPrvMxn;
+  const customsRecoverableVatMxn = ivaImportacionMxn + ivaPrvMxn;
+  const inlandVatMxn = inlandFreightMxn * ivaRate;
+  const totalRecoverableVatMxn = customsRecoverableVatMxn + agencyVatMxn;
+  const totalOperationInputVatMxn = totalRecoverableVatMxn + inlandVatMxn;
 
+  // Under NIF C-4 / IAS 2: Landed Cost excludes ALL recoverable VAT (IVA Importación, IVA PRV, and IVA inside Agency Expenses)
   const importNetForCostingMxn = totalRevisionPedimentoMxn - totalRecoverableVatMxn;
 
   const totalLandedCostMxn =
-    totalGoodsMxn + oceanTotalMxn + forwardingFeeMxn + inlandFreightMxn + importNetForCostingMxn;
-  const totalCashOutlayMxn = totalLandedCostMxn + totalRecoverableVatMxn;
+    totalGoodsMxn +
+    oceanTotalMxn +
+    forwardingFeeMxn +
+    insuranceCommercialMxn +
+    inlandFreightMxn +
+    importNetForCostingMxn;
+  // Treasury Cash Outlay (Fondeo en Banco): includes recoverable VAT disbursed on customs, agency, and inland freight
+  const totalCashOutlayMxn = totalLandedCostMxn + totalOperationInputVatMxn;
 
   // Check if CBM allocation can be used for freight/port pools
   const activeLines = linesWithCustoms.filter((l) => l.qty > 0);
@@ -453,15 +471,21 @@ export function calculateExcelWorkbookModel(scenario) {
   const freightAndPortPoolMxn =
     oceanTotalMxn + forwardingFeeMxn + inlandFreightMxn + (usedCbmAllocation ? agencyCbmExpensesMxn : 0);
   const generalValuePoolMxn =
+    insuranceCommercialMxn +
     dtaMxn +
     effectivePrvMxn +
-    (usedCbmAllocation ? agencyValueExpensesMxn : totalAgencyExpensesMxn) +
+    (usedCbmAllocation ? agencyValueExpensesMxn : totalAgencyNetSinIvaMxn) +
     (useDirectIgi ? 0 : totalIgiMxn);
 
   const computedLines = linesWithCustoms.map((l) => {
+    const salePriceGrossMxn = l.salePriceMxn;
+    const salePriceNetMxn =
+      salePricesIncludeVat && ivaRate > 0 ? salePriceGrossMxn / (1 + ivaRate) : salePriceGrossMxn;
     if (l.qty <= 0 || totalGoodsUsd <= 0) {
       return {
         ...l,
+        salePriceGrossMxn,
+        salePriceNetMxn,
         cbmShare: 0,
         allocatedFreightMxn: 0,
         allocatedGeneralMxn: 0,
@@ -469,7 +493,9 @@ export function calculateExcelWorkbookModel(scenario) {
         totalLineLandedMxn: 0,
         cxuMxn: null,
         cxuClassicValueMxn: null,
+        totalSaleGrossMxn: 0,
         totalSaleMxn: 0,
+        saleVatMxn: 0,
         unitProfitMxn: null,
         marginPct: null,
       };
@@ -487,13 +513,17 @@ export function calculateExcelWorkbookModel(scenario) {
     // Classic 100% value-based CXU (exact Excel C18 * % / QTY) for instant comparison
     const cxuClassicValueMxn = (totalLandedCostMxn * l.valueShare) / l.qty;
 
-    const totalSaleMxn = l.qty * l.salePriceMxn;
-    const unitProfitMxn = l.salePriceMxn > 0 ? l.salePriceMxn - cxuMxn : null;
+    const totalSaleGrossMxn = l.qty * salePriceGrossMxn;
+    const totalSaleMxn = l.qty * salePriceNetMxn;
+    const saleVatMxn = totalSaleGrossMxn - totalSaleMxn;
+    const unitProfitMxn = salePriceNetMxn > 0 ? salePriceNetMxn - cxuMxn : null;
     const marginPct =
-      l.salePriceMxn > 0 && unitProfitMxn != null ? (unitProfitMxn / l.salePriceMxn) * 100 : null;
+      salePriceNetMxn > 0 && unitProfitMxn != null ? (unitProfitMxn / salePriceNetMxn) * 100 : null;
 
     return {
       ...l,
+      salePriceGrossMxn,
+      salePriceNetMxn,
       cbmShare,
       allocatedFreightMxn,
       allocatedGeneralMxn,
@@ -501,15 +531,20 @@ export function calculateExcelWorkbookModel(scenario) {
       totalLineLandedMxn,
       cxuMxn,
       cxuClassicValueMxn,
+      totalSaleGrossMxn,
       totalSaleMxn,
+      saleVatMxn,
       unitProfitMxn,
       marginPct,
     };
   });
 
+  const totalSaleGrossMxn = computedLines.reduce((s, l) => s + l.totalSaleGrossMxn, 0);
   const totalSaleMxn = computedLines.reduce((s, l) => s + l.totalSaleMxn, 0);
+  const totalSaleVatMxn = totalSaleGrossMxn - totalSaleMxn;
   const grossProfitMxn = totalSaleMxn - totalLandedCostMxn;
   const overallMarginPct = totalSaleMxn > 0 ? (grossProfitMxn / totalSaleMxn) * 100 : 0;
+  const netVatBalanceMxn = totalSaleVatMxn - totalOperationInputVatMxn;
 
   return {
     tdcGoods,
@@ -531,12 +566,24 @@ export function calculateExcelWorkbookModel(scenario) {
     oceanTotalMxn,
     forwardingFeeUsd,
     forwardingFeeMxn,
+    includeInsuranceInCommercialCost,
+    insuranceCommercialMxn,
     inlandFreightMxn,
     importNetForCostingMxn,
     totalLandedCostMxn,
+    salePricesIncludeVat,
+    agencyExpensesIncludeVat,
+    customsRecoverableVatMxn,
+    agencyVatMxn,
+    totalAgencyNetSinIvaMxn,
+    inlandVatMxn,
     totalRecoverableVatMxn,
+    totalOperationInputVatMxn,
     totalCashOutlayMxn,
+    totalSaleGrossMxn,
     totalSaleMxn,
+    totalSaleVatMxn,
+    netVatBalanceMxn,
     grossProfitMxn,
     overallMarginPct,
     // Right panel: Revisión Pedimento

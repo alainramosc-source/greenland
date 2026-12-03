@@ -7,6 +7,7 @@ import {
     AlertTriangle, ChevronDown, ChevronUp, Truck, Eye, History, Save, Loader2, Trash2, Plus, Container, Layers
 } from 'lucide-react';
 import ExcelJS from 'exceljs';
+import { stripAmbienteTagFromNotes } from '@/lib/comercio-exterior/operation-ambiente.mjs';
 
 const SUPPLIER_INFO = {
     'Shinaier': {
@@ -432,11 +433,12 @@ export default function HistorialPedidosPage() {
         addTerm('PAYMENT TERMS:', supplier.payment_terms || '30% deposit upon order confirmation, 70% T/T before vessel arrival at Mexican port');
         addTerm('ACCEPTANCE:', 'This PO is accepted upon written confirmation, proforma invoice issuance, or commencement of production.');
 
-        if (order.notes) {
+        const cleanPoNotes = stripAmbienteTagFromNotes(order.notes || '');
+        if (cleanPoNotes) {
             ws.addRow([]);
             const notesLabel = ws.addRow(['NOTES:']);
             notesLabel.font = boldFont;
-            ws.addRow([order.notes]);
+            ws.addRow([cleanPoNotes]);
         }
 
         // Legal footer
@@ -844,10 +846,10 @@ export default function HistorialPedidosPage() {
                                             </div>
                                         )}
 
-                                        {order.notes && (
+                                        {stripAmbienteTagFromNotes(order.notes || '') && (
                                             <div className="mt-3 px-3 py-2 bg-slate-50 rounded-lg">
                                                 <span className="text-[10px] font-black uppercase text-slate-400">Notas: </span>
-                                                <span className="text-xs text-slate-600">{order.notes}</span>
+                                                <span className="text-xs text-slate-600">{stripAmbienteTagFromNotes(order.notes || '')}</span>
                                             </div>
                                         )}
                                     </div>

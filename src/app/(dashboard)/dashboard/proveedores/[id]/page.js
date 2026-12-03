@@ -1,7 +1,7 @@
 'use client';
 import { createClient } from '@/utils/supabase/client';
 import { useEffect, useState } from 'react';
-import { useParams } from 'next/navigation';
+import { useParams, useSearchParams } from 'next/navigation';
 import Link from 'next/link';
 import {
   ArrowLeft, Building, Mail, Phone, MapPin, FileText, Loader2,
@@ -9,7 +9,12 @@ import {
   Upload, Clock, AlertTriangle, CreditCard, ExternalLink, Send, Trash2, Pencil
 } from 'lucide-react';
 import EditSupplierModal from './EditSupplierModal';
+import InlandRoutesTab from './InlandRoutesTab';
 import { serviceLabel } from '../serviceTypes';
+import {
+  extractInlandRoutesFromNotes,
+  stripInlandRoutesTag,
+} from '@/lib/comercio-exterior/inland-freight.mjs';
 
 const fmt = (n) => Number(n || 0).toLocaleString('es-MX', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 
@@ -33,6 +38,7 @@ const DOC_LABELS = {
 
 export default function SupplierDetailPage() {
   const { id } = useParams();
+  const searchParams = useSearchParams();
   const supabase = createClient();
   const [supplier, setSupplier] = useState(null);
   const [loading, setLoading] = useState(true);
@@ -40,7 +46,10 @@ export default function SupplierDetailPage() {
   const [contracts, setContracts] = useState([]);
   const [invoices, setInvoices] = useState([]);
   const [evidence, setEvidence] = useState([]);
-  const [activeTab, setActiveTab] = useState('info');
+  const [activeTab, setActiveTab] = useState(() => {
+    const qTab = searchParams?.get('tab');
+    return ['info', 'routes', 'orders', 'invoices'].includes(qTab) ? qTab : 'info';
+  });
   const [rejectingInvoice, setRejectingInvoice] = useState(null);
   const [rejectReason, setRejectReason] = useState('');
   const [approvingInvoice, setApprovingInvoice] = useState(null);
@@ -272,8 +281,12 @@ export default function SupplierDetailPage() {
     </div>
   );
 
+  const inlandRoutes = extractInlandRoutesFromNotes(supplier.notes);
+  const cleanSupplierNotes = stripInlandRoutesTag(supplier.notes);
+
   const tabs = [
     { id: 'info', label: 'Información' },
+    { id: 'routes', label: `Tarifario de Rutas (${inlandRoutes.length})` },
     { id: 'orders', label: `Órdenes (${orders.length})` },
     { id: 'invoices', label: `Facturas (${invoices.length})` },
   ];
@@ -384,9 +397,19 @@ export default function SupplierDetailPage() {
                 <span key={st} className="text-xs font-bold px-3 py-1 rounded-full bg-[#6a9a04]/10 text-[#6a9a04] uppercase tracking-wider">{serviceLabel(st)}</span>
               ))}
             </div>
-            {supplier.notes && <p className="mt-4 text-xs text-slate-500 bg-slate-50 p-3 rounded-lg">{supplier.notes}</p>}
+            {cleanSupplierNotes && (
+              <p className="mt-4 text-xs text-slate-500 bg-slate-50 p-3 rounded-lg">{cleanSupplierNotes}</p>
+            )}
           </div>
         </div>
+      )}
+
+      {/* Tab: Tarifario de Rutas Terrestres (SIN IVA) */}
+      {activeTab === 'routes' && (
+        <InlandRoutesTab
+          supplier={supplier}
+          onUpdated={(updated) => setSupplier(updated)}
+        />
       )}
 
       {/* Tab: Orders */}

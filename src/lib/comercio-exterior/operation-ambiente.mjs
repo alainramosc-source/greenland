@@ -1,4 +1,8 @@
 // Engine for Foreign Trade Operations Ambiente (PO -> Manufacturer Portal -> Containers/Dispatches -> Regla 3.1.8 & Art. 81 RLA Compliance -> Customs Letters -> Quoter & Glosa)
+import {
+  DEFAULT_TERMINAL_TARIFFS,
+  createDefaultClearanceEntry,
+} from './customs-clearance.mjs';
 
 export const OPERATION_STAGES = [
   { id: 'po_issued', step: 1, label: '1. OC Emitida', enLabel: '1. PO Issued', color: 'slate' },
@@ -143,6 +147,7 @@ export function getDefaultImporterProfile(overrides = {}) {
     signatureDataUrl: '',
     customsOffices: DEFAULT_CUSTOMS_OFFICES,
     customsBrokers: DEFAULT_CUSTOMS_BROKERS,
+    terminalTariffs: DEFAULT_TERMINAL_TARIFFS,
   };
   const merged = { ...base, ...(overrides || {}) };
   if (!Array.isArray(merged.brands) || merged.brands.length === 0) {
@@ -153,6 +158,9 @@ export function getDefaultImporterProfile(overrides = {}) {
   }
   if (!Array.isArray(merged.customsBrokers) || merged.customsBrokers.length === 0) {
     merged.customsBrokers = DEFAULT_CUSTOMS_BROKERS;
+  }
+  if (!Array.isArray(merged.terminalTariffs) || merged.terminalTariffs.length === 0) {
+    merged.terminalTariffs = DEFAULT_TERMINAL_TARIFFS;
   }
   return merged;
 }
@@ -236,42 +244,73 @@ export function createDefaultAmbiente(po = {}, supplier = null, importerProfile 
 
     // 4. Container-by-Container Packing List & Multi-Dispatch (-00, -01)
     containers: [],
+
+    // 5. Maritime & Customs Clearance Tracking (by scope: 'ALL', '-00', '-01', etc.)
+    clearanceByScope: {
+      ALL: createDefaultClearanceEntry(),
+    },
   };
 }
 
-export function extractAmbienteFromPO(po = {}, supplier = null, importerProfile = null) {
-  const base = createDefaultAmbiente(po, supplier, importerProfile);
-  let stored = null;
-
-  if (po?.ambiente_data && typeof po.ambiente_data === 'object' && Object.keys(po.ambiente_data).length > 0) {
-    stored = po.ambiente_data;
-  } else if (typeof po?.notes === 'string') {
+function readRawAmbienteJsonFromPO(po = {}) {
+  if (
+    po?.ambiente_data &&
+    typeof po.ambiente_data === 'object' &&
+    Object.keys(po.ambiente_data).length > 0
+  ) {
+    return po.ambiente_data;
+  }
+  if (typeof po?.notes === 'string') {
     const startIdx = po.notes.indexOf(AMBIENTE_TAG_PREFIX);
     if (startIdx !== -1) {
       const endIdx = po.notes.indexOf(AMBIENTE_TAG_SUFFIX, startIdx);
       if (endIdx !== -1) {
         try {
-          stored = JSON.parse(po.notes.slice(startIdx + AMBIENTE_TAG_PREFIX.length, endIdx));
+          return JSON.parse(po.notes.slice(startIdx + AMBIENTE_TAG_PREFIX.length, endIdx));
         } catch {}
       }
     }
   }
+  return null;
+}
 
+function normalizeSingleShipment(base, raw = {}, index = 1) {
   const merged = {
     ...base,
-    ...(stored || {}),
-    containers: Array.isArray(stored?.containers) ? stored.containers : [],
+    ...(raw || {}),
+    shipmentId: raw?.shipmentId || `emb-${index}`,
+    shipmentIndex: index,
+    shipmentLabel: raw?.shipmentLabel || `Emb. ${index}`,
+    containers: Array.isArray(raw?.containers) ? raw.containers : [],
+    shippedQtyByItemId:
+      raw?.shippedQtyByItemId && typeof raw.shippedQtyByItemId === 'object'
+        ? raw.shippedQtyByItemId
+        : {},
   };
 
-  // Clean up legacy hardcoded defaults if present
   if (merged.incotermPort === 'Shenzhen / Ningbo, China') {
     merged.incotermPort = base.incotermPort;
   }
   if (!merged.brandName || merged.brandName === 'SIN MARCA') {
     merged.brandName = base.brandName;
   }
-
   return merged;
+}
+
+// Extracts 1..N independent partial shipments from a PO (100% backward compatible with legacy single-object POs)
+export function extractShipmentsFromPO(po = {}, supplier = null, importerProfile = null) {
+  const base = createDefaultAmbiente(po, supplier, importerProfile);
+  const stored = readRawAmbienteJsonFromPO(po);
+
+  if (stored && Array.isArray(stored.shipments) && stored.shipments.length > 0) {
+    return stored.shipments.map((s, idx) => normalizeSingleShipment(base, s, idx + 1));
+  }
+
+  return [normalizeSingleShipment(base, stored || {}, 1)];
+}
+
+export function extractAmbienteFromPO(po = {}, supplier = null, importerProfile = null) {
+  return extractShipmentsFromPO(po, supplier, importerProfile)[0];
 }
 
 export function stripAmbienteTagFromNotes(notes = '') {
@@ -283,10 +322,147 @@ export function stripAmbienteTagFromNotes(notes = '') {
   return (notes.slice(0, startIdx) + notes.slice(endIdx + AMBIENTE_TAG_SUFFIX.length)).trim();
 }
 
-export function embedAmbienteInNotes(cleanNotes = '', ambiente = {}) {
+export function embedShipmentsInNotes(cleanNotes = '', shipments = []) {
   const base = stripAmbienteTagFromNotes(cleanNotes);
-  const tag = `${AMBIENTE_TAG_PREFIX}${JSON.stringify(ambiente)}${AMBIENTE_TAG_SUFFIX}`;
+  const list = Array.isArray(shipments) && shipments.length > 0 ? shipments : [{}];
+  const normalizedList = list.map((s, idx) => ({
+    ...s,
+    shipmentId: s.shipmentId || `emb-${idx + 1}`,
+    shipmentIndex: idx + 1,
+    shipmentLabel: s.shipmentLabel || `Emb. ${idx + 1}`,
+  }));
+  const payload = {
+    multiShipmentVersion: 1,
+    shipments: normalizedList,
+  };
+  const tag = `${AMBIENTE_TAG_PREFIX}${JSON.stringify(payload)}${AMBIENTE_TAG_SUFFIX}`;
   return base ? `${base}\n${tag}` : tag;
+}
+
+export function embedAmbienteInNotes(cleanNotes = '', ambiente = {}) {
+  // Backward-compatible wrapper when saving a single flat ambiente object
+  if (ambiente && Array.isArray(ambiente.shipments)) {
+    return embedShipmentsInNotes(cleanNotes, ambiente.shipments);
+  }
+  return embedShipmentsInNotes(cleanNotes, [ambiente]);
+}
+
+// Creates a new partial shipment for a PO, pre-filling ONLY the remaining unshipped quantities from previous shipments
+export function createNewPartialShipment({
+  po = {},
+  supplier = null,
+  importerProfile = null,
+  existingShipments = [],
+  poItems = [],
+}) {
+  const nextIndex = (existingShipments || []).length + 1;
+  const base = createDefaultAmbiente(po, supplier, importerProfile);
+  const first = existingShipments?.[0] || {};
+
+  // Calculate remaining qty per PO item
+  const shippedSoFarById = {};
+  for (const sh of existingShipments || []) {
+    const map = sh?.shippedQtyByItemId || {};
+    for (const [itemId, rawQty] of Object.entries(map)) {
+      if (rawQty !== '' && rawQty !== undefined && rawQty !== null) {
+        shippedSoFarById[itemId] = (shippedSoFarById[itemId] || 0) + (Number(rawQty) || 0);
+      }
+    }
+  }
+
+  const remainingMap = {};
+  let remainingTotalUsd = 0;
+  for (const it of poItems || []) {
+    const ordered = Number(it.quantity) || 0;
+    const already = shippedSoFarById[it.id] || 0;
+    const rem = Math.max(0, ordered - already);
+    remainingMap[it.id] = String(rem);
+    remainingTotalUsd += rem * (Number(it.unit_price_usd) || 0);
+  }
+
+  return normalizeSingleShipment(
+    base,
+    {
+      shipmentId: `emb-${Date.now()}-${nextIndex}`,
+      shipmentIndex: nextIndex,
+      shipmentLabel: `Emb. ${nextIndex}`,
+      operationNumber: '',
+      customsBrokerRef: '',
+      stage: 'in_production',
+      customsOfficeCode: first.customsOfficeCode || base.customsOfficeCode,
+      customsOffice: first.customsOffice || base.customsOffice,
+      brokerName: first.brokerName || base.brokerName,
+      brokerPatent: first.brokerPatent || base.brokerPatent,
+      incoterm: first.incoterm || base.incoterm,
+      incotermPort: first.incotermPort || base.incotermPort,
+      brandName: first.brandName || base.brandName,
+      supplierAccepted: Boolean(first.supplierAccepted),
+      supplierAcceptedAt: first.supplierAcceptedAt || '',
+      shippedQtyByItemId: remainingMap,
+      finalInvoiceTotalUsd: remainingTotalUsd > 0 ? remainingTotalUsd.toFixed(2) : '',
+      containers: [],
+      clearanceByScope: { ALL: createDefaultClearanceEntry() },
+    },
+    nextIndex
+  );
+}
+
+// Returns ONLY the PO items (and their shipment-specific quantities) that belong to this specific partial shipment
+export function getEffectiveItemsForShipment(poItems = [], shipment = {}) {
+  const map = shipment?.shippedQtyByItemId || {};
+  const hasExplicitSplit = Object.values(map).some(
+    (v) => v !== '' && v !== undefined && v !== null
+  );
+  if (!hasExplicitSplit) return poItems || [];
+
+  return (poItems || [])
+    .map((it) => {
+      const hasVal = map[it.id] !== '' && map[it.id] !== undefined && map[it.id] !== null;
+      const qty = hasVal ? Number(map[it.id]) || 0 : 0;
+      return { ...it, quantity: qty, originalPoQuantity: Number(it.quantity) || 0 };
+    })
+    .filter((it) => it.quantity > 0);
+}
+
+// Summarizes ordered vs shipped across all partial shipments vs remaining balance per SKU
+export function computePoFulfillmentSummary(poItems = [], shipments = []) {
+  const rows = (poItems || []).map((it) => {
+    const ordered = Number(it.quantity) || 0;
+    let shippedTotal = 0;
+    for (const sh of shipments || []) {
+      const map = sh?.shippedQtyByItemId || {};
+      const hasExplicit = Object.values(map).some(
+        (v) => v !== '' && v !== undefined && v !== null
+      );
+      if (hasExplicit) {
+        shippedTotal += Number(map[it.id] || 0);
+      } else if ((shipments || []).length === 1 && sh?.invoiceNumber) {
+        shippedTotal += ordered;
+      }
+    }
+    const remaining = Math.max(0, ordered - shippedTotal);
+    return {
+      itemId: it.id,
+      sku: it.sku || it.products?.sku || '',
+      name: it.name || it.products?.name || '',
+      ordered,
+      shippedTotal,
+      remaining,
+      overShipped: Math.max(0, shippedTotal - ordered),
+    };
+  });
+
+  const totalOrdered = rows.reduce((s, r) => s + r.ordered, 0);
+  const totalShipped = rows.reduce((s, r) => s + r.shippedTotal, 0);
+  const totalRemaining = rows.reduce((s, r) => s + r.remaining, 0);
+
+  return {
+    rows,
+    totalOrdered,
+    totalShipped,
+    totalRemaining,
+    isFullyAllocated: totalRemaining === 0 && totalShipped > 0,
+  };
 }
 
 // Audits the 8 mandatory requirements of Regla 3.1.8 RGCE (Documento Equivalente / COVE) and Art. 81/81-A RLA (Contract & PO Materiality)
@@ -1358,4 +1534,56 @@ export function generateMasterSupplyContract2027Text({
     `6. EXECUTION BY HANDWRITTEN SIGNATURE AND/OR OFFICIAL COMPANY RED CHOP (FIRMA AUTÓGRAFA Y SELLO OFICIAL DE LA EMPRESA)`,
     `  This Master Agreement is executed electronically and/or with the Seller's Official Company Red Chop (公章 / 合同专用章) and the authorized representative's signature, effective January 1, 2027 through December 31, 2027.`,
   ].join('\n');
+}
+
+// Auto-classifies a file into its exact document vault slot based on filename so users can bulk-upload multiple files at once
+export function classifyShippingDocumentSlot(fileName = '', mode = 'admin') {
+  const n = String(fileName || '').toLowerCase();
+
+  // Proforma Invoice (PI) must be checked BEFORE generic 'invoice'
+  if (
+    /\bproforma\b/.test(n) ||
+    /(?:^|[\s_-])pi(?:[\s_.-]|$|\d)/.test(n) ||
+    /po[\s_-]?confirm/.test(n)
+  ) {
+    return 'pi_confirmation';
+  }
+
+  // Packing List / Container Breakdown
+  if (
+    /packing|pkl|breakdown|contened/.test(n) ||
+    /(?:^|[\s_-])pl(?:[\s_.-]|$|\d)/.test(n)
+  ) {
+    return 'packing_list';
+  }
+
+  // Commercial Invoice / Factura Comercial
+  if (
+    /invoice|factura|comercial/.test(n) ||
+    /(?:^|[\s_-])ci(?:[\s_.-]|$|\d)/.test(n)
+  ) {
+    return 'invoice';
+  }
+
+  if (mode === 'admin') {
+    if (/(?:^|[\s_-])(mbl|hbl|bl)(?:[\s_.-]|$|\d)/.test(n) || /bill[\s_-]?of[\s_-]?lading|revalid/.test(n)) {
+      return 'bl';
+    }
+    if (/debit|flete|freight|seguro|insur/.test(n)) {
+      return 'debit_note';
+    }
+    if (/carta|3\.?1\.?8|previo|aclarat/.test(n)) {
+      return 'carta_318';
+    }
+    if (/pedimento|cove|vucem|acuse/.test(n)) {
+      return 'pedimento';
+    }
+    if (/(?:^|[\s_-])po(?:[\s_.-]|$|\d)/.test(n) || /orden[\s_-]?de[\s_-]?compra|contrato/.test(n)) {
+      return 'po';
+    }
+    return 'carta_318';
+  }
+
+  // Manufacturer portal fallback -> Certificate / Other
+  return 'certificate';
 }

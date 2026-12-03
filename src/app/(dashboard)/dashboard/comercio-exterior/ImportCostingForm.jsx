@@ -9,15 +9,19 @@ import {
 import {
   PRESET_SCENARIOS,
   DEFAULT_AGENCY_EXPENSES,
-  INLAND_FREIGHT_TARIFFS,
   calculateExcelWorkbookModel,
   inferProductFamily,
 } from '@/lib/comercio-exterior/pedimento-review.mjs';
+import {
+  buildDynamicInlandTariffs,
+  stripVatToSubtotal,
+} from '@/lib/comercio-exterior/inland-freight.mjs';
 import { extractProductCustoms } from '@/lib/comercio-exterior/product-customs.mjs';
 import {
   parseProformaText,
   normalizeManufacturersList,
   compareAddressByFactors,
+  areDatesEquivalent,
 } from '@/lib/comercio-exterior/glosa.mjs';
 import { generateImportCostingWorkbookBuffer } from '@/lib/comercio-exterior/export-excel.mjs';
 import { getDefaultImporterProfile } from '@/lib/comercio-exterior/operation-ambiente.mjs';
@@ -143,6 +147,9 @@ function createBlankSheet(id, operationRef = '') {
     inlandFreightMxn: '',
     inlandTariffId: 'manual',
     insuranceUsd: '',
+    includeInsuranceInCommercialCost: true,
+    salePricesIncludeVat: true,
+    agencyExpensesIncludeVat: true,
     dtaRatePermille: '8',
     prvMxn: '330',
     declaredPrvMxn: '330',
@@ -156,12 +163,15 @@ function createBlankSheet(id, operationRef = '') {
 export default function ImportCostingForm({
   products = EMPTY_ARRAY,
   manufacturers = EMPTY_ARRAY,
+  serviceSuppliers = EMPTY_ARRAY,
   importerFiscalProfile = null,
   purchaseOrders = EMPTY_ARRAY,
   receptions = EMPTY_ARRAY,
   initialScenario = null,
 }) {
   const [activeModuleTab, setActiveModuleTab] = useState('quoter');
+  const [liveServiceSuppliers, setLiveServiceSuppliers] = useState(() => serviceSuppliers);
+  const [refreshingTariffs, setRefreshingTariffs] = useState(false);
   const [sheets, setSheets] = useState(() => [
     initialScenario ? cloneScenario(initialScenario) : createBlankSheet('COT-INICIAL', ''),
   ]);
@@ -203,6 +213,41 @@ export default function ImportCostingForm({
     setManufacturerDirectory(normalizeManufacturersList(manufacturers));
   }, [manufacturers]);
 
+  useEffect(() => {
+    setLiveServiceSuppliers(serviceSuppliers);
+  }, [serviceSuppliers]);
+
+  const { groups: inlandTariffGroups, flatTariffs: dynamicInlandTariffs } = useMemo(
+    () => buildDynamicInlandTariffs(liveServiceSuppliers),
+    [liveServiceSuppliers]
+  );
+
+  const selectedDynamicTariff = useMemo(
+    () => dynamicInlandTariffs.find((t) => t.id === scenario.inlandTariffId) || null,
+    [dynamicInlandTariffs, scenario.inlandTariffId]
+  );
+
+  const handleRefreshServiceSuppliers = async () => {
+    setRefreshingTariffs(true);
+    try {
+      const supabase = createClient();
+      const { data, error } = await supabase
+        .from('suppliers')
+        .select('id, company_name, short_name, name, service_types, notes, is_active')
+        .or('type.eq.service,type.is.null')
+        .eq('is_active', true)
+        .order('company_name');
+      if (!error && data) {
+        setLiveServiceSuppliers(data);
+        showToast('Tarifas de Flete Terrestre sincronizadas desde Proveedores');
+      }
+    } catch {
+      showToast('No se pudieron sincronizar las tarifas desde Proveedores');
+    } finally {
+      setRefreshingTariffs(false);
+    }
+  };
+
   // Load saved scenarios, importer fiscal profile, and auto-restore active session on mount
   useEffect(() => {
     try {
@@ -231,8 +276,24 @@ export default function ImportCostingForm({
         if (rawAuto) {
           const autoParsed = JSON.parse(rawAuto);
           if (Array.isArray(autoParsed?.sheets) && autoParsed.sheets.length > 0) {
-            setSheets(autoParsed.sheets);
-            setActiveSheetId(autoParsed.activeSheetId || autoParsed.sheets[0].id);
+            const liveMfgs = normalizeManufacturersList(manufacturers);
+            const syncedSheets = autoParsed.sheets.map((sh) => {
+              const sheetTax = String(sh?.supplierTaxId || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+              if (!sheetTax || liveMfgs.length === 0) return sh;
+              const matchedMfg = liveMfgs.find(
+                (m) =>
+                  m.taxId &&
+                  String(m.taxId).toUpperCase().replace(/[^A-Z0-9]/g, '') === sheetTax
+              );
+              if (!matchedMfg) return sh;
+              return {
+                ...sh,
+                supplierName: matchedMfg.name || sh.supplierName,
+                supplierAddress: matchedMfg.address || sh.supplierAddress,
+              };
+            });
+            setSheets(syncedSheets);
+            setActiveSheetId(autoParsed.activeSheetId || syncedSheets[0].id);
             setWorkspaceRestored(true);
             return;
           }
@@ -399,15 +460,19 @@ export default function ImportCostingForm({
   };
 
   const handleTariffSelect = (tariffId) => {
-    const found = INLAND_FREIGHT_TARIFFS.find((t) => t.id === tariffId);
+    if (tariffId === 'manual') {
+      setField('inlandTariffId', 'manual');
+      return;
+    }
+    const found = dynamicInlandTariffs.find((t) => t.id === tariffId);
     if (!found) {
-      setField('inlandTariffId', tariffId);
+      setField('inlandTariffId', 'manual');
       return;
     }
     setScenario((prev) => ({
       ...prev,
       inlandTariffId: tariffId,
-      inlandFreightMxn: String(found.amount),
+      inlandFreightMxn: String(found.amountSinIva),
     }));
   };
 
@@ -1080,7 +1145,12 @@ export default function ImportCostingForm({
         placeholder: 'COVE268ENTX65',
       },
       {
-        ...compareText('Fecha de Factura', scenario.invoiceDate, scenario.declaredInvoiceDate),
+        ...compareText(
+          'Fecha de Factura',
+          scenario.invoiceDate,
+          scenario.declaredInvoiceDate,
+          areDatesEquivalent
+        ),
         expKey: 'invoiceDate',
         decKey: 'declaredInvoiceDate',
         placeholder: 'DD/MM/YYYY',
@@ -1232,19 +1302,190 @@ export default function ImportCostingForm({
     model.totalGoodsUsd,
   ]);
 
+  // Fraction-level reconciliation (handles 1 SKU split into 2+ partidas by container/COVE, or 2 SKUs with same fraction consolidated into 1 partida)
+  const partidaReconciliation = useMemo(() => {
+    const active = model.lines.filter((l) => l.qty > 0);
+    const declaredList = Array.isArray(scenario.declaredPartidas) ? scenario.declaredPartidas : [];
+    const activeCount = active.length;
+    const decCount = declaredList.length;
+
+    if (activeCount === 0 || decCount === 0 || activeCount === decCount) {
+      return {
+        isCountDifferent: false,
+        isReconciledByFraction: false,
+        activeCount,
+        decCount,
+        activeTotalQty: active.reduce((s, l) => s + l.qty, 0),
+        declaredTotalQty: declaredList.reduce((s, p) => s + (Number(p.qty) || 0), 0),
+        declaredByFraction: new Map(),
+      };
+    }
+
+    const activeByFrac = new Map();
+    let allActiveHaveFracAndIgi = true;
+    for (const l of active) {
+      const f = String(l.fraction || '').replace(/\D/g, '').slice(0, 8);
+      if (!f || !l.hasIgi) {
+        allActiveHaveFracAndIgi = false;
+        break;
+      }
+      const cur = activeByFrac.get(f) || { qty: 0, igiRates: new Set(), lines: [] };
+      cur.qty += l.qty;
+      cur.igiRates.add(l.igiRatePct);
+      cur.lines.push(l);
+      activeByFrac.set(f, cur);
+    }
+
+    const declaredByFraction = new Map();
+    let anyCcError = false;
+    for (const p of declaredList) {
+      const f = String(p.fraction || '').replace(/\D/g, '').slice(0, 8);
+      if (p.ccMxn > 0) anyCcError = true;
+      const cur = declaredByFraction.get(f) || { qty: 0, partidas: [], igiRates: new Set() };
+      cur.qty += Number(p.qty) || 0;
+      if (p.igiRate != null) cur.igiRates.add(p.igiRate);
+      cur.partidas.push(p);
+      declaredByFraction.set(f, cur);
+    }
+
+    let isReconciledByFraction = false;
+    if (allActiveHaveFracAndIgi && !anyCcError && activeByFrac.size === declaredByFraction.size) {
+      isReconciledByFraction = true;
+      for (const [frac, expGroup] of activeByFrac.entries()) {
+        const decGroup = declaredByFraction.get(frac);
+        // Only auto-reconcile unambiguous 1-to-N (1 SKU split by container) or N-to-1 (N same-fraction SKUs consolidated into 1 partida).
+        // Never auto-silence ambiguous N-to-M splits (e.g. 4 table SKUs vs 2 proforma partidas of the same fraction).
+        const isUnambiguousMapping =
+          expGroup.lines.length === decGroup?.partidas?.length ||
+          expGroup.lines.length === 1 ||
+          decGroup?.partidas?.length === 1;
+        if (!decGroup || !isUnambiguousMapping || decGroup.qty !== expGroup.qty) {
+          isReconciledByFraction = false;
+          break;
+        }
+        // Check every declared partida in this fraction has a matching IGI rate
+        for (const decRate of decGroup.igiRates) {
+          const matchesAny = Array.from(expGroup.igiRates).some(
+            (expRate) => Math.abs(expRate - decRate) < 0.01
+          );
+          if (!matchesAny) {
+            isReconciledByFraction = false;
+            break;
+          }
+        }
+        if (!isReconciledByFraction) break;
+      }
+    }
+
+    return {
+      isCountDifferent: true,
+      isReconciledByFraction,
+      activeCount,
+      decCount,
+      activeTotalQty: active.reduce((s, l) => s + l.qty, 0),
+      declaredTotalQty: declaredList.reduce((s, p) => s + (Number(p.qty) || 0), 0),
+      declaredByFraction,
+    };
+  }, [model.lines, scenario.declaredPartidas]);
+
   // Partida-by-Partida comparison (Catalog active SKUs vs Page 2 declaredPartidas)
   const partidaComparisons = useMemo(() => {
     const active = model.lines.filter((l) => l.qty > 0);
     const declaredList = Array.isArray(scenario.declaredPartidas) ? scenario.declaredPartidas : [];
 
-    return active.map((line, idx) => {
-      // Match by sequence index (1-based) or by matching quantity
-      const decPartida =
-        declaredList[idx] ||
-        declaredList.find((p) => p.qty === line.qty) ||
-        null;
+    // Smart greedy 1-to-1 matching for multi-SKU / PRO mixed containers (handles arbitrary N SKUs in any row order)
+    const claimedDeclaredIdx = new Set();
+    const matchedDeclaredForLine = new Array(active.length).fill(null);
 
+    if (!partidaReconciliation.isReconciledByFraction && declaredList.length > 0) {
+      // Pass 1: exact (fraction + qty) match regardless of sequence order
+      active.forEach((line, idx) => {
+        const cleanExpFrac = String(line.fraction || '').replace(/\D/g, '').slice(0, 8);
+        if (!cleanExpFrac) return;
+        const foundIdx = declaredList.findIndex((p, pIdx) => {
+          if (claimedDeclaredIdx.has(pIdx)) return false;
+          const cleanDecFrac = String(p.fraction || '').replace(/\D/g, '').slice(0, 8);
+          return cleanDecFrac === cleanExpFrac && p.qty === line.qty;
+        });
+        if (foundIdx !== -1) {
+          claimedDeclaredIdx.add(foundIdx);
+          matchedDeclaredForLine[idx] = declaredList[foundIdx];
+        }
+      });
+
+      // Pass 2: fallback to same index if unclaimed, else unclaimed same-fraction, else next unclaimed
+      active.forEach((line, idx) => {
+        if (matchedDeclaredForLine[idx]) return;
+        const cleanExpFrac = String(line.fraction || '').replace(/\D/g, '').slice(0, 8);
+        if (idx < declaredList.length && !claimedDeclaredIdx.has(idx)) {
+          claimedDeclaredIdx.add(idx);
+          matchedDeclaredForLine[idx] = declaredList[idx];
+          return;
+        }
+        const sameFracIdx = cleanExpFrac
+          ? declaredList.findIndex(
+              (p, pIdx) =>
+                !claimedDeclaredIdx.has(pIdx) &&
+                String(p.fraction || '').replace(/\D/g, '').slice(0, 8) === cleanExpFrac
+            )
+          : -1;
+        if (sameFracIdx !== -1) {
+          claimedDeclaredIdx.add(sameFracIdx);
+          matchedDeclaredForLine[idx] = declaredList[sameFracIdx];
+          return;
+        }
+        const anyIdx = declaredList.findIndex((_, pIdx) => !claimedDeclaredIdx.has(pIdx));
+        if (anyIdx !== -1) {
+          claimedDeclaredIdx.add(anyIdx);
+          matchedDeclaredForLine[idx] = declaredList[anyIdx];
+        }
+      });
+    }
+
+    return active.map((line, idx) => {
       const cleanExpFrac = String(line.fraction || '').replace(/\D/g, '').slice(0, 8);
+      const fracGroup =
+        partidaReconciliation.isReconciledByFraction && cleanExpFrac
+          ? partidaReconciliation.declaredByFraction.get(cleanExpFrac)
+          : null;
+
+      // When 1 SKU in Cotizador is legitimately split across 2+ partidas of the same fraction (e.g. per container),
+      // synthesize a reconciled composite entry showing the sum & split breakdown
+      let decPartida = null;
+      let splitBreakdown = null;
+      if (fracGroup && fracGroup.partidas.length > 0) {
+        const sameFracActiveCount = active.filter(
+          (l) => String(l.fraction || '').replace(/\D/g, '').slice(0, 8) === cleanExpFrac
+        ).length;
+        if (sameFracActiveCount === 1) {
+          const first = fracGroup.partidas[0];
+          decPartida = {
+            ...first,
+            qty: fracGroup.qty,
+            ccMxn: fracGroup.partidas.reduce((s, p) => s + (Number(p.ccMxn) || 0), 0),
+            nom:
+              Array.from(new Set(fracGroup.partidas.map((p) => p.nom).filter(Boolean))).join(', ') ||
+              first.nom,
+          };
+          if (fracGroup.partidas.length > 1) {
+            splitBreakdown = fracGroup.partidas
+              .map((p) => `#${p.seq}: ${(p.qty ?? 0).toLocaleString('es-MX')}`)
+              .join(' + ');
+          }
+        } else {
+          // Multiple SKUs in Cotizador sharing 1 consolidated partida in Proforma
+          const first = fracGroup.partidas[0];
+          decPartida = {
+            ...first,
+            qty: line.qty,
+            ccMxn: fracGroup.partidas.reduce((s, p) => s + (Number(p.ccMxn) || 0), 0),
+          };
+          splitBreakdown = `Consolidada en proforma (${fracGroup.qty.toLocaleString('es-MX')} PZA total fracc.)`;
+        }
+      } else {
+        decPartida = matchedDeclaredForLine[idx] || null;
+      }
+
       const cleanDecFrac = decPartida ? String(decPartida.fraction || '').replace(/\D/g, '').slice(0, 8) : '';
 
       const fracMatch = cleanExpFrac && cleanDecFrac ? cleanExpFrac === cleanDecFrac : null;
@@ -1270,6 +1511,7 @@ export default function ImportCostingForm({
         seq: idx + 1,
         line,
         decPartida,
+        splitBreakdown,
         cleanExpFrac,
         cleanDecFrac,
         fracMatch,
@@ -1280,15 +1522,19 @@ export default function ImportCostingForm({
         isMismatch,
       };
     });
-  }, [model.lines, scenario.declaredPartidas]);
+  }, [model.lines, scenario.declaredPartidas, partidaReconciliation]);
 
   const partidaCountMismatch = useMemo(() => {
-    const activeCount = model.lines.filter((l) => l.qty > 0).length;
-    const decCount = Array.isArray(scenario.declaredPartidas) ? scenario.declaredPartidas.length : 0;
-    return decCount > 0 && activeCount > 0 && decCount !== activeCount
-      ? { activeCount, decCount }
-      : null;
-  }, [model.lines, scenario.declaredPartidas]);
+    if (!partidaReconciliation.isCountDifferent || partidaReconciliation.isReconciledByFraction) {
+      return null;
+    }
+    return {
+      activeCount: partidaReconciliation.activeCount,
+      decCount: partidaReconciliation.decCount,
+      activeTotalQty: partidaReconciliation.activeTotalQty,
+      declaredTotalQty: partidaReconciliation.declaredTotalQty,
+    };
+  }, [partidaReconciliation]);
 
   const allChecksStats = useMemo(() => {
     const valueMatched = glosaValueChecks.filter((c) => c.hasDeclared && !c.isMismatch).length;
@@ -1350,7 +1596,7 @@ export default function ImportCostingForm({
     }
     if (partidaCountMismatch) {
       errors.push(
-        `• Discrepancia en total de partidas: el cotizador tiene ${partidaCountMismatch.activeCount} SKU(s) activos y la proforma declara ${partidaCountMismatch.decCount} partida(s).`
+        `• Discrepancia en total de partidas: el cotizador tiene ${partidaCountMismatch.activeCount} SKU(s) (${partidaCountMismatch.activeTotalQty.toLocaleString('es-MX')} PZA) y la proforma declara ${partidaCountMismatch.decCount} partida(s) (${partidaCountMismatch.declaredTotalQty.toLocaleString('es-MX')} PZA).`
       );
     }
     for (const pc of partidaComparisons) {
@@ -1442,7 +1688,11 @@ export default function ImportCostingForm({
     : model.lines;
 
   const handleSendDispatchToQuoter = ({ po, supplier, ambiente, dispatch, poItems }) => {
-    const dispatchTitle = `${ambiente.customsBrokerRef || po.po_number || 'DESPACHO'}${dispatch.dispatchCode || '-00'}`;
+    const baseRef = String(ambiente.customsBrokerRef || po.po_number || 'DESPACHO').replace(
+      /-\d{2}$/,
+      ''
+    );
+    const dispatchTitle = `${baseRef}${dispatch.dispatchCode || '-00'}`;
     const builtLines = (poItems || []).map((it, idx) => {
       const catProd = products.find((p) => p.id === it.product_id);
       const customs = catProd ? extractProductCustoms(catProd) : {};
@@ -1546,7 +1796,7 @@ export default function ImportCostingForm({
           >
             <Layers className="w-4 h-4" />
             <span>
-              1. Bandeja de Operaciones y Ambiente por OC ({purchaseOrders.length})
+              1. Torre de Control y Ambientes por OC ({purchaseOrders.length})
             </span>
           </button>
           <button
@@ -1601,6 +1851,8 @@ export default function ImportCostingForm({
         <ImporterProfileSettingsView
           importerProfile={importerProfile}
           onSaveProfile={handleSaveImporterProfile}
+          serviceSuppliers={liveServiceSuppliers}
+          onRefreshServiceSuppliers={handleRefreshServiceSuppliers}
         />
       ) : (
         <>
@@ -1880,7 +2132,7 @@ export default function ImportCostingForm({
               </div>
             </div>
 
-            {/* 4 Executive KPI Cards */}
+            {/* 4 Executive KPI Cards (NIF C-4 / IAS 2: Pure SIN IVA Profitability + Separate Treasury Cash Flow) */}
             <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
               <div className="rounded-xl bg-slate-900 text-white p-3.5">
                 <p className="text-[10px] font-bold uppercase tracking-wider text-slate-300 m-0">
@@ -1889,42 +2141,90 @@ export default function ImportCostingForm({
                 <p className="text-base sm:text-lg font-black font-mono mt-1 m-0 text-[#a3e635]">
                   {fmtMxn(model.totalLandedCostMxn)}
                 </p>
-                <p className="text-[10px] text-slate-300 mt-0.5 m-0">Sin IVA acreditable</p>
+                <p className="text-[10px] text-slate-300 mt-0.5 m-0">NIF C-4 · 100% sin IVA</p>
               </div>
 
               <div className="rounded-xl bg-emerald-50/80 border border-emerald-200 p-3.5">
                 <p className="text-[10px] font-bold uppercase tracking-wider text-emerald-800 m-0">
-                  VENTA TOTAL ESTIMADA
+                  {model.salePricesIncludeVat ? 'VENTA NETA (SIN IVA)' : 'VENTA TOTAL ESTIMADA'}
                 </p>
                 <p className="text-base sm:text-lg font-black font-mono mt-1 m-0 text-emerald-950">
                   {fmtMxn(model.totalSaleMxn)}
                 </p>
-                <p className="text-[10px] text-emerald-700 mt-0.5 m-0">Ingreso esperado</p>
+                <p className="text-[10px] text-emerald-700 mt-0.5 m-0">
+                  {model.salePricesIncludeVat
+                    ? `Cobranza c/IVA: ${fmtMxn(model.totalSaleGrossMxn)}`
+                    : 'Ingreso esperado'}
+                </p>
               </div>
 
               <div className="rounded-xl bg-[#6a9a04]/10 border border-[#6a9a04]/30 p-3.5">
                 <p className="text-[10px] font-bold uppercase tracking-wider text-[#4d7003] m-0">
-                  UTILIDAD BRUTA
+                  UTILIDAD BRUTA REAL
                 </p>
                 <p className="text-base sm:text-lg font-black font-mono mt-1 m-0 text-[#3b5602]">
                   {fmtMxn(model.grossProfitMxn)}
                 </p>
                 <p className="text-[10px] font-bold text-[#4d7003] mt-0.5 m-0">
-                  Margen: {fmtPct(model.overallMarginPct)}
+                  Margen Real: {fmtPct(model.overallMarginPct)}
                 </p>
               </div>
 
               <div className="rounded-xl bg-amber-50/70 border border-amber-200 p-3.5">
                 <p className="text-[10px] font-bold uppercase tracking-wider text-amber-800 m-0">
-                  DESEMBOLSO EFECTIVO
+                  FONDEO EN BANCO (FLUJO)
                 </p>
                 <p className="text-base sm:text-lg font-black font-mono mt-1 m-0 text-amber-950">
                   {fmtMxn(model.totalCashOutlayMxn)}
                 </p>
                 <p className="text-[10px] text-amber-700 mt-0.5 m-0">
-                  Incl. IVA acred: {fmtMxn(model.totalRecoverableVatMxn)}
+                  Incl. IVA acred: {fmtMxn(model.totalOperationInputVatMxn)}
                 </p>
               </div>
+            </div>
+
+            {/* Control Fiscal de IVA del Embarque (Tesorería — fuera de Costo y Utilidad) */}
+            <div className="px-3.5 py-2 rounded-xl bg-slate-50 border border-slate-200/90 flex flex-wrap items-center justify-between gap-x-4 gap-y-1 text-[11px]">
+              <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-slate-600">
+                <span className="font-extrabold text-slate-800 uppercase text-[10px]">
+                  Control IVA (Tesorería · Fuera de Utilidad):
+                </span>
+                <span>
+                  IVA Acreditable Total:{' '}
+                  <strong className="font-mono text-slate-900">
+                    {fmtMxn(model.totalOperationInputVatMxn)}
+                  </strong>{' '}
+                  <span className="text-[10px] text-slate-400">
+                    (Aduana {fmtMxn(model.customsRecoverableVatMxn)}
+                    {model.agencyVatMxn > 0 ? ` + Agencia ${fmtMxn(model.agencyVatMxn)}` : ''}
+                    {model.inlandVatMxn > 0 ? ` + Flete Terr. ${fmtMxn(model.inlandVatMxn)}` : ''})
+                  </span>
+                </span>
+                {model.salePricesIncludeVat && (
+                  <span>
+                    · IVA Trasladado Venta:{' '}
+                    <strong className="font-mono text-slate-900">
+                      {fmtMxn(model.totalSaleVatMxn)}
+                    </strong>
+                  </span>
+                )}
+              </div>
+              {model.salePricesIncludeVat && (
+                <div className="font-mono font-bold text-[11px]">
+                  {model.netVatBalanceMxn >= 0 ? (
+                    <span className="text-amber-800">
+                      IVA Neto Embarque: {fmtMxn(model.netVatBalanceMxn)}{' '}
+                      <span className="font-sans font-normal text-[10px] text-slate-500">
+                        (acredita vs saldo SAT)
+                      </span>
+                    </span>
+                  ) : (
+                    <span className="text-emerald-700">
+                      IVA a Favor del Embarque: {fmtMxn(Math.abs(model.netVatBalanceMxn))}
+                    </span>
+                  )}
+                </div>
+              )}
             </div>
 
             {/* 5-Row Commercial Cost Table */}
@@ -2030,36 +2330,155 @@ export default function ImportCostingForm({
                     </td>
                   </tr>
 
-                  {/* 4. Flete Terrestre */}
+                  {/* 3b. Seguro de Mercancía (Sincronizado con Incrementables del Pedimento) */}
                   <tr className="hover:bg-slate-50/80">
                     <td className="py-2.5 px-3 font-sans font-extrabold text-slate-800">
-                      FLETE TERRESTRE
+                      SEGURO DE MERCANCÍA
                     </td>
                     <td className="py-2.5 px-3 font-sans">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <select
-                          value={scenario.inlandTariffId || 'manual'}
-                          onChange={(e) => handleTariffSelect(e.target.value)}
-                          className="px-2 py-1 rounded-lg border border-slate-300 bg-slate-50 text-[11px] font-semibold text-slate-800 max-w-[210px]"
-                        >
-                          {INLAND_FREIGHT_TARIFFS.map((t) => (
-                            <option key={t.id} value={t.id}>
-                              {t.carrier} · {t.destination} ({t.mode}) — ${t.amount.toLocaleString('es-MX')}
+                      <div className="space-y-0.5">
+                        <label className="flex items-center gap-1.5 text-[11px] text-slate-600">
+                          <span>Seguro USD:</span>
+                          <input
+                            type="number"
+                            step="0.01"
+                            placeholder="0.00"
+                            value={scenario.insuranceUsd}
+                            onChange={(e) => {
+                              setScenario((prev) => ({
+                                ...prev,
+                                insuranceUsd: e.target.value,
+                                includeInsuranceInCommercialCost: true,
+                              }));
+                            }}
+                            aria-label="Seguro de mercancía USD"
+                            className="w-24 px-2 py-1 rounded-lg border border-slate-300 text-xs font-mono font-bold text-slate-900"
+                          />
+                        </label>
+                        <div className="text-[10px] text-slate-400">
+                          Sincronizado con Incrementables del Pedimento (prorrateado por valor)
+                        </div>
+                      </div>
+                    </td>
+                    <td className="py-2.5 px-3 text-right font-bold text-slate-800">
+                      {fmtUsd(model.insuranceUsd)}
+                    </td>
+                    <td className="py-2.5 px-3 text-right text-slate-500">
+                      {scenario.tdcOceanFreight || '—'}
+                    </td>
+                    <td className="py-2.5 px-3 text-right font-black text-slate-900">
+                      {fmtMxn(model.insuranceCommercialMxn)}
+                    </td>
+                  </tr>
+
+                  {/* 4. Flete Terrestre (Dinámico desde Proveedores · SIN IVA) */}
+                  <tr className="hover:bg-slate-50/80">
+                    <td className="py-2.5 px-3 font-sans font-extrabold text-slate-800">
+                      <div>FLETE TERRESTRE</div>
+                      <span className="inline-block mt-0.5 text-[9px] font-black uppercase px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-200">
+                        SIN IVA
+                      </span>
+                    </td>
+                    <td className="py-2.5 px-3 font-sans">
+                      <div className="space-y-1">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <select
+                            aria-label="Selector de tarifa de flete terrestre"
+                            value={
+                              selectedDynamicTariff
+                                ? selectedDynamicTariff.id
+                                : 'manual'
+                            }
+                            onChange={(e) => handleTariffSelect(e.target.value)}
+                            className="px-2 py-1 rounded-lg border border-slate-300 bg-slate-50 text-[11px] font-semibold text-slate-800 max-w-[260px]"
+                          >
+                            <option value="manual">
+                              Captura Manual / Directa (SIN IVA)
                             </option>
-                          ))}
-                        </select>
-                        <input
-                          type="number"
-                          step="0.01"
-                          placeholder="0.00"
-                          value={scenario.inlandFreightMxn}
-                          onChange={(e) => {
-                            setField('inlandTariffId', 'manual');
-                            setField('inlandFreightMxn', e.target.value);
-                          }}
-                          className="w-28 px-2 py-1 rounded-lg border border-slate-300 text-xs font-mono font-bold text-slate-900"
-                          aria-label="Flete terrestre nacional MXN"
-                        />
+                            {inlandTariffGroups.map((group) => (
+                              <optgroup key={group.supplierId} label={group.carrier}>
+                                {group.routes.map((r) => (
+                                  <option key={r.id} value={r.id}>
+                                    {r.carrier} · {r.originShort} → {r.destination} ({r.mode}) — $
+                                    {r.amountSinIva.toLocaleString('es-MX')} SIN IVA
+                                  </option>
+                                ))}
+                              </optgroup>
+                            ))}
+                          </select>
+                          <input
+                            type="number"
+                            step="0.01"
+                            placeholder="0.00"
+                            value={scenario.inlandFreightMxn}
+                            onChange={(e) => {
+                              setField('inlandTariffId', 'manual');
+                              setField('inlandFreightMxn', e.target.value);
+                            }}
+                            className="w-28 px-2 py-1 rounded-lg border border-slate-300 text-xs font-mono font-bold text-slate-900"
+                            aria-label="Flete terrestre nacional MXN"
+                          />
+                          {Number(scenario.inlandFreightMxn) > 0 && !selectedDynamicTariff && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const stripped = stripVatToSubtotal(scenario.inlandFreightMxn, 0.16);
+                                setField('inlandFreightMxn', String(stripped));
+                                showToast(`Flete convertido a SIN IVA (÷ 1.16): ${fmtMxn(stripped)}`);
+                              }}
+                              title="Si capturaste una cotización con 16% IVA incluido, haz clic para quitarle el IVA (÷ 1.16)"
+                              className="px-1.5 py-1 rounded-md bg-slate-100 hover:bg-amber-100 text-slate-600 hover:text-amber-900 border border-slate-200 text-[10px] font-bold cursor-pointer"
+                            >
+                              ÷1.16
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={handleRefreshServiceSuppliers}
+                            disabled={refreshingTariffs}
+                            title="Sincronizar rutas guardadas en Proveedores"
+                            className="px-1.5 py-1 rounded-md bg-white hover:bg-slate-100 text-slate-500 hover:text-slate-800 border border-slate-200 text-[10px] font-bold cursor-pointer disabled:opacity-50"
+                          >
+                            {refreshingTariffs ? '…' : '↻'}
+                          </button>
+                        </div>
+                        <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[10px] text-slate-500">
+                          {selectedDynamicTariff ? (
+                            <span>
+                              <strong className="text-slate-700">{selectedDynamicTariff.carrier}</strong> ·{' '}
+                              {selectedDynamicTariff.originPort} → {selectedDynamicTariff.destination} ({selectedDynamicTariff.mode}) ·
+                              Factura ref: +16% IVA ({fmtMxn(selectedDynamicTariff.fiscal.ivaMxn)})
+                              {selectedDynamicTariff.fiscal.retentionMxn > 0
+                                ? ` - 4% Ret (${fmtMxn(selectedDynamicTariff.fiscal.retentionMxn)})`
+                                : ''}{' '}
+                              = <strong>{fmtMxn(selectedDynamicTariff.fiscal.netPayableToCarrierMxn)}</strong> neto
+                            </span>
+                          ) : dynamicInlandTariffs.length === 0 ? (
+                            <span className="text-amber-700">
+                              Aún no hay rutas cargadas en Proveedores.{' '}
+                              <a
+                                href="/dashboard/proveedores"
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="font-bold text-[#6a9a04] underline"
+                              >
+                                Dar de alta rutas en Proveedores (ej. GLO) ↗
+                              </a>
+                            </span>
+                          ) : (
+                            <span>
+                              Captura directa SIN IVA ·{' '}
+                              <a
+                                href="/dashboard/proveedores"
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="font-bold text-[#6a9a04] hover:underline"
+                              >
+                                Gestionar rutas en Proveedores ↗
+                              </a>
+                            </span>
+                          )}
+                        </div>
                       </div>
                     </td>
                     <td className="py-2.5 px-3 text-right text-slate-400">—</td>
@@ -2075,7 +2494,10 @@ export default function ImportCostingForm({
                       ADUANA E IMPUESTOS (NETO)
                     </td>
                     <td className="py-2.5 px-3 font-sans text-[11px] text-violet-800">
-                      Total Revisión Pedimento ({fmtMxn(model.totalRevisionPedimentoMxn)}) menos IVA Importación ({fmtMxn(model.ivaImportacionMxn)}) e IVA PRV ({fmtMxn(model.ivaPrvMxn)})
+                      Total Revisión Pedimento ({fmtMxn(model.totalRevisionPedimentoMxn)}) menos IVA Importación ({fmtMxn(model.ivaImportacionMxn)}), IVA PRV ({fmtMxn(model.ivaPrvMxn)})
+                      {model.agencyVatMxn > 0
+                        ? ` e IVA Agencia (${fmtMxn(model.agencyVatMxn)})`
+                        : ''}
                     </td>
                     <td className="py-2.5 px-3 text-right text-slate-400">—</td>
                     <td className="py-2.5 px-3 text-right text-violet-700">
@@ -2092,7 +2514,12 @@ export default function ImportCostingForm({
                       COSTO TOTAL ATERRIZADO (SIN IVA ACREDITABLE)
                     </td>
                     <td className="py-3 px-3 text-right font-bold text-slate-300">
-                      {fmtUsd(model.totalGoodsUsd + model.oceanTotalUsd + model.forwardingFeeUsd)}
+                      {fmtUsd(
+                        model.totalGoodsUsd +
+                          model.oceanTotalUsd +
+                          model.forwardingFeeUsd +
+                          (model.includeInsuranceInCommercialCost ? model.insuranceUsd : 0)
+                      )}
                     </td>
                     <td className="py-3 px-3 text-right text-slate-400">—</td>
                     <td className="py-3 px-3 text-right font-black text-sm text-[#a3e635]">
@@ -2346,6 +2773,11 @@ export default function ImportCostingForm({
                             onChange={(e) => updateLine(line.id, 'salePriceMxn', e.target.value)}
                             className="w-20 px-2 py-1 text-right rounded-lg border border-emerald-200 bg-white text-xs font-mono font-bold text-emerald-950"
                           />
+                          {model.salePricesIncludeVat && line.salePriceNetMxn > 0 && (
+                            <div className="text-[9px] font-mono text-emerald-700 mt-0.5">
+                              s/IVA: {fmtMxn(line.salePriceNetMxn)}
+                            </div>
+                          )}
                         </td>
 
                         {/* Total Sale MXN */}
@@ -2451,9 +2883,20 @@ export default function ImportCostingForm({
                   Cuadro de Precios de Venta y Utilidad por Modelo (CXU vs. Venta)
                 </h3>
               </div>
-              <div className="flex items-center gap-2 text-xs font-bold text-emerald-800 bg-emerald-50 px-3 py-1 rounded-xl border border-emerald-200">
-                <TrendingUp className="w-4 h-4 text-[#6a9a04]" />
-                <span>Margen Global: {fmtPct(model.overallMarginPct, 2)}</span>
+              <div className="flex flex-wrap items-center gap-2">
+                <label className="inline-flex items-center gap-1.5 text-[11px] font-bold text-slate-700 bg-slate-50 px-2.5 py-1 rounded-xl border border-slate-200 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={model.salePricesIncludeVat}
+                    onChange={(e) => setField('salePricesIncludeVat', e.target.checked)}
+                    className="w-3.5 h-3.5 accent-[#6a9a04] cursor-pointer"
+                  />
+                  <span>Precios capturados incluyen 16% IVA (desglosar a Venta Neta SIN IVA)</span>
+                </label>
+                <div className="flex items-center gap-2 text-xs font-bold text-emerald-800 bg-emerald-50 px-3 py-1 rounded-xl border border-emerald-200">
+                  <TrendingUp className="w-4 h-4 text-[#6a9a04]" />
+                  <span>Margen Real: {fmtPct(model.overallMarginPct, 2)}</span>
+                </div>
               </div>
             </div>
 
@@ -2464,13 +2907,13 @@ export default function ImportCostingForm({
                     <th className="py-2.5 px-3">Modelo / SKU</th>
                     <th className="py-2.5 px-2 text-right">QTY</th>
                     <th className="py-2.5 px-3 text-right bg-slate-200/70 text-slate-900">
-                      CXU (Costo Unitario MXN)
+                      CXU (SIN IVA)
                     </th>
                     <th className="py-2.5 px-3 text-right bg-emerald-50 text-emerald-950">
-                      Precio Venta (MXN)
+                      {model.salePricesIncludeVat ? 'Precio Lista (c/IVA)' : 'Precio Venta (MXN)'}
                     </th>
                     <th className="py-2.5 px-3 text-right">
-                      Venta Total (SALE COST)
+                      {model.salePricesIncludeVat ? 'Venta Neta (SIN IVA)' : 'Venta Total (SALE COST)'}
                     </th>
                     <th className="py-2.5 px-3 text-right">
                       Utilidad / pza (UXU)
@@ -2520,6 +2963,11 @@ export default function ImportCostingForm({
                                 onChange={(e) => updateLine(line.id, 'salePriceMxn', e.target.value)}
                                 className="w-24 px-2.5 py-1 text-right rounded-lg border border-emerald-300 bg-white text-xs font-mono font-black text-emerald-950 focus:outline-none focus:ring-2 focus:ring-[#6a9a04]/30"
                               />
+                              {model.salePricesIncludeVat && line.salePriceNetMxn > 0 && (
+                                <div className="text-[10px] font-mono text-emerald-700 mt-0.5">
+                                  Neto s/IVA: {fmtMxn(line.salePriceNetMxn)}
+                                </div>
+                              )}
                             </td>
                             <td className="py-2.5 px-3 text-right font-black text-slate-900">
                               {fmtMxn(line.totalSaleMxn)}
@@ -2893,17 +3341,28 @@ export default function ImportCostingForm({
 
             {/* 3. Agency & Port Expenses (RECEP CNTR, MANIOBRAS DESC, VAL Y PED, CNT, CCP, COVE, SERV COMPLEMENT, DIGITALIZACION, HONORARIOS) */}
             <div className="space-y-2">
-              <div className="flex items-center justify-between">
+              <div className="flex flex-wrap items-center justify-between gap-2">
                 <h3 className="text-xs font-black uppercase tracking-wider text-slate-700 m-0">
                   Gastos de Agencia Aduanal y Maniobras
                 </h3>
-                <button
-                  type="button"
-                  onClick={addAgencyExpense}
-                  className="inline-flex items-center gap-1 text-[11px] font-bold text-[#6a9a04] hover:underline bg-transparent border-none cursor-pointer"
-                >
-                  <Plus className="w-3.5 h-3.5" /> Agregar concepto
-                </button>
+                <div className="flex items-center gap-3">
+                  <label className="inline-flex items-center gap-1.5 text-[10px] font-bold text-slate-600 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={model.agencyExpensesIncludeVat}
+                      onChange={(e) => setField('agencyExpensesIncludeVat', e.target.checked)}
+                      className="w-3.5 h-3.5 accent-violet-700 cursor-pointer"
+                    />
+                    <span>Montos incluyen 16% IVA (extraer subtotal al costo)</span>
+                  </label>
+                  <button
+                    type="button"
+                    onClick={addAgencyExpense}
+                    className="inline-flex items-center gap-1 text-[11px] font-bold text-[#6a9a04] hover:underline bg-transparent border-none cursor-pointer"
+                  >
+                    <Plus className="w-3.5 h-3.5" /> Agregar concepto
+                  </button>
+                </div>
               </div>
 
               <div className="border border-slate-200 rounded-xl divide-y divide-slate-100 max-h-72 overflow-y-auto">
@@ -2951,7 +3410,9 @@ export default function ImportCostingForm({
                   <span className="text-amber-300">{fmtMxn(model.totalRevisionPedimentoMxn)}</span>
                 </div>
                 <div className="flex items-center justify-between text-[11px] text-amber-200/90">
-                  <span className="font-sans">(-) IVA Importación + IVA PRV acreditables:</span>
+                  <span className="font-sans">
+                    (-) IVA acreditable ({model.agencyVatMxn > 0 ? 'Importación + PRV + Agencia' : 'Importación + PRV'}):
+                  </span>
                   <span>-{fmtMxn(model.totalRecoverableVatMxn)}</span>
                 </div>
                 <div className="flex items-center justify-between text-xs font-black bg-white/10 px-2.5 py-1.5 rounded-lg text-[#a3e635]">
@@ -3491,9 +3952,14 @@ export default function ImportCostingForm({
                   5. Glosa de Partidas del Pedimento (Catálogo vs. Página 2 de la Proforma)
                 </span>
                 <div className="flex items-center gap-1.5 flex-wrap">
+                  {partidaReconciliation.isReconciledByFraction && (
+                    <span className="text-[10px] font-extrabold text-emerald-800 bg-emerald-100 px-2 py-0.5 rounded border border-emerald-300">
+                      ✓ Cuadra por Fracción ({partidaReconciliation.activeCount} SKU ↔ {partidaReconciliation.decCount} partidas · {partidaReconciliation.declaredTotalQty.toLocaleString('es-MX')} PZA)
+                    </span>
+                  )}
                   {partidaCountMismatch && (
                     <span className="text-[10px] font-extrabold text-rose-800 bg-rose-100 px-2 py-0.5 rounded border border-rose-300">
-                      ⚠ Cotizador: {partidaCountMismatch.activeCount} SKU(s) vs. Proforma: {partidaCountMismatch.decCount} partida(s)
+                      ⚠ Cotizador: {partidaCountMismatch.activeCount} SKU(s) ({partidaCountMismatch.activeTotalQty.toLocaleString('es-MX')} PZA) vs. Proforma: {partidaCountMismatch.decCount} partida(s) ({partidaCountMismatch.declaredTotalQty.toLocaleString('es-MX')} PZA)
                     </span>
                   )}
                   {Array.isArray(scenario.declaredPartidas) && scenario.declaredPartidas.length > 0 && (
@@ -3580,6 +4046,11 @@ export default function ImportCostingForm({
                                   Prof: {decPartida.qty.toLocaleString('es-MX')} PZA
                                 </span>
                               )}
+                              {pc.splitBreakdown && (
+                                <span className="block text-[9px] font-sans font-semibold text-emerald-700">
+                                  ({pc.splitBreakdown})
+                                </span>
+                              )}
                             </td>
                             <td className="py-1.5 px-2 text-right">
                               {line.hasIgi ? (
@@ -3630,6 +4101,36 @@ export default function ImportCostingForm({
                   </tbody>
                 </table>
               </div>
+              {partidaReconciliation.isCountDifferent &&
+                Array.isArray(scenario.declaredPartidas) &&
+                scenario.declaredPartidas.length > 0 && (
+                  <div
+                    className={`p-2.5 rounded-xl border text-[11px] space-y-1 ${
+                      partidaReconciliation.isReconciledByFraction
+                        ? 'bg-emerald-50/70 border-emerald-200 text-emerald-900'
+                        : 'bg-amber-50/80 border-amber-200 text-amber-950'
+                    }`}
+                  >
+                    <div className="font-bold">
+                      {partidaReconciliation.isReconciledByFraction
+                        ? 'Desglose de partidas en Proforma (conciliado 100% por Fracción, IGI y piezas totales):'
+                        : 'Detalle de partidas leídas de la Proforma (Página 2) para revisión:'}
+                    </div>
+                    <div className="flex flex-wrap gap-1.5 font-mono text-[10px]">
+                      {scenario.declaredPartidas.map((dp, i) => (
+                        <span
+                          key={`dp-detail-${dp.seq}-${i}`}
+                          className="px-2 py-0.5 rounded bg-white/90 border border-slate-200 text-slate-800"
+                        >
+                          <strong>Partida #{dp.seq}</strong> · Fracc {dp.fraction} {dp.nico} ·{' '}
+                          {dp.qty != null ? `${Number(dp.qty).toLocaleString('es-MX')} PZA` : 'Sin cant.'} · IGI{' '}
+                          {dp.igiRate != null ? `${dp.igiRate}%` : '—'}
+                          {dp.nom ? ` · ${dp.nom}` : ''}
+                        </span>
+                      ))}
+                    </div>
+                  </div>
+                )}
             </div>
 
             {/* BANNER DE VEREDICTO GENERAL DE LA GLOSA */}

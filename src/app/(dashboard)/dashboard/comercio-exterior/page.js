@@ -29,6 +29,7 @@ export default async function ForeignTradePage() {
   const [
     { data: skuMappings },
     { data: rawManufacturers },
+    { data: rawServiceSuppliers },
     { data: fiscalProfile },
     { data: rawPurchaseOrders },
     { data: rawReceptions },
@@ -42,6 +43,12 @@ export default async function ForeignTradePage() {
       .eq('type', 'manufacturer')
       .eq('is_active', true)
       .order('short_name'),
+    supabase
+      .from('suppliers')
+      .select('id, company_name, short_name, name, service_types, notes, is_active')
+      .or('type.eq.service,type.is.null')
+      .eq('is_active', true)
+      .order('company_name'),
     supabase
       .from('distributor_profiles')
       .select('legal_name, full_name, rfc, fiscal_address')
@@ -119,6 +126,7 @@ export default async function ForeignTradePage() {
     <ImportCostingForm
       products={products}
       manufacturers={manufacturers}
+      serviceSuppliers={rawServiceSuppliers || []}
       importerFiscalProfile={importerFiscalProfile}
       purchaseOrders={rawPurchaseOrders || []}
       receptions={rawReceptions || []}

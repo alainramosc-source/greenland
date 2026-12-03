@@ -3,6 +3,11 @@ import { useState } from 'react';
 import { X, Loader2, Pencil } from 'lucide-react';
 import { createClient } from '@/utils/supabase/client';
 import { SERVICE_TYPES } from '../serviceTypes';
+import {
+  extractInlandRoutesFromNotes,
+  embedInlandRoutesInNotes,
+  stripInlandRoutesTag,
+} from '@/lib/comercio-exterior/inland-freight.mjs';
 
 const inputCls =
   'w-full px-4 py-2.5 bg-white border border-slate-200 rounded-xl text-sm text-slate-800 outline-none focus:ring-2 focus:ring-[#6a9a04]/30 shadow-sm disabled:bg-slate-50 disabled:text-slate-400';
@@ -20,7 +25,7 @@ export default function EditSupplierModal({ supplier, onClose, onSaved }) {
     rfc: supplier.rfc || '',
     address: supplier.address || '',
     service_types: supplier.service_types || [],
-    notes: supplier.notes || '',
+    notes: stripInlandRoutesTag(supplier.notes || ''),
   });
 
   const set = (field) => (e) => setForm((f) => ({ ...f, [field]: e.target.value }));
@@ -40,6 +45,7 @@ export default function EditSupplierModal({ supplier, onClose, onSaved }) {
       return;
     }
     setSaving(true);
+    const existingRoutes = extractInlandRoutesFromNotes(supplier.notes || '');
     const updates = {
       company_name: name,
       name,
@@ -49,7 +55,7 @@ export default function EditSupplierModal({ supplier, onClose, onSaved }) {
       rfc: form.rfc.trim().toUpperCase() || null,
       address: form.address.trim() || null,
       service_types: form.service_types,
-      notes: form.notes.trim() || null,
+      notes: embedInlandRoutesInNotes(form.notes.trim(), existingRoutes),
     };
     // Con cuenta creada, el email es el usuario de acceso: no se cambia aquí
     if (!hasAccount) updates.email = form.email.trim() || null;

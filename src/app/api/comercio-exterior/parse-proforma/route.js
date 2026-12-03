@@ -190,11 +190,20 @@ export function extractDecompressedTextFromPdf(buffer) {
 
   const cmap = parseCMapFromStreams(decompressedStreams);
   const autoText = decodeBtBlocks(decompressedStreams, cmap, 'auto');
+  const hasPedimentoKeywords = (txt) =>
+    /PEDIMENTO|VALOR\s+ADUANA|PARTIDAS|FRACCION|CONTRIBUCIONES/i.test(String(txt || ''));
+
+  // Never concatenate autoText + offset29Text (that duplicated the entire PDF and doubled PARTIDAS!).
+  // Use autoText when readable; only fall back to offset29Text if CMap decoding did not yield readable pedimento keywords.
+  if (hasPedimentoKeywords(autoText)) {
+    return autoText;
+  }
   const offset29Text =
     cmap.size > 0 ? decodeBtBlocks(decompressedStreams, cmap, 'offset29') : '';
-
-  // Also include any plain uncompressed literal strings in the PDF if streams were few
-  return [autoText, offset29Text].filter(Boolean).join('\n');
+  if (hasPedimentoKeywords(offset29Text)) {
+    return offset29Text;
+  }
+  return autoText || offset29Text;
 }
 
 export async function POST(request) {

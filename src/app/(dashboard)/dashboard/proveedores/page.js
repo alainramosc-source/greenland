@@ -8,6 +8,7 @@ import {
 } from 'lucide-react';
 
 import { SERVICE_TYPES, serviceLabel } from './serviceTypes';
+import { extractInlandRoutesFromNotes } from '@/lib/comercio-exterior/inland-freight.mjs';
 
 export default function SuppliersPage() {
   const supabase = createClient();
@@ -163,6 +164,17 @@ export default function SuppliersPage() {
                           {serviceLabel(st)}
                         </span>
                       ))}
+                      {(() => {
+                        const routeCount = extractInlandRoutesFromNotes(supplier.notes).filter((r) => r.active !== false && r.amountSinIva > 0).length;
+                        return routeCount > 0 ? (
+                          <Link
+                            href={`/dashboard/proveedores/${supplier.id}?tab=routes`}
+                            className="text-[10px] font-extrabold px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200 hover:bg-emerald-100 transition-colors"
+                          >
+                            {routeCount} ruta{routeCount === 1 ? '' : 's'} SIN IVA
+                          </Link>
+                        ) : null;
+                      })()}
                     </div>
                   </td>
                   <td className="px-6 py-4 text-center">

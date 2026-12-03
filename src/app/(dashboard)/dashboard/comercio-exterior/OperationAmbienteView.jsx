@@ -31,7 +31,11 @@ import {
   OPERATION_STAGES,
   REQUIRED_DOCUMENT_SLOTS,
   extractAmbienteFromPO,
-  embedAmbienteInNotes,
+  extractShipmentsFromPO,
+  embedShipmentsInNotes,
+  createNewPartialShipment,
+  getEffectiveItemsForShipment,
+  computePoFulfillmentSummary,
   evaluateComplianceRegla318AndArt81,
   aggregateDispatchesFromContainers,
   generateCustomsLetterText,
@@ -41,8 +45,12 @@ import {
   detectNeedsClarificationLetter,
   toIsoDateInput,
   parseExcelPasteContainers,
+  classifyShippingDocumentSlot,
 } from '@/lib/comercio-exterior/operation-ambiente.mjs';
 import { downloadOfficialCustomsLetterPdf } from '@/lib/comercio-exterior/export-letters-pdf.mjs';
+import { calculateTerminalStorageStatus } from '@/lib/comercio-exterior/customs-clearance.mjs';
+import CustomsClearanceTracker from './CustomsClearanceTracker';
+import ShipmentControlTower from './ShipmentControlTower';
 
 export default function OperationAmbienteView({
   purchaseOrders = [],
@@ -59,9 +67,14 @@ export default function OperationAmbienteView({
     [importerFiscalProfile]
   );
   const [orders, setOrders] = useState(purchaseOrders);
+  const [subView, setSubView] = useState('tower'); // 'tower' (General Table) | 'detail' (Single Operation Ambiente)
   const [selectedPoId, setSelectedPoId] = useState(() => purchaseOrders[0]?.id || '');
+  const [selectedShipmentId, setSelectedShipmentId] = useState('emb-1');
+  const [shipmentsList, setShipmentsList] = useState([]);
   const [stageFilter, setStageFilter] = useState('all');
   const [saving, setSaving] = useState(false);
+  const [isDirty, setIsDirty] = useState(false);
+  const [lastSavedAt, setLastSavedAt] = useState('');
   const [toast, setToast] = useState(null);
   const [activeLetterType, setActiveLetterType] = useState('carta_318');
   const [letterDispatchScope, setLetterDispatchScope] = useState('ALL');
@@ -116,9 +129,70 @@ export default function OperationAmbienteView({
 
   useEffect(() => {
     if (selectedPO) {
-      setAmbiente(extractAmbienteFromPO(selectedPO, selectedSupplier, normalizedImporter));
+      const extracted = extractShipmentsFromPO(selectedPO, selectedSupplier, normalizedImporter);
+      setShipmentsList(extracted);
+      const target =
+        extracted.find((s) => s.shipmentId === selectedShipmentId) || extracted[0];
+      setSelectedShipmentId(target.shipmentId);
+      setAmbiente(target);
+      setIsDirty(false);
     }
-  }, [selectedPO, selectedSupplier, normalizedImporter]);
+  }, [selectedPO?.id, selectedSupplier?.id]);
+
+  const updateAmbienteDirty = (updater) => {
+    setAmbiente((prev) => {
+      const next = typeof updater === 'function' ? updater(prev) : updater;
+      setShipmentsList((list) =>
+        list.map((s) => (s.shipmentId === next.shipmentId ? next : s))
+      );
+      return next;
+    });
+    setIsDirty(true);
+  };
+
+  const handleSelectShipmentAdmin = async (shId) => {
+    if (isDirty) await handleSaveAmbiente(true);
+    const found = shipmentsList.find((s) => s.shipmentId === shId);
+    if (!found) return;
+    setSelectedShipmentId(found.shipmentId);
+    setAmbiente(found);
+    setIsDirty(false);
+  };
+
+  const handleAddPartialShipmentAdmin = async () => {
+    if (!selectedPO) return;
+    if (isDirty) await handleSaveAmbiente(true);
+    const newSh = createNewPartialShipment({
+      po: selectedPO,
+      supplier: selectedSupplier,
+      importerProfile: normalizedImporter,
+      existingShipments: shipmentsList,
+      poItems,
+    });
+    const nextList = [...shipmentsList, newSh];
+    setShipmentsList(nextList);
+    setSelectedShipmentId(newSh.shipmentId);
+    setAmbiente(newSh);
+    // Persist immediately so it appears right away in Control Tower
+    const updatedNotes = embedShipmentsInNotes(selectedPO.notes || '', nextList);
+    await handlePersistOrderAmbiente(selectedPO.id, updatedNotes, newSh, newSh.shipmentId);
+    showToast(
+      `Embarque Parcial #${newSh.shipmentIndex} creado con el saldo pendiente de ${selectedPO.po_number}`
+    );
+  };
+
+  const handleRemovePartialShipmentAdmin = async (shId) => {
+    if (!selectedPO || shipmentsList.length <= 1) return;
+    const nextList = shipmentsList
+      .filter((s) => s.shipmentId !== shId)
+      .map((s, idx) => ({ ...s, shipmentIndex: idx + 1, shipmentLabel: `Emb. ${idx + 1}` }));
+    setShipmentsList(nextList);
+    setSelectedShipmentId(nextList[0].shipmentId);
+    setAmbiente(nextList[0]);
+    const updatedNotes = embedShipmentsInNotes(selectedPO.notes || '', nextList);
+    await handlePersistOrderAmbiente(selectedPO.id, updatedNotes, nextList[0], nextList[0].shipmentId);
+    showToast('Embarque parcial eliminado');
+  };
 
   useEffect(() => {
     let active = true;
@@ -149,7 +223,7 @@ export default function OperationAmbienteView({
   }, [selectedSupplier?.id]);
 
   const setAmbField = (field, val) => {
-    setAmbiente((prev) => ({ ...prev, [field]: val }));
+    updateAmbienteDirty((prev) => ({ ...prev, [field]: val }));
   };
 
   const poItems = useMemo(() => {
@@ -167,6 +241,16 @@ export default function OperationAmbienteView({
     });
   }, [selectedPO, products]);
 
+  const effectiveShipmentItems = useMemo(
+    () => getEffectiveItemsForShipment(poItems, ambiente),
+    [poItems, ambiente]
+  );
+
+  const poFulfillment = useMemo(
+    () => computePoFulfillmentSummary(poItems, shipmentsList),
+    [poItems, shipmentsList]
+  );
+
   const totalPoUsd = useMemo(
     () =>
       poItems.reduce(
@@ -174,6 +258,17 @@ export default function OperationAmbienteView({
         0
       ),
     [poItems]
+  );
+
+  const totalShipmentUsd = useMemo(
+    () =>
+      Number(ambiente.finalInvoiceTotalUsd) > 0
+        ? Number(ambiente.finalInvoiceTotalUsd)
+        : effectiveShipmentItems.reduce(
+            (sum, it) => sum + (Number(it.quantity) || 0) * (Number(it.unit_price_usd) || 0),
+            0
+          ),
+    [ambiente.finalInvoiceTotalUsd, effectiveShipmentItems]
   );
 
   const compliance = useMemo(
@@ -188,9 +283,9 @@ export default function OperationAmbienteView({
           postal_code: selectedSupplier?.zipCode,
         },
         importerProfile: importerFiscalProfile,
-        poItems,
+        poItems: effectiveShipmentItems,
       }),
-    [ambiente, selectedPO, selectedSupplier, importerFiscalProfile, poItems]
+    [ambiente, selectedPO, selectedSupplier, importerFiscalProfile, effectiveShipmentItems]
   );
 
   const dispatches = useMemo(
@@ -220,7 +315,7 @@ export default function OperationAmbienteView({
         address: selectedSupplier?.address,
       },
       importerProfile: normalizedImporter,
-      poItems,
+      poItems: effectiveShipmentItems,
       dispatchCode: letterDispatchScope,
     }),
     [
@@ -229,7 +324,7 @@ export default function OperationAmbienteView({
       selectedPO,
       selectedSupplier,
       normalizedImporter,
-      poItems,
+      effectiveShipmentItems,
       letterDispatchScope,
     ]
   );
@@ -245,8 +340,8 @@ export default function OperationAmbienteView({
   );
 
   const needsClarificationLetter = useMemo(
-    () => detectNeedsClarificationLetter(poItems, products),
-    [poItems, products]
+    () => detectNeedsClarificationLetter(effectiveShipmentItems, products),
+    [effectiveShipmentItems, products]
   );
 
   const handleDownloadLetterPdf = async () => {
@@ -271,17 +366,20 @@ export default function OperationAmbienteView({
       showToast('No se detectaron contenedores válidos (4 letras + 7 dígitos). Copia desde Excel y pega aquí.');
       return;
     }
-    setAmbiente((prev) => ({ ...prev, containers: parsed }));
+    updateAmbienteDirty((prev) => ({ ...prev, containers: parsed }));
     setExcelPasteText('');
     setExcelPasteOpen(false);
     showToast(`Importados ${parsed.length} contenedor(es) desde Excel`);
   };
 
-  const handleSaveAmbiente = async () => {
+  const handleSaveAmbiente = async (silent = false) => {
     if (!selectedPO) return;
     setSaving(true);
     try {
-      const updatedNotes = embedAmbienteInNotes(selectedPO.notes || '', ambiente);
+      const updatedShipments = (shipmentsList.length > 0 ? shipmentsList : [ambiente]).map((s) =>
+        s.shipmentId === ambiente.shipmentId ? ambiente : s
+      );
+      const updatedNotes = embedShipmentsInNotes(selectedPO.notes || '', updatedShipments);
       const { error } = await supabase
         .from('purchase_orders')
         .update({
@@ -291,16 +389,38 @@ export default function OperationAmbienteView({
         .eq('id', selectedPO.id);
       if (error) throw error;
 
+      setShipmentsList(updatedShipments);
       setOrders((prev) =>
         prev.map((o) => (o.id === selectedPO.id ? { ...o, notes: updatedNotes } : o))
       );
-      showToast(`Ambiente de ${selectedPO.po_number} guardado en base de datos`);
+      setIsDirty(false);
+      setLastSavedAt(
+        new Date().toLocaleTimeString('es-MX', {
+          hour: '2-digit',
+          minute: '2-digit',
+          second: '2-digit',
+        })
+      );
+      if (!silent) {
+        showToast(
+          `Ambiente de ${selectedPO.po_number} (${ambiente.shipmentLabel || 'Emb. 1'}) guardado en base de datos`
+        );
+      }
     } catch (err) {
       showToast('Error al guardar ambiente: ' + (err?.message || 'Error'));
     } finally {
       setSaving(false);
     }
   };
+
+  // Auto-save silencioso (1.2s después del último cambio) para que nunca se pierdan datos
+  useEffect(() => {
+    if (!isDirty || !selectedPO || subView !== 'detail') return;
+    const timer = setTimeout(() => {
+      handleSaveAmbiente(true);
+    }, 1200);
+    return () => clearTimeout(timer);
+  }, [isDirty, ambiente, selectedPO?.id, subView]);
 
   const handleAddContainer = () => {
     const idx = (ambiente.containers || []).length + 1;
@@ -315,14 +435,14 @@ export default function OperationAmbienteView({
       cbm: '68',
       dispatchCode: idx <= 2 ? '-00' : '-01',
     };
-    setAmbiente((prev) => ({
+    updateAmbienteDirty((prev) => ({
       ...prev,
       containers: [...(prev.containers || []), newCnt],
     }));
   };
 
   const handleUpdateContainer = (cntId, field, value) => {
-    setAmbiente((prev) => ({
+    updateAmbienteDirty((prev) => ({
       ...prev,
       containers: (prev.containers || []).map((c) =>
         c.id === cntId ? { ...c, [field]: value } : c
@@ -331,7 +451,7 @@ export default function OperationAmbienteView({
   };
 
   const handleRemoveContainer = (cntId) => {
-    setAmbiente((prev) => ({
+    updateAmbienteDirty((prev) => ({
       ...prev,
       containers: (prev.containers || []).filter((c) => c.id !== cntId),
     }));
@@ -399,9 +519,182 @@ export default function OperationAmbienteView({
         ...prev,
         [selectedPO.id]: [...(prev[selectedPO.id] || []), docRow],
       }));
-      showToast(`Documento cargado al expediente: ${file.name}`);
+
+      // Auto-llenar campos del Ambiente si es BL, Debit Note, Factura Comercial o Packing List
+      if (['bl', 'debit_note', 'invoice', 'packing_list'].includes(slotType)) {
+        await runVaultDocAutoFill(file, slotType);
+      } else {
+        showToast(`Documento cargado al expediente: ${file.name}`);
+      }
     } catch (err) {
       showToast('Error al subir documento: ' + (err?.message || 'Error'));
+    } finally {
+      setUploadingSlot(null);
+    }
+  };
+
+  const runVaultDocAutoFill = async (fileObj, slotType) => {
+    if (!fileObj || !selectedPO) return;
+    try {
+      const fd = new FormData();
+      fd.append('file', fileObj);
+      fd.append('docType', slotType);
+      fd.append(
+        'poSkus',
+        JSON.stringify(
+          Array.from(
+            new Set([
+              ...poItems.map((it) => it.sku).filter(Boolean),
+              ...supplierSkuMappings.map((m) => m.supplier_sku).filter(Boolean),
+            ])
+          )
+        )
+      );
+      const res = await fetch('/api/comercio-exterior/parse-supplier-doc', {
+        method: 'POST',
+        body: fd,
+      });
+      const parsed = await res.json();
+      const f = parsed?.fields;
+      if (!f || typeof f !== 'object') {
+        showToast(`Documento cargado al expediente: ${fileObj.name}`);
+        return;
+      }
+
+      const filled = [];
+      updateAmbienteDirty((prev) => {
+        const next = { ...prev };
+        const prevCl = next.clearanceByScope?.ALL || {};
+        const nextCl = { ...prevCl };
+        let clChanged = false;
+
+        if (f.blNumber) {
+          next.blNumber = f.blNumber;
+          filled.push(`BL ${f.blNumber}`);
+        }
+        if (f.shippingLineCode) {
+          nextCl.shippingLineCode = f.shippingLineCode;
+          clChanged = true;
+          filled.push(`Naviera ${f.shippingLineCode}`);
+        }
+        if (f.vesselVoyage) {
+          next.vesselVoyage = f.vesselVoyage;
+          nextCl.vesselVoyage = f.vesselVoyage;
+          clChanged = true;
+          filled.push(`Buque ${f.vesselVoyage}`);
+        }
+        if (f.etdDate) {
+          next.etdDate = f.etdDate;
+          filled.push(`ETD ${f.etdDate}`);
+        }
+        if (f.portOfLoading && !next.incotermPort) {
+          next.incotermPort = f.portOfLoading;
+        }
+        if (f.customsOfficeCode) {
+          const foundOff = (normalizedImporter.customsOffices || []).find(
+            (o) => o.code === f.customsOfficeCode
+          );
+          if (foundOff) {
+            next.customsOfficeCode = foundOff.code;
+            next.customsOffice = foundOff.label;
+            filled.push(`Aduana ${foundOff.code}`);
+          }
+        }
+        if (f.forwarderRef) {
+          nextCl.forwarderRef = f.forwarderRef;
+          clChanged = true;
+          filled.push(`Ref. Fwd ${f.forwarderRef}`);
+        }
+        if (f.oceanFreightPureUsd) {
+          next.oceanFreightPureUsd = String(f.oceanFreightPureUsd);
+          filled.push(`Flete USD $${f.oceanFreightPureUsd}`);
+        }
+        if (f.oceanCarrierChargesUsd) {
+          next.oceanCarrierChargesUsd = String(f.oceanCarrierChargesUsd);
+        }
+        if (f.insuranceUsd) {
+          next.insuranceUsd = String(f.insuranceUsd);
+          filled.push(`Seguro USD $${f.insuranceUsd}`);
+        }
+        if (f.invoiceNumber && (slotType === 'invoice' || !next.invoiceNumber)) {
+          next.invoiceNumber = f.invoiceNumber;
+          filled.push(`Fact ${f.invoiceNumber}`);
+        }
+        if (f.invoiceDateIso && (slotType === 'invoice' || !next.invoiceDate)) {
+          next.invoiceDate = f.invoiceDateIso;
+          filled.push(`Fecha ${f.invoiceDateIso}`);
+        }
+        if (f.finalInvoiceTotalUsd && Number(f.finalInvoiceTotalUsd) > 0) {
+          next.finalInvoiceTotalUsd = String(f.finalInvoiceTotalUsd);
+        }
+
+        // Smart container merge: preserve existing SKU breakdown & dispatch assignments while filling missing seals/weights
+        if (Array.isArray(f.containers) && f.containers.length > 0) {
+          const existing = Array.isArray(next.containers) ? next.containers : [];
+          if (existing.length === 0) {
+            next.containers = f.containers;
+            filled.push(`${f.containers.length} contenedor(es)`);
+          } else {
+            const byNum = new Map(
+              existing.map((c) => [String(c.containerNumber || '').toUpperCase(), c])
+            );
+            const merged = existing.map((c) => {
+              const hit = f.containers.find(
+                (fc) =>
+                  String(fc.containerNumber || '').toUpperCase() ===
+                  String(c.containerNumber || '').toUpperCase()
+              );
+              if (!hit) return c;
+              return {
+                ...c,
+                sealNumber: c.sealNumber || hit.sealNumber || '',
+                packages: c.packages || hit.packages || '',
+                grossWeightKg: c.grossWeightKg || hit.grossWeightKg || '',
+                type: c.type || hit.type || '40HQ',
+              };
+            });
+            for (const fc of f.containers) {
+              const key = String(fc.containerNumber || '').toUpperCase();
+              if (key && !byNum.has(key)) merged.push(fc);
+            }
+            next.containers = merged;
+            filled.push(`Contenedores sincronizados (${merged.length})`);
+          }
+        }
+
+        if (clChanged) {
+          next.clearanceByScope = {
+            ...(next.clearanceByScope || {}),
+            ALL: nextCl,
+          };
+        }
+        return next;
+      });
+
+      if (filled.length > 0) {
+        showToast(`Auto-llenado desde ${fileObj.name}: ${filled.join(' · ')}`);
+      } else {
+        showToast(`Documento cargado: ${fileObj.name}`);
+      }
+    } catch {
+      showToast(`Documento cargado: ${fileObj.name}`);
+    }
+  };
+
+  const handleReparseVaultDoc = async (docRow) => {
+    if (!docRow?.storage_path) return;
+    setUploadingSlot(docRow.file_type);
+    try {
+      const { data: blob, error } = await supabase.storage
+        .from('reception-docs')
+        .download(docRow.storage_path);
+      if (error || !blob) throw error || new Error('No se pudo leer el archivo guardado');
+      const fileObj = new File([blob], docRow.file_name, {
+        type: blob.type || 'application/pdf',
+      });
+      await runVaultDocAutoFill(fileObj, docRow.file_type);
+    } catch (err) {
+      showToast('Error al auto-llenar: ' + (err?.message || 'Error'));
     } finally {
       setUploadingSlot(null);
     }
@@ -414,6 +707,35 @@ export default function OperationAmbienteView({
     if (data?.signedUrl) window.open(data.signedUrl, '_blank');
   };
 
+  const handleBulkUploadVaultDocs = async (files) => {
+    const list = Array.from(files || []).filter(Boolean);
+    if (list.length === 0 || !selectedPO) return;
+    for (const f of list) {
+      const autoSlot = classifyShippingDocumentSlot(f.name, 'admin');
+      await handleUploadSlotDocument(f, autoSlot);
+    }
+    if (list.length > 1) {
+      showToast(`${list.length} archivos cargados y clasificados automáticamente`);
+    }
+  };
+
+  const handleDeleteVaultDoc = async (docRow) => {
+    if (!docRow?.id || !selectedPO) return;
+    try {
+      if (docRow.storage_path) {
+        await supabase.storage.from('reception-docs').remove([docRow.storage_path]);
+      }
+      await supabase.from('reception_documents').delete().eq('id', docRow.id);
+      setPoDocsMap((prev) => ({
+        ...prev,
+        [selectedPO.id]: (prev[selectedPO.id] || []).filter((d) => d.id !== docRow.id),
+      }));
+      showToast(`Archivo eliminado: ${docRow.file_name}`);
+    } catch (err) {
+      showToast('Error al eliminar archivo: ' + (err?.message || 'Error'));
+    }
+  };
+
   const filteredOrders = useMemo(() => {
     if (stageFilter === 'all') return orders;
     return orders.filter((o) => {
@@ -421,6 +743,36 @@ export default function OperationAmbienteView({
       return amb.stage === stageFilter;
     });
   }, [orders, stageFilter]);
+
+  const handlePersistOrderAmbiente = async (poId, updatedNotes, nextAmb, targetShipmentId) => {
+    try {
+      const { error } = await supabase
+        .from('purchase_orders')
+        .update({
+          notes: updatedNotes,
+          updated_at: new Date().toISOString(),
+        })
+        .eq('id', poId);
+      if (error) throw error;
+
+      setOrders((prev) =>
+        prev.map((o) => (o.id === poId ? { ...o, notes: updatedNotes } : o))
+      );
+      if (selectedPO && poId === selectedPO.id && nextAmb) {
+        setShipmentsList((prev) =>
+          prev.map((s) =>
+            s.shipmentId === (targetShipmentId || nextAmb.shipmentId) ? nextAmb : s
+          )
+        );
+        if (!targetShipmentId || targetShipmentId === selectedShipmentId) {
+          setAmbiente(nextAmb);
+        }
+      }
+      showToast('Cambio guardado en Torre de Control');
+    } catch (err) {
+      showToast('Error al guardar cambio: ' + (err?.message || 'Error'));
+    }
+  };
 
   const currentPoDocs = selectedPO ? poDocsMap[selectedPO.id] || [] : [];
 
@@ -433,17 +785,90 @@ export default function OperationAmbienteView({
         </div>
       )}
 
+      {/* SELECTOR DE SUB-VISTA: TORRE DE CONTROL GENERAL vs AMBIENTE INDIVIDUAL POR OC */}
+      <div className="bg-white border border-slate-200/90 rounded-2xl p-3 shadow-sm flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <span className="text-[10px] font-extrabold uppercase tracking-wider text-[#6a9a04]">
+            Trazabilidad Integral de Comercio Exterior (Torre de Control · Regla 3.1.8 · Art. 81 RLA)
+          </span>
+          <h2 className="text-sm sm:text-base font-black text-slate-900 m-0">
+            {subView === 'tower'
+              ? `Torre de Control e Histórico General de Importaciones (${orders.length})`
+              : `Ambiente Individual · ${selectedPO?.po_number || 'Operación'}`}
+          </h2>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-1.5">
+          <button
+            type="button"
+            onClick={() => setSubView('tower')}
+            className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-black border cursor-pointer transition-all ${
+              subView === 'tower'
+                ? 'bg-slate-900 text-[#a3e635] border-slate-900 shadow-sm'
+                : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
+            }`}
+          >
+            <Ship className="w-3.5 h-3.5" />
+            <span>Torre de Control (Tabla General)</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setSubView('detail')}
+            className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-black border cursor-pointer transition-all ${
+              subView === 'detail'
+                ? 'bg-[#6a9a04] text-white border-[#6a9a04] shadow-sm'
+                : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
+            }`}
+          >
+            <FolderOpen className="w-3.5 h-3.5" />
+            <span>Ambiente Individual ({selectedPO?.po_number || 'PO'})</span>
+          </button>
+        </div>
+      </div>
+
+      {subView === 'tower' ? (
+        <ShipmentControlTower
+          orders={orders}
+          manufacturers={manufacturers}
+          importerProfile={normalizedImporter}
+          onPersistOrderAmbiente={handlePersistOrderAmbiente}
+          onSelectOrderToAmbiente={(poId, shId) => {
+            setSelectedPoId(poId);
+            if (shId) {
+              setSelectedShipmentId(shId);
+              const poObj = orders.find((o) => o.id === poId);
+              if (poObj) {
+                const supObj =
+                  manufacturers.find((m) => String(m.id) === String(poObj.supplier_id)) || null;
+                const shList = extractShipmentsFromPO(poObj, supObj, normalizedImporter);
+                setShipmentsList(shList);
+                const target = shList.find((s) => s.shipmentId === shId) || shList[0];
+                setAmbiente(target);
+              }
+            }
+            setSubView('detail');
+          }}
+        />
+      ) : (
+      <>
       {/* 1. BANDEJA DE OPERACIONES ACTIVAS POR ORDEN DE COMPRA */}
       <section className="bg-white border border-slate-200/90 rounded-2xl p-4 sm:p-5 shadow-sm space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
             <span className="text-[10px] font-extrabold uppercase tracking-wider text-[#6a9a04]">
-              Trazabilidad Integral de Comercio Exterior (Art. 59 III LA, Art. 81 RLA y Regla 3.1.8 RGCE)
+              Selector Rápido de Operación
             </span>
             <h2 className="text-base sm:text-lg font-black text-slate-900 m-0">
               Bandeja de Operaciones y Ambientes por Orden de Compra ({orders.length})
             </h2>
           </div>
+          <button
+            type="button"
+            onClick={() => setSubView('tower')}
+            className="px-3 py-1.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-800 text-xs font-bold border border-slate-200 cursor-pointer"
+          >
+            ← Volver a Torre de Control
+          </button>
         </div>
 
         <div className="flex flex-wrap items-center gap-1.5">
@@ -517,6 +942,38 @@ export default function OperationAmbienteView({
                     <span>Fact: {amb.invoiceNumber || 'Pendiente'}</span>
                     <span>BL: {amb.blNumber || 'Pendiente'}</span>
                   </div>
+                  {(() => {
+                    const clAll = amb.clearanceByScope?.ALL;
+                    if (!clAll?.groundDate) return null;
+                    const term =
+                      (normalizedImporter.terminalTariffs || []).find(
+                        (t) => t.id === clAll.terminalId
+                      ) || (normalizedImporter.terminalTariffs || [])[0];
+                    const st = calculateTerminalStorageStatus({
+                      groundDate: clAll.groundDate,
+                      dispatchDate: clAll.portExitDate || clAll.dispatchAppointmentDate,
+                      terminal: term,
+                      containerCount: Math.max(1, (amb.containers || []).length),
+                    });
+                    const pillCls =
+                      st.status === 'storage_incurred'
+                        ? 'bg-rose-100 text-rose-800 border-rose-300'
+                        : st.status === 'critical_last_day'
+                        ? 'bg-orange-100 text-orange-900 border-orange-300'
+                        : st.status === 'warning'
+                        ? 'bg-amber-100 text-amber-900 border-amber-300'
+                        : 'bg-emerald-100 text-emerald-800 border-emerald-200';
+                    return (
+                      <div className="mt-1.5">
+                        <span
+                          className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full border text-[10px] font-extrabold ${pillCls}`}
+                        >
+                          <Clock className="w-2.5 h-2.5" />
+                          <span>{st.label}</span>
+                        </span>
+                      </div>
+                    );
+                  })()}
                 </button>
               );
             })}
@@ -558,7 +1015,13 @@ export default function OperationAmbienteView({
                   )}
                 </div>
                 <p className="text-xs text-slate-500 mt-1 m-0">
-                  Total OC: <strong>USD ${totalPoUsd.toLocaleString('es-MX', { minimumFractionDigits: 2 })}</strong> ({poItems.length} SKUs) · Tax ID Fabricante: <span className="font-mono font-bold">{selectedSupplier?.taxId || 'Sin capturar'}</span> · C.P. <span className="font-mono font-bold">{selectedSupplier?.zipCode || '—'}</span>
+                  Total Embarque ({ambiente.shipmentLabel || 'Emb. 1'}):{' '}
+                  <strong className="text-slate-900">
+                    USD ${totalShipmentUsd.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                  </strong>{' '}
+                  (Total OC: USD ${totalPoUsd.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}) · Tax ID Fabricante:{' '}
+                  <span className="font-mono font-bold">{selectedSupplier?.taxId || 'Sin capturar'}</span> · C.P.{' '}
+                  <span className="font-mono font-bold">{selectedSupplier?.zipCode || '—'}</span>
                 </p>
               </div>
 
@@ -578,7 +1041,7 @@ export default function OperationAmbienteView({
 
                 <button
                   type="button"
-                  onClick={handleSaveAmbiente}
+                  onClick={() => handleSaveAmbiente(false)}
                   disabled={saving}
                   className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-xl text-xs font-extrabold text-white bg-[#6a9a04] hover:bg-[#5a8503] border-none cursor-pointer shadow-sm"
                 >
@@ -586,6 +1049,151 @@ export default function OperationAmbienteView({
                   {saving ? 'Guardando...' : 'Guardar Ambiente'}
                 </button>
               </div>
+            </div>
+
+            {/* Selector de Embarques Parciales (1 OC -> N Embarques independientes) + Saldo de OC */}
+            <div className="p-3 rounded-xl bg-violet-50/70 border border-violet-200 space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="text-[10px] font-black uppercase tracking-wider text-violet-900 mr-1">
+                    Embarques de {selectedPO.po_number}:
+                  </span>
+                  {shipmentsList.map((sh) => {
+                    const isAct = sh.shipmentId === ambiente.shipmentId;
+                    return (
+                      <div key={sh.shipmentId} className="inline-flex items-center">
+                        <button
+                          type="button"
+                          onClick={() => handleSelectShipmentAdmin(sh.shipmentId)}
+                          className={`px-3 py-1 rounded-lg text-xs font-extrabold border cursor-pointer transition-all ${
+                            isAct
+                              ? 'bg-violet-700 text-white border-violet-700 shadow-xs'
+                              : 'bg-white text-violet-950 border-violet-200 hover:bg-violet-100'
+                          }`}
+                        >
+                          {sh.shipmentLabel || `Emb. ${sh.shipmentIndex}`} ·{' '}
+                          {sh.invoiceNumber || 'Sin factura'} ({(sh.containers || []).length} CNT)
+                        </button>
+                        {shipmentsList.length > 1 && isAct && (
+                          <button
+                            type="button"
+                            onClick={() => handleRemovePartialShipmentAdmin(sh.shipmentId)}
+                            title="Eliminar este embarque parcial"
+                            className="ml-1 p-1 rounded text-rose-500 hover:bg-rose-100 bg-transparent border-none cursor-pointer"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        )}
+                      </div>
+                    );
+                  })}
+                  <button
+                    type="button"
+                    onClick={handleAddPartialShipmentAdmin}
+                    className="inline-flex items-center gap-1 px-3 py-1 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold border-none cursor-pointer"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    <span>+ Nuevo Embarque Parcial</span>
+                  </button>
+                </div>
+
+                <div className="text-[11px] font-mono font-bold text-violet-950">
+                  Saldo OC: Ordenado {poFulfillment.totalOrdered.toLocaleString('es-MX')} · Asignado{' '}
+                  {poFulfillment.totalShipped.toLocaleString('es-MX')} · Pendiente por embarcar:{' '}
+                  <span
+                    className={
+                      poFulfillment.totalRemaining > 0
+                        ? 'text-amber-700 font-black'
+                        : 'text-emerald-700 font-black'
+                    }
+                  >
+                    {poFulfillment.totalRemaining.toLocaleString('es-MX')} PZA
+                  </span>
+                </div>
+              </div>
+
+              {/* Desglose editable de qué SKUs y piezas vienen en ESTE embarque parcial */}
+              {poItems.length > 0 && (
+                <div className="overflow-x-auto bg-white border border-violet-200/80 rounded-xl">
+                  <table className="w-full text-left border-collapse text-[11px]">
+                    <thead className="bg-violet-100/70 text-violet-950 text-[10px] font-extrabold uppercase">
+                      <tr>
+                        <th className="py-1.5 px-2.5">SKU Fábrica</th>
+                        <th className="py-1.5 px-2.5">SKU Interno</th>
+                        <th className="py-1.5 px-2.5">Descripción</th>
+                        <th className="py-1.5 px-2.5 text-right">Ordenado OC</th>
+                        <th className="py-1.5 px-2.5 text-right">
+                          Cant. en {ambiente.shipmentLabel || 'Emb. 1'} (0 = no viene aquí)
+                        </th>
+                        <th className="py-1.5 px-2.5 text-right">P. Unit USD</th>
+                        <th className="py-1.5 px-2.5 text-right">Subtotal Embarque</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100 font-mono">
+                      {poItems.map((it) => {
+                        const mapRow = supplierSkuMappings.find(
+                          (m) => m.product_id === it.product_id
+                        );
+                        const qtyMap = ambiente.shippedQtyByItemId || {};
+                        const hasCustom =
+                          qtyMap[it.id] !== undefined && qtyMap[it.id] !== '';
+                        const effQty = hasCustom
+                          ? Number(qtyMap[it.id]) || 0
+                          : Number(it.quantity) || 0;
+                        return (
+                          <tr key={it.id} className={effQty === 0 ? 'opacity-50 bg-slate-50' : ''}>
+                            <td className="py-1.5 px-2.5 font-bold text-violet-800">
+                              {mapRow?.supplier_sku || '—'}
+                            </td>
+                            <td className="py-1.5 px-2.5 font-bold text-[#6a9a04]">{it.sku}</td>
+                            <td className="py-1.5 px-2.5 font-sans font-semibold text-slate-800">
+                              {it.name}
+                            </td>
+                            <td className="py-1.5 px-2.5 text-right text-slate-600">
+                              {Number(it.quantity || 0).toLocaleString('es-MX')}
+                            </td>
+                            <td className="py-1.5 px-2.5 text-right">
+                              <input
+                                type="number"
+                                min="0"
+                                placeholder={String(it.quantity || 0)}
+                                value={hasCustom ? qtyMap[it.id] : ''}
+                                onChange={(e) => {
+                                  const rawVal = e.target.value;
+                                  const nextMap = { ...qtyMap, [it.id]: rawVal };
+                                  const nextTotal = poItems.reduce((sum, row) => {
+                                    const q =
+                                      nextMap[row.id] !== undefined && nextMap[row.id] !== ''
+                                        ? Number(nextMap[row.id]) || 0
+                                        : Number(row.quantity) || 0;
+                                    return sum + q * (Number(row.unit_price_usd) || 0);
+                                  }, 0);
+                                  updateAmbienteDirty((prev) => ({
+                                    ...prev,
+                                    shippedQtyByItemId: nextMap,
+                                    finalInvoiceTotalUsd: nextTotal.toFixed(2),
+                                  }));
+                                }}
+                                className="w-24 px-2 py-0.5 text-right rounded border border-violet-300 bg-white font-mono font-bold text-xs"
+                              />
+                            </td>
+                            <td className="py-1.5 px-2.5 text-right">
+                              ${Number(it.unit_price_usd || 0).toFixed(2)}
+                            </td>
+                            <td className="py-1.5 px-2.5 text-right font-black text-slate-900">
+                              $
+                              {(effQty * Number(it.unit_price_usd || 0)).toLocaleString('en-US', {
+                                minimumFractionDigits: 2,
+                                maximumFractionDigits: 2,
+                              })}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              )}
             </div>
 
             {/* Datos Maestros del Ambiente: Identificación, Contrato Art. 81 RLA, Factura Regla 3.1.8 y Transporte */}
@@ -698,7 +1306,7 @@ export default function OperationAmbienteView({
                         checked={Boolean(ambiente.supplierAccepted)}
                         onChange={(e) => {
                           const checked = e.target.checked;
-                          setAmbiente((prev) => ({
+                          updateAmbienteDirty((prev) => ({
                             ...prev,
                             supplierAccepted: checked,
                             supplierAcceptedAt: checked
@@ -1189,7 +1797,11 @@ export default function OperationAmbienteView({
                   <div className="space-y-0.5">
                     <div className="flex items-center gap-2">
                       <span className="text-xs font-mono font-black text-violet-950">
-                        Despacho {ambiente.customsBrokerRef || selectedPO.po_number}
+                        Despacho{' '}
+                        {String(ambiente.customsBrokerRef || selectedPO.po_number || '').replace(
+                          /-\d{2}$/,
+                          ''
+                        )}
                         {dsp.dispatchCode}
                       </span>
                       <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-white border border-violet-200 text-violet-800">
@@ -1209,7 +1821,7 @@ export default function OperationAmbienteView({
                         supplier: selectedSupplier,
                         ambiente,
                         dispatch: dsp,
-                        poItems,
+                        poItems: effectiveShipmentItems,
                       })
                     }
                     className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-violet-700 hover:bg-violet-800 text-white text-xs font-extrabold border-none cursor-pointer shadow-sm shrink-0"
@@ -1221,6 +1833,15 @@ export default function OperationAmbienteView({
               ))}
             </div>
           </section>
+
+          {/* 4B. SEGUIMIENTO MARÍTIMO Y DESPACHO ADUANERO (RELOJ 7 DÍAS LIBRES · CONTECON / TIMSA / SSA) */}
+          <CustomsClearanceTracker
+            ambiente={ambiente}
+            onChangeAmbiente={updateAmbienteDirty}
+            dispatches={dispatches}
+            terminalTariffs={normalizedImporter.terminalTariffs}
+            onOpenImporterSettings={onOpenImporterSettings}
+          />
 
           {/* 5. BÓVEDA DOCUMENTAL POR ACTOR Y GENERADOR DE LAS 3 CARTAS ADUANALES */}
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
@@ -1234,6 +1855,44 @@ export default function OperationAmbienteView({
                   Bóveda Documental por Actor (Compras · Fabricante · Forwarder · Agencia)
                 </h3>
               </div>
+
+              {/* Carga Múltiple con Auto-Clasificación (Drag & Drop o selección múltiple) */}
+              <label
+                onDragOver={(e) => e.preventDefault()}
+                onDrop={(e) => {
+                  e.preventDefault();
+                  if (e.dataTransfer?.files?.length) {
+                    handleBulkUploadVaultDocs(e.dataTransfer.files);
+                  }
+                }}
+                className="flex flex-wrap items-center justify-between gap-2 p-3 rounded-xl bg-[#6a9a04]/5 hover:bg-[#6a9a04]/10 border-2 border-dashed border-[#6a9a04]/40 cursor-pointer transition-colors"
+              >
+                <div className="text-xs">
+                  <div className="font-black text-slate-900">
+                    Subir Varios Archivos a la Vez (Arrastra o Selecciona Múltiples)
+                  </div>
+                  <div className="text-[10.5px] text-slate-600">
+                    Clasifica automáticamente BL, Factura, Packing List, Debit Note, Cartas y Pedimento por nombre de archivo.
+                  </div>
+                </div>
+                <span className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-[#6a9a04] text-white text-xs font-extrabold shrink-0">
+                  <Upload className="w-3.5 h-3.5" />
+                  <span>{uploadingSlot ? 'Subiendo...' : 'Seleccionar Varios'}</span>
+                </span>
+                <input
+                  type="file"
+                  multiple
+                  className="hidden"
+                  accept=".pdf,.jpg,.jpeg,.png,.xlsx,.xls,.xml,.zip"
+                  disabled={Boolean(uploadingSlot)}
+                  onChange={(e) => {
+                    if (e.target.files?.length) {
+                      handleBulkUploadVaultDocs(e.target.files);
+                    }
+                    e.target.value = '';
+                  }}
+                />
+              </label>
 
               <div className="divide-y divide-slate-100 border border-slate-200 rounded-xl overflow-hidden">
                 {REQUIRED_DOCUMENT_SLOTS.map((slot) => {
@@ -1256,15 +1915,40 @@ export default function OperationAmbienteView({
                         {uploadedDocs.length > 0 && (
                           <div className="flex flex-wrap gap-1.5 mt-1">
                             {uploadedDocs.map((doc) => (
-                              <button
+                              <span
                                 key={doc.id}
-                                type="button"
-                                onClick={() => handleViewDocument(doc.storage_path)}
-                                className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-emerald-50 text-emerald-800 border border-emerald-200 text-[10px] font-bold cursor-pointer hover:bg-emerald-100"
+                                className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-emerald-50 text-emerald-800 border border-emerald-200 text-[10px] font-bold"
                               >
-                                <Eye className="w-3 h-3" />
-                                <span className="truncate max-w-[180px]">{doc.file_name}</span>
-                              </button>
+                                <button
+                                  type="button"
+                                  onClick={() => handleViewDocument(doc.storage_path)}
+                                  className="inline-flex items-center gap-1 bg-transparent border-none text-emerald-800 font-bold cursor-pointer p-0 hover:underline"
+                                >
+                                  <Eye className="w-3 h-3" />
+                                  <span className="truncate max-w-[165px]">{doc.file_name}</span>
+                                </button>
+                                {['bl', 'debit_note', 'invoice', 'packing_list'].includes(
+                                  slot.type
+                                ) && (
+                                  <button
+                                    type="button"
+                                    onClick={() => handleReparseVaultDoc(doc)}
+                                    disabled={uploadingSlot === slot.type}
+                                    title="Leer este documento y auto-llenar campos del ambiente"
+                                    className="px-1.5 py-0.2 rounded bg-emerald-700 hover:bg-emerald-800 text-white text-[9px] font-extrabold border-none cursor-pointer"
+                                  >
+                                    ⚡ Auto-llenar
+                                  </button>
+                                )}
+                                <button
+                                  type="button"
+                                  onClick={() => handleDeleteVaultDoc(doc)}
+                                  title="Eliminar archivo"
+                                  className="text-rose-500 hover:text-rose-700 bg-transparent border-none cursor-pointer font-black px-0.5"
+                                >
+                                  ×
+                                </button>
+                              </span>
                             ))}
                           </div>
                         )}
@@ -1276,17 +1960,26 @@ export default function OperationAmbienteView({
                           {uploadingSlot === slot.type
                             ? 'Subiendo...'
                             : uploadedDocs.length > 0
-                            ? '+ Versión'
-                            : 'Subir PDF'}
+                            ? '+ Archivo(s)'
+                            : 'Subir'}
                         </span>
                         <input
                           type="file"
+                          multiple
                           className="hidden"
                           accept=".pdf,.jpg,.jpeg,.png,.xlsx,.xls,.xml,.zip"
                           disabled={uploadingSlot === slot.type}
                           onChange={(e) => {
-                            const f = e.target.files?.[0];
-                            if (f) handleUploadSlotDocument(f, slot.type);
+                            const files = Array.from(e.target.files || []);
+                            if (files.length === 1) {
+                              handleUploadSlotDocument(files[0], slot.type);
+                            } else if (files.length > 1) {
+                              (async () => {
+                                for (const f of files) {
+                                  await handleUploadSlotDocument(f, slot.type);
+                                }
+                              })();
+                            }
                             e.target.value = '';
                           }}
                         />
@@ -1374,7 +2067,7 @@ export default function OperationAmbienteView({
                       const found = (normalizedImporter.customsOffices || []).find(
                         (o) => o.code === code
                       );
-                      setAmbiente((prev) => ({
+                      updateAmbienteDirty((prev) => ({
                         ...prev,
                         customsOfficeCode: code,
                         customsOffice: found?.label || prev.customsOffice,
@@ -1401,7 +2094,7 @@ export default function OperationAmbienteView({
                       const found = (normalizedImporter.customsBrokers || []).find(
                         (b) => b.patent === pat
                       );
-                      setAmbiente((prev) => ({
+                      updateAmbienteDirty((prev) => ({
                         ...prev,
                         brokerPatent: pat,
                         brokerName: found?.name || prev.brokerName,
@@ -1578,7 +2271,51 @@ export default function OperationAmbienteView({
               </div>
             </section>
           </div>
+
+          {/* Barra fija inferior de Auto-Guardado y Guardar Ambiente siempre visible */}
+          <div className="sticky bottom-3 z-30 bg-slate-900/95 backdrop-blur-sm text-white border border-slate-700 rounded-2xl px-4 py-2.5 shadow-xl flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-2.5 text-xs">
+              <span className="font-mono font-black text-[#a3e635]">{selectedPO.po_number}</span>
+              <span className="text-slate-300">·</span>
+              {saving ? (
+                <span className="text-amber-300 font-bold">Guardando cambios automáticamente...</span>
+              ) : isDirty ? (
+                <span className="text-amber-300 font-bold">● Cambios pendientes (auto-guardando en 1s)...</span>
+              ) : (
+                <span className="text-emerald-300 font-bold inline-flex items-center gap-1">
+                  <CheckCircle2 className="w-3.5 h-3.5" />
+                  {lastSavedAt
+                    ? `Todos los cambios guardados (${lastSavedAt})`
+                    : 'Auto-guardado activo · Todos los cambios al día'}
+                </span>
+              )}
+            </div>
+
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={async () => {
+                  if (isDirty) await handleSaveAmbiente(true);
+                  setSubView('tower');
+                }}
+                className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-bold border border-slate-600 cursor-pointer"
+              >
+                ← Torre de Control
+              </button>
+              <button
+                type="button"
+                onClick={() => handleSaveAmbiente(false)}
+                disabled={saving}
+                className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-xl bg-[#6a9a04] hover:bg-[#5a8503] text-white text-xs font-black border-none cursor-pointer shadow-sm"
+              >
+                <Save className="w-3.5 h-3.5" />
+                <span>{saving ? 'Guardando...' : 'Guardar Ambiente'}</span>
+              </button>
+            </div>
+          </div>
         </div>
+      )}
+      </>
       )}
 
     </div>

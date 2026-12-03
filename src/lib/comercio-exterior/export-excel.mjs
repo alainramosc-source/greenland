@@ -227,6 +227,13 @@ export async function generateImportCostingWorkbookBuffer(sheets = []) {
         mxn: model.forwardingFeeMxn,
       },
       {
+        label: 'SEGURO DE MERCANCÍA (CARGO INS.)',
+        detail: 'Seguro de carga USD (prorrateado por valor)',
+        usd: model.insuranceUsd,
+        tdc: model.tdcOcean,
+        mxn: model.insuranceCommercialMxn,
+      },
+      {
         label: 'FLETE TERRESTRE (INLAND FRE)',
         detail: 'Transporte nacional puerto a bodega',
         usd: null,
@@ -267,7 +274,11 @@ export async function generateImportCostingWorkbookBuffer(sheets = []) {
     ws.mergeCells(leftRow, 1, leftRow, 5);
     ws.getCell(leftRow, 1).value = 'COSTO TOTAL ATERRIZADO (SIN IVA ACREDITABLE)';
     ws.getCell(leftRow, 1).font = { bold: true, size: 10, color: { argb: 'FF14532D' } };
-    ws.getCell(leftRow, 6).value = model.totalGoodsUsd + model.oceanTotalUsd + model.forwardingFeeUsd;
+    ws.getCell(leftRow, 6).value =
+      model.totalGoodsUsd +
+      model.oceanTotalUsd +
+      model.forwardingFeeUsd +
+      (model.includeInsuranceInCommercialCost ? model.insuranceUsd : 0);
     ws.getCell(leftRow, 6).numFmt = usdFmt;
     ws.getCell(leftRow, 6).font = { bold: true, size: 9 };
     ws.getCell(leftRow, 8).value = model.totalLandedCostMxn;
@@ -279,12 +290,12 @@ export async function generateImportCostingWorkbookBuffer(sheets = []) {
     }
     leftRow++;
 
-    // Cash Outlay Row (incl. recoverable VAT)
+    // Cash Outlay Row (incl. recoverable VAT — Treasury Cash Flow)
     ws.mergeCells(leftRow, 1, leftRow, 5);
-    ws.getCell(leftRow, 1).value = 'DESEMBOLSO EFECTIVO TOTAL (INCLUYE IVA ACREDITABLE)';
+    ws.getCell(leftRow, 1).value = 'FONDEO EN BANCO (FLUJO · INCLUYE IVA ACREDITABLE)';
     ws.getCell(leftRow, 1).font = { bold: true, size: 9, color: { argb: 'FF78350F' } };
     ws.mergeCells(leftRow, 6, leftRow, 7);
-    ws.getCell(leftRow, 6).value = `IVA Acred: $${model.totalRecoverableVatMxn.toFixed(2)}`;
+    ws.getCell(leftRow, 6).value = `IVA Acred: $${(model.totalOperationInputVatMxn ?? model.totalRecoverableVatMxn).toFixed(2)}`;
     ws.getCell(leftRow, 6).font = { size: 9, color: { argb: 'FF78350F' } };
     ws.getCell(leftRow, 8).value = model.totalCashOutlayMxn;
     ws.getCell(leftRow, 8).numFmt = currencyFmt;
@@ -292,9 +303,11 @@ export async function generateImportCostingWorkbookBuffer(sheets = []) {
     for (let c = 1; c <= 8; c++) ws.getCell(leftRow, c).border = thinBorder;
     leftRow += 2;
 
-    // 3. Dedicated Pricing & Profitability Table (CXU, PRECIO VENTA, SALE COST, UTILIDAD/U, UTILIDAD TOTAL, % UTILIDAD)
+    // 3. Dedicated Pricing & Profitability Table (NIF C-4: CXU SIN IVA vs VENTA NETA SIN IVA)
     ws.mergeCells(leftRow, 1, leftRow, 8);
-    ws.getCell(leftRow, 1).value = 'CUADRO DE PRECIOS DE VENTA Y UTILIDAD POR MODELO (CXU vs. VENTA)';
+    ws.getCell(leftRow, 1).value = model.salePricesIncludeVat
+      ? 'CUADRO DE PRECIOS Y UTILIDAD REAL POR MODELO (NIF C-4 · SIN IVA)'
+      : 'CUADRO DE PRECIOS DE VENTA Y UTILIDAD POR MODELO (CXU vs. VENTA)';
     ws.getCell(leftRow, 1).font = { bold: true, size: 10, color: { argb: 'FFFFFFFF' } };
     ws.getCell(leftRow, 1).fill = headerGreenFill;
     leftRow++;
@@ -303,9 +316,9 @@ export async function generateImportCostingWorkbookBuffer(sheets = []) {
       'MODELO / PRODUCTO',
       'SKU',
       'QTY',
-      'CXU (COSTO UNIT. MXN)',
-      'PRECIO VENTA MXN',
-      'VENTA TOTAL (SALE COST)',
+      'CXU (SIN IVA MXN)',
+      model.salePricesIncludeVat ? 'PRECIO NETO (SIN IVA)' : 'PRECIO VENTA MXN',
+      model.salePricesIncludeVat ? 'VENTA NETA (SIN IVA)' : 'VENTA TOTAL (SALE COST)',
       'UTILIDAD / PZA (UXU)',
       '% UTILIDAD',
     ];
@@ -326,7 +339,7 @@ export async function generateImportCostingWorkbookBuffer(sheets = []) {
       ws.getCell(leftRow, 4).value = line.cxuMxn || 0;
       ws.getCell(leftRow, 4).numFmt = currencyFmt;
       ws.getCell(leftRow, 4).font = { bold: true, size: 9 };
-      ws.getCell(leftRow, 5).value = line.salePriceMxn || 0;
+      ws.getCell(leftRow, 5).value = (model.salePricesIncludeVat ? line.salePriceNetMxn : line.salePriceMxn) || 0;
       ws.getCell(leftRow, 5).numFmt = currencyFmt;
       ws.getCell(leftRow, 6).value = line.totalSaleMxn || 0;
       ws.getCell(leftRow, 6).numFmt = currencyFmt;

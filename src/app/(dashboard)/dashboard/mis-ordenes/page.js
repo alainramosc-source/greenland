@@ -31,12 +31,16 @@ import {
 import { formatDateOnly } from '@/utils/formatters';
 import {
   extractAmbienteFromPO,
-  embedAmbienteInNotes,
+  extractShipmentsFromPO,
+  embedShipmentsInNotes,
+  createNewPartialShipment,
+  computePoFulfillmentSummary,
   extractSupplierContract,
   embedSupplierContractInNotes,
   toIsoDateInput,
   parseExcelPasteContainers,
   getDefaultImporterProfile,
+  classifyShippingDocumentSlot,
 } from '@/lib/comercio-exterior/operation-ambiente.mjs';
 
 const STATUS_CONFIG = {
@@ -55,6 +59,8 @@ export default function SupplierOrdersPage() {
   const [serviceOrders, setServiceOrders] = useState([]);
   const [purchaseOrders, setPurchaseOrders] = useState([]);
   const [selectedPoId, setSelectedPoId] = useState('');
+  const [shipmentsList, setShipmentsList] = useState([]);
+  const [selectedShipmentId, setSelectedShipmentId] = useState('emb-1');
   const [ambiente, setAmbiente] = useState({});
   const [poDocs, setPoDocs] = useState([]);
   const [saving, setSaving] = useState(false);
@@ -185,16 +191,23 @@ export default function SupplierOrdersPage() {
 
   useEffect(() => {
     if (!selectedPO) return;
-    const loadedAmb = extractAmbienteFromPO(selectedPO, supplierRecord);
-    if (!loadedAmb.incotermPort && supplierPorts.length === 1) {
-      loadedAmb.incotermPort = supplierPorts[0];
-    }
-    if (!loadedAmb.brandName || loadedAmb.brandName === 'SIN MARCA') {
-      loadedAmb.brandName = importerBrands[0] || 'GREENLAND';
-    }
-    setAmbiente(loadedAmb);
+    const extractedList = extractShipmentsFromPO(selectedPO, supplierRecord).map((sh) => {
+      const next = { ...sh };
+      if (!next.incotermPort && supplierPorts.length === 1) {
+        next.incotermPort = supplierPorts[0];
+      }
+      if (!next.brandName || next.brandName === 'SIN MARCA') {
+        next.brandName = importerBrands[0] || 'GREENLAND';
+      }
+      return next;
+    });
+    setShipmentsList(extractedList);
+    const active =
+      extractedList.find((s) => s.shipmentId === selectedShipmentId) || extractedList[0];
+    setSelectedShipmentId(active.shipmentId);
+    setAmbiente(active);
     setAutoFillBanner('');
-    setShowContainerPanel((loadedAmb.containers || []).length > 0);
+    setShowContainerPanel((active.containers || []).length > 0);
     async function loadDocs() {
       const { data: rec } = await supabase
         .from('container_receptions')
@@ -204,10 +217,47 @@ export default function SupplierOrdersPage() {
       setPoDocs(rec?.docs || []);
     }
     loadDocs();
-  }, [selectedPO, supplierRecord, supplierPorts, importerBrands]);
+  }, [selectedPO?.id, supplierRecord, supplierPorts, importerBrands]);
+
+  const updateCurrentShipment = (updater) => {
+    setAmbiente((prev) => {
+      const next = typeof updater === 'function' ? updater(prev) : updater;
+      setShipmentsList((list) =>
+        list.map((s) => (s.shipmentId === next.shipmentId ? next : s))
+      );
+      return next;
+    });
+  };
+
+  const handleSelectShipment = (shId) => {
+    const found = shipmentsList.find((s) => s.shipmentId === shId);
+    if (!found) return;
+    setSelectedShipmentId(found.shipmentId);
+    setAmbiente(found);
+    setShowContainerPanel((found.containers || []).length > 0);
+    setAutoFillBanner('');
+  };
+
+  const handleAddPartialShipment = () => {
+    if (!selectedPO) return;
+    const newSh = createNewPartialShipment({
+      po: selectedPO,
+      supplier: supplierRecord,
+      existingShipments: shipmentsList,
+      poItems: selectedPO.items || [],
+    });
+    const nextList = [...shipmentsList, newSh];
+    setShipmentsList(nextList);
+    setSelectedShipmentId(newSh.shipmentId);
+    setAmbiente(newSh);
+    setShowContainerPanel(false);
+    showToast(
+      `Created Shipment #${newSh.shipmentIndex} with remaining unshipped PO quantities! Remember to Save.`
+    );
+  };
 
   const setAmbField = (field, val) => {
-    setAmbiente((prev) => ({ ...prev, [field]: val }));
+    updateCurrentShipment((prev) => ({ ...prev, [field]: val }));
   };
 
   const handleSaveCompanyProfile = async () => {
@@ -275,7 +325,7 @@ export default function SupplierOrdersPage() {
 
   const handleAddContainer = () => {
     const idx = (ambiente.containers || []).length + 1;
-    setAmbiente((prev) => ({
+    updateCurrentShipment((prev) => ({
       ...prev,
       containers: [
         ...(prev.containers || []),
@@ -295,7 +345,7 @@ export default function SupplierOrdersPage() {
   };
 
   const handleUpdateContainer = (cntId, field, value) => {
-    setAmbiente((prev) => ({
+    updateCurrentShipment((prev) => ({
       ...prev,
       containers: (prev.containers || []).map((c) =>
         c.id === cntId ? { ...c, [field]: value } : c
@@ -304,7 +354,7 @@ export default function SupplierOrdersPage() {
   };
 
   const handleRemoveContainer = (cntId) => {
-    setAmbiente((prev) => ({
+    updateCurrentShipment((prev) => ({
       ...prev,
       containers: (prev.containers || []).filter((c) => c.id !== cntId),
     }));
@@ -326,7 +376,10 @@ export default function SupplierOrdersPage() {
         stage: nextStage,
         invoicePlaceOfIssue: ambiente.invoicePlaceOfIssue || supplierRecord?.address || '',
       };
-      const updatedNotes = embedAmbienteInNotes(selectedPO.notes || '', updatedAmb);
+      const updatedList = (shipmentsList.length > 0 ? shipmentsList : [updatedAmb]).map((s) =>
+        s.shipmentId === updatedAmb.shipmentId ? updatedAmb : s
+      );
+      const updatedNotes = embedShipmentsInNotes(selectedPO.notes || '', updatedList);
 
       const { error } = await supabase
         .from('purchase_orders')
@@ -338,11 +391,12 @@ export default function SupplierOrdersPage() {
       if (error) throw error;
 
       setAmbiente(updatedAmb);
+      setShipmentsList(updatedList);
       setPurchaseOrders((prev) =>
         prev.map((p) => (p.id === selectedPO.id ? { ...p, notes: updatedNotes } : p))
       );
       showToast(
-        'Saved! Commercial Invoice, Packing List & Containers synced with Foreign Trade Glosa.'
+        `Saved Shipment #${updatedAmb.shipmentIndex || 1}! Commercial Invoice, Packing List & Containers synced with Foreign Trade.`
       );
     } catch (err) {
       showToast('Error saving data: ' + (err?.message || 'Error'));
@@ -387,6 +441,21 @@ export default function SupplierOrdersPage() {
         receptionId = newRec.id;
       }
 
+      // Overwrite/replace previous versions for single-document slots (PI, Invoice, Packing List) to prevent duplicates
+      if (['pi_confirmation', 'invoice', 'packing_list'].includes(slotType)) {
+        const existingSlotDocs = poDocs.filter((d) => d.file_type === slotType);
+        if (existingSlotDocs.length > 0) {
+          const oldPaths = existingSlotDocs.map((d) => d.storage_path).filter(Boolean);
+          const oldIds = existingSlotDocs.map((d) => d.id).filter(Boolean);
+          if (oldPaths.length > 0) {
+            await supabase.storage.from('reception-docs').remove(oldPaths);
+          }
+          if (oldIds.length > 0) {
+            await supabase.from('reception_documents').delete().in('id', oldIds);
+          }
+        }
+      }
+
       const ext = file.name.split('.').pop();
       const path = `${receptionId}/${slotType}_${Date.now()}.${ext}`;
       const { error: upErr } = await supabase.storage
@@ -407,81 +476,18 @@ export default function SupplierOrdersPage() {
         .single();
       if (dbErr) throw dbErr;
 
-      setPoDocs((prev) => [...prev, docRow]);
+      setPoDocs((prev) =>
+        ['pi_confirmation', 'invoice', 'packing_list'].includes(slotType)
+          ? [...prev.filter((d) => d.file_type !== slotType), docRow]
+          : [...prev, docRow]
+      );
 
-      // Smart Auto-Fill: automatically parse Commercial Invoice / Packing List (Excel or PDF) to minimize typing
+      // Smart Auto-Fill + immediate auto-save to Supabase
       if (['invoice', 'packing_list', 'pi_confirmation'].includes(slotType)) {
-        try {
-          const fd = new FormData();
-          fd.append('file', file);
-          fd.append('docType', slotType);
-          fd.append('loadingPorts', JSON.stringify(supplierPorts || []));
-          fd.append(
-            'poSkus',
-            JSON.stringify(
-              Array.from(
-                new Set([
-                  ...(selectedPO.items || [])
-                    .map((it) => it.sku || it.products?.sku)
-                    .filter(Boolean),
-                  ...(supplierSkuMappings || [])
-                    .map((m) => m.supplier_sku)
-                    .filter(Boolean),
-                ])
-              )
-            )
-          );
-          const parseRes = await fetch('/api/comercio-exterior/parse-supplier-doc', {
-            method: 'POST',
-            body: fd,
-          });
-          const parsed = await parseRes.json();
-          const fields = parsed?.fields;
-          if (fields && typeof fields === 'object') {
-            const filledLabels = [];
-            setAmbiente((prev) => {
-              const next = { ...prev };
-              if (fields.invoiceNumber && !prev.invoiceNumber) {
-                next.invoiceNumber = fields.invoiceNumber;
-                filledLabels.push(`Invoice # ${fields.invoiceNumber}`);
-              } else if (slotType === 'invoice' && fields.invoiceNumber) {
-                next.invoiceNumber = fields.invoiceNumber;
-                filledLabels.push(`Invoice # ${fields.invoiceNumber}`);
-              }
-              if (fields.invoiceDateIso) {
-                next.invoiceDate = fields.invoiceDateIso;
-                filledLabels.push(`Date ${fields.invoiceDateIso}`);
-              }
-              if (fields.incoterm) {
-                next.incoterm = fields.incoterm;
-                filledLabels.push(`INCOTERM ${fields.incoterm}`);
-              }
-              if (fields.portOfLoading) {
-                next.incotermPort = fields.portOfLoading;
-                filledLabels.push(`Port ${fields.portOfLoading}`);
-              }
-              if (fields.blNumber && !prev.blNumber) {
-                next.blNumber = fields.blNumber;
-              }
-              if (Array.isArray(fields.containers) && fields.containers.length > 0) {
-                next.containers = fields.containers;
-                filledLabels.push(`${fields.containers.length} container(s)`);
-                setShowContainerPanel(true);
-              }
-              return next;
-            });
-            if (filledLabels.length > 0) {
-              setAutoFillBanner(
-                `Auto-filled from ${file.name}: ${filledLabels.join(' · ')}. Please verify and click Save.`
-              );
-            }
-          }
-        } catch {
-          // Keep uploaded file cleanly even if parser couldn't extract fields
-        }
+        await runSmartParseAndAutoSave(file, slotType);
       }
 
-      showToast(`Document uploaded: ${file.name}`);
+      showToast(`Document saved (latest version): ${file.name}`);
     } catch (err) {
       showToast('Upload error: ' + (err?.message || 'Error'));
     } finally {
@@ -489,7 +495,161 @@ export default function SupplierOrdersPage() {
     }
   };
 
-  const handleApplyExcelPaste = (rawText) => {
+  const persistShipmentImmediately = async (nextAmb) => {
+    if (!selectedPO || !nextAmb) return;
+    const nextStage =
+      nextAmb.invoiceNumber && (nextAmb.containers || []).length > 0
+        ? 'docs_uploaded'
+        : nextAmb.supplierAccepted
+        ? 'in_production'
+        : nextAmb.stage || 'po_issued';
+    const finalAmb = {
+      ...nextAmb,
+      stage: nextStage,
+      invoicePlaceOfIssue: nextAmb.invoicePlaceOfIssue || supplierRecord?.address || '',
+    };
+    const updatedList = (shipmentsList.length > 0 ? shipmentsList : [finalAmb]).map((s) =>
+      s.shipmentId === finalAmb.shipmentId ? finalAmb : s
+    );
+    const updatedNotes = embedShipmentsInNotes(selectedPO.notes || '', updatedList);
+    const { error } = await supabase
+      .from('purchase_orders')
+      .update({
+        notes: updatedNotes,
+        updated_at: new Date().toISOString(),
+      })
+      .eq('id', selectedPO.id);
+    if (!error) {
+      setAmbiente(finalAmb);
+      setShipmentsList(updatedList);
+      setPurchaseOrders((prev) =>
+        prev.map((p) => (p.id === selectedPO.id ? { ...p, notes: updatedNotes } : p))
+      );
+    }
+  };
+
+  const runSmartParseAndAutoSave = async (fileObj, slotType) => {
+    if (!fileObj || !selectedPO) return;
+    try {
+      const fd = new FormData();
+      fd.append('file', fileObj);
+      fd.append('docType', slotType);
+      fd.append('loadingPorts', JSON.stringify(supplierPorts || []));
+      fd.append(
+        'poSkus',
+        JSON.stringify(
+          Array.from(
+            new Set([
+              ...(selectedPO.items || [])
+                .map((it) => it.sku || it.products?.sku)
+                .filter(Boolean),
+              ...(supplierSkuMappings || [])
+                .map((m) => m.supplier_sku)
+                .filter(Boolean),
+            ])
+          )
+        )
+      );
+      const parseRes = await fetch('/api/comercio-exterior/parse-supplier-doc', {
+        method: 'POST',
+        body: fd,
+      });
+      const parsed = await parseRes.json();
+      const fields = parsed?.fields;
+      if (fields && typeof fields === 'object') {
+        const filledLabels = [];
+        const nextAmb = { ...ambiente };
+        if (fields.invoiceNumber && (!nextAmb.invoiceNumber || slotType === 'invoice')) {
+          nextAmb.invoiceNumber = fields.invoiceNumber;
+          filledLabels.push(`Invoice # ${fields.invoiceNumber}`);
+        }
+        if (fields.invoiceDateIso) {
+          nextAmb.invoiceDate = fields.invoiceDateIso;
+          filledLabels.push(`Date ${fields.invoiceDateIso}`);
+        }
+        if (fields.incoterm) {
+          nextAmb.incoterm = fields.incoterm;
+          filledLabels.push(`INCOTERM ${fields.incoterm}`);
+        }
+        if (fields.portOfLoading) {
+          nextAmb.incotermPort = fields.portOfLoading;
+          filledLabels.push(`Port ${fields.portOfLoading}`);
+        }
+        if (fields.finalInvoiceTotalUsd && Number(fields.finalInvoiceTotalUsd) > 0) {
+          nextAmb.finalInvoiceTotalUsd = String(fields.finalInvoiceTotalUsd);
+          filledLabels.push(
+            `Total USD $${Number(fields.finalInvoiceTotalUsd).toLocaleString('en-US', {
+              minimumFractionDigits: 2,
+            })}`
+          );
+        }
+        if (fields.blNumber && !nextAmb.blNumber) {
+          nextAmb.blNumber = fields.blNumber;
+        }
+        if (Array.isArray(fields.containers) && fields.containers.length > 0) {
+          nextAmb.containers = fields.containers;
+          filledLabels.push(`${fields.containers.length} container(s)`);
+          setShowContainerPanel(true);
+        }
+        if (filledLabels.length > 0) {
+          await persistShipmentImmediately(nextAmb);
+          setAutoFillBanner(
+            `Auto-filled & saved from ${fileObj.name}: ${filledLabels.join(' · ')}`
+          );
+        }
+      }
+    } catch {
+      // Keep uploaded file cleanly even if parser couldn't extract fields
+    }
+  };
+
+  const handleReparseStoredDoc = async (docRow) => {
+    if (!docRow?.storage_path) return;
+    setUploadingSlot(docRow.file_type);
+    try {
+      const { data: blob, error } = await supabase.storage
+        .from('reception-docs')
+        .download(docRow.storage_path);
+      if (error || !blob) throw error || new Error('Could not read stored file');
+      const fileObj = new File([blob], docRow.file_name, {
+        type: blob.type || 'application/pdf',
+      });
+      await runSmartParseAndAutoSave(fileObj, docRow.file_type);
+      showToast(`Auto-filled & saved from ${docRow.file_name}`);
+    } catch (err) {
+      showToast('Auto-fill error: ' + (err?.message || 'Error'));
+    } finally {
+      setUploadingSlot(null);
+    }
+  };
+
+  const handleDeleteStoredDoc = async (docRow) => {
+    if (!docRow?.id) return;
+    try {
+      if (docRow.storage_path) {
+        await supabase.storage.from('reception-docs').remove([docRow.storage_path]);
+      }
+      await supabase.from('reception_documents').delete().eq('id', docRow.id);
+      setPoDocs((prev) => prev.filter((d) => d.id !== docRow.id));
+      showToast(`Removed file: ${docRow.file_name}`);
+    } catch (err) {
+      showToast('Error removing file: ' + (err?.message || 'Error'));
+    }
+  };
+
+  const handleBulkUploadDocs = async (files) => {
+    const fileArr = Array.from(files || []).filter(Boolean);
+    if (fileArr.length === 0 || !selectedPO) return;
+    for (const f of fileArr) {
+      const targetSlot = classifyShippingDocumentSlot(f.name, 'manufacturer');
+      await handleUploadDoc(f, targetSlot);
+    }
+    if (fileArr.length > 1) {
+      showToast(`Uploaded & auto-classified ${fileArr.length} files!`);
+    }
+  };
+
+  const handleApplyExcelPaste = async (rawText) => {
     const itemsWithMap = (selectedPO?.items || []).map((it) => {
       const m = supplierSkuMappings.find((x) => x.product_id === it.product_id);
       return {
@@ -507,13 +667,14 @@ export default function SupplierOrdersPage() {
       showToast('No valid container numbers detected (e.g. WHSU8155936). Copy rows from Excel and paste here.');
       return;
     }
-    setAmbiente((prev) => ({
-      ...prev,
+    const nextAmb = {
+      ...ambiente,
       containers: parsed,
-    }));
+    };
     setExcelPasteText('');
     setShowContainerPanel(true);
-    showToast(`Imported ${parsed.length} container(s) from Excel paste!`);
+    await persistShipmentImmediately(nextAmb);
+    showToast(`Imported & saved ${parsed.length} container(s) from Excel paste!`);
   };
 
   if (loading) {
@@ -748,6 +909,60 @@ export default function SupplierOrdersPage() {
 
               {selectedPO && (
                 <div className="space-y-4 pt-3 border-t border-slate-200">
+                  {/* Partial Shipments Bar (1 PO -> N Shipments) + PO Remaining Balance */}
+                  {(() => {
+                    const poFulfillment = computePoFulfillmentSummary(items, shipmentsList);
+                    return (
+                      <div className="p-3 rounded-xl bg-violet-50/70 border border-violet-200 flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="text-[10px] font-black uppercase tracking-wider text-violet-900 mr-1">
+                            Shipments for {selectedPO.po_number}:
+                          </span>
+                          {shipmentsList.map((sh) => {
+                            const isActive = sh.shipmentId === ambiente.shipmentId;
+                            return (
+                              <button
+                                key={sh.shipmentId}
+                                type="button"
+                                onClick={() => handleSelectShipment(sh.shipmentId)}
+                                className={`px-3 py-1.5 rounded-lg text-xs font-extrabold border cursor-pointer transition-all ${
+                                  isActive
+                                    ? 'bg-violet-700 text-white border-violet-700 shadow-xs'
+                                    : 'bg-white text-violet-950 border-violet-200 hover:bg-violet-100'
+                                }`}
+                              >
+                                Shipment #{sh.shipmentIndex} ·{' '}
+                                {sh.invoiceNumber || 'Pending Invoice'} ({(sh.containers || []).length} CNT)
+                              </button>
+                            );
+                          })}
+                          <button
+                            type="button"
+                            onClick={handleAddPartialShipment}
+                            className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold border-none cursor-pointer"
+                          >
+                            <Plus className="w-3.5 h-3.5" />
+                            <span>New Partial Shipment</span>
+                          </button>
+                        </div>
+
+                        <div className="text-[11px] font-mono font-bold text-violet-900">
+                          PO Balance: Ordered {poFulfillment.totalOrdered.toLocaleString('en-US')} ·
+                          Allocated {poFulfillment.totalShipped.toLocaleString('en-US')} · Remaining{' '}
+                          <span
+                            className={
+                              poFulfillment.totalRemaining > 0
+                                ? 'text-amber-700 font-black'
+                                : 'text-emerald-700 font-black'
+                            }
+                          >
+                            {poFulfillment.totalRemaining.toLocaleString('en-US')} PZA
+                          </span>
+                        </div>
+                      </div>
+                    );
+                  })()}
+
                   {autoFillBanner && (
                     <div className="p-3 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-900 text-xs font-bold flex items-center justify-between gap-2">
                       <span className="inline-flex items-center gap-1.5">
@@ -783,7 +998,7 @@ export default function SupplierOrdersPage() {
                             checked={Boolean(ambiente.supplierAccepted)}
                             onChange={(e) => {
                               const checked = e.target.checked;
-                              setAmbiente((prev) => ({
+                              updateCurrentShipment((prev) => ({
                                 ...prev,
                                 supplierAccepted: checked,
                                 supplierAcceptedAt: checked
@@ -796,6 +1011,47 @@ export default function SupplierOrdersPage() {
                           <span>Confirm & Accept PO ({selectedPO.po_number})</span>
                         </label>
                       </div>
+
+                      {/* Bulk Multi-File Upload Dropzone (Auto-classifies PI, Invoice, Packing List, Certs) */}
+                      <label
+                        onDragOver={(e) => e.preventDefault()}
+                        onDrop={(e) => {
+                          e.preventDefault();
+                          if (e.dataTransfer?.files?.length) {
+                            handleBulkUploadDocs(e.dataTransfer.files);
+                          }
+                        }}
+                        className="flex flex-wrap items-center justify-between gap-2 p-3 rounded-xl bg-violet-50/80 hover:bg-violet-100/70 border-2 border-dashed border-violet-300 cursor-pointer transition-colors"
+                      >
+                        <div className="flex items-center gap-2 text-xs">
+                          <Sparkles className="w-4 h-4 text-violet-700 shrink-0" />
+                          <div>
+                            <div className="font-black text-violet-950">
+                              Quick Bulk Upload — Select or Drop Multiple Files at Once
+                            </div>
+                            <div className="text-[10.5px] text-violet-800/80">
+                              Select your PI + Commercial Invoice + Packing List together — auto-sorted & auto-filled!
+                            </div>
+                          </div>
+                        </div>
+                        <span className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-violet-700 text-white text-xs font-extrabold shrink-0">
+                          <Upload className="w-3.5 h-3.5" />
+                          {uploadingSlot ? 'Processing...' : 'Select Multiple Files'}
+                        </span>
+                        <input
+                          type="file"
+                          multiple
+                          className="hidden"
+                          accept=".pdf,.xlsx,.xls,.csv,.jpg,.png"
+                          disabled={Boolean(uploadingSlot)}
+                          onChange={(e) => {
+                            if (e.target.files?.length) {
+                              handleBulkUploadDocs(e.target.files);
+                            }
+                            e.target.value = '';
+                          }}
+                        />
+                      </label>
 
                       {[
                         {
@@ -821,27 +1077,68 @@ export default function SupplierOrdersPage() {
                             key={slot.type}
                             className="p-2.5 rounded-xl bg-white border border-slate-200 flex items-center justify-between gap-2 text-xs"
                           >
-                            <div className="min-w-0">
+                            <div className="min-w-0 flex-1">
                               <div className="font-bold text-slate-800">{slot.label}</div>
                               {docsForSlot.length > 0 && (
-                                <div className="text-[10px] text-emerald-700 font-bold mt-0.5 truncate">
-                                  ✓ Uploaded: {docsForSlot.map((d) => d.file_name).join(', ')}
+                                <div className="flex flex-wrap items-center gap-1.5 mt-1">
+                                  {docsForSlot.map((doc) => (
+                                    <span
+                                      key={doc.id}
+                                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-50 border border-emerald-200 text-[10px] text-emerald-800 font-bold"
+                                    >
+                                      <span className="truncate max-w-[170px]">✓ {doc.file_name}</span>
+                                      {['invoice', 'packing_list', 'pi_confirmation'].includes(
+                                        slot.type
+                                      ) && (
+                                        <button
+                                          type="button"
+                                          onClick={() => handleReparseStoredDoc(doc)}
+                                          disabled={uploadingSlot === slot.type}
+                                          title="Re-read this file and auto-fill fields"
+                                          className="px-1.5 py-0.2 rounded bg-emerald-700 hover:bg-emerald-800 text-white text-[9px] font-extrabold border-none cursor-pointer"
+                                        >
+                                          ⚡ Auto-fill
+                                        </button>
+                                      )}
+                                      <button
+                                        type="button"
+                                        onClick={() => handleDeleteStoredDoc(doc)}
+                                        title="Remove file"
+                                        className="text-rose-500 hover:text-rose-700 bg-transparent border-none cursor-pointer font-black px-0.5"
+                                      >
+                                        ×
+                                      </button>
+                                    </span>
+                                  ))}
                                 </div>
                               )}
                             </div>
                             <label className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-violet-700 hover:bg-violet-800 text-white text-xs font-bold cursor-pointer shrink-0">
                               <Upload className="w-3.5 h-3.5" />
                               <span>
-                                {uploadingSlot === slot.type ? 'Reading...' : 'Upload Excel / PDF'}
+                                {uploadingSlot === slot.type
+                                  ? 'Reading...'
+                                  : docsForSlot.length > 0 && slot.type !== 'certificate'
+                                  ? 'Replace File'
+                                  : 'Upload Excel / PDF'}
                               </span>
                               <input
                                 type="file"
+                                multiple={slot.type === 'certificate'}
                                 className="hidden"
                                 accept=".pdf,.xlsx,.xls,.csv,.jpg,.png"
                                 disabled={uploadingSlot === slot.type}
                                 onChange={(e) => {
-                                  const f = e.target.files?.[0];
-                                  if (f) handleUploadDoc(f, slot.type);
+                                  const files = Array.from(e.target.files || []);
+                                  if (files.length === 1) {
+                                    handleUploadDoc(files[0], slot.type);
+                                  } else if (files.length > 1) {
+                                    (async () => {
+                                      for (const f of files) {
+                                        await handleUploadDoc(f, slot.type);
+                                      }
+                                    })();
+                                  }
                                   e.target.value = '';
                                 }}
                               />
@@ -1244,7 +1541,7 @@ export default function SupplierOrdersPage() {
                                           : Number(row.quantity) || 0;
                                       return sum + q * (Number(row.unit_price_usd) || 0);
                                     }, 0);
-                                    setAmbiente((prev) => ({
+                                    updateCurrentShipment((prev) => ({
                                       ...prev,
                                       shippedQtyByItemId: nextMap,
                                       finalInvoiceTotalUsd: nextTotal.toFixed(2),

@@ -389,4 +389,521 @@ describe('ImportCostingForm & Excel Workbook Model', () => {
     expect(pasted[1].sealNumber).toBe('WHLX774125');
     expect(pasted[1].grossWeightKg).toBe('15936.00');
   });
+
+  it('counts inclusive 7 free days from ground date (Day 1 = touches ground) and calculates tiered terminal storage with IVA', () => {
+    const {
+      calculateTerminalStorageStatus,
+      DEFAULT_TERMINAL_TARIFFS,
+    } = require('@/lib/comercio-exterior/customs-clearance.mjs');
+
+    const contecon = DEFAULT_TERMINAL_TARIFFS.find((t) => t.id === 'contecon_mzo');
+
+    // Day 1 (touches ground Dec 1 even at 11:59pm -> Dec 1 is Day 1 of 7 free)
+    const day1 = calculateTerminalStorageStatus({
+      groundDate: '2026-12-01',
+      referenceTodayIso: '2026-12-01',
+      terminal: contecon,
+      containerCount: 2,
+    });
+    expect(day1.totalDaysOnGround).toBe(1);
+    expect(day1.freeDaysRemaining).toBe(6);
+    expect(day1.chargeableDays).toBe(0);
+    expect(day1.lastFreeDayIso).toBe('2026-12-07');
+    expect(day1.firstStorageDayIso).toBe('2026-12-08');
+    expect(day1.status).toBe('safe');
+    expect(day1.storageGrandTotal).toBe(0);
+
+    // Day 7 (Dec 7 -> Last free day, $0 storage, critical warning)
+    const day7 = calculateTerminalStorageStatus({
+      groundDate: '2026-12-01',
+      dispatchDate: '2026-12-07',
+      terminal: contecon,
+      containerCount: 2,
+    });
+    expect(day7.totalDaysOnGround).toBe(7);
+    expect(day7.freeDaysRemaining).toBe(0);
+    expect(day7.chargeableDays).toBe(0);
+    expect(day7.status).toBe('critical_last_day');
+    expect(day7.storageGrandTotal).toBe(0);
+
+    // Day 8 (Dec 8 -> 1 chargeable day in Bracket 8-15 @ 1350 MXN * 2 cnt = 2700 + 16% IVA = 3132)
+    const day8 = calculateTerminalStorageStatus({
+      groundDate: '2026-12-01',
+      dispatchDate: '2026-12-08',
+      terminal: contecon,
+      containerCount: 2,
+    });
+    expect(day8.totalDaysOnGround).toBe(8);
+    expect(day8.chargeableDays).toBe(1);
+    expect(day8.status).toBe('storage_incurred');
+    expect(day8.storageAllContainersSubtotal).toBe(2700);
+    expect(day8.storageIva).toBe(432);
+    expect(day8.storageGrandTotal).toBe(3132);
+
+    // Day 20 (Dec 20 -> 13 chargeable days = 8 days in 8-15 @ 1350 + 5 days in 16-30 @ 1950 = 10800 + 9750 = 20550 per cnt)
+    const day20 = calculateTerminalStorageStatus({
+      groundDate: '2026-12-01',
+      dispatchDate: '2026-12-20',
+      terminal: contecon,
+      containerCount: 1,
+    });
+    expect(day20.totalDaysOnGround).toBe(20);
+    expect(day20.chargeableDays).toBe(13);
+    expect(day20.bracketBreakdown).toHaveLength(2);
+    expect(day20.storagePerContainerSubtotal).toBe(20550);
+
+    // Control Tower KPI aggregation across active & historical shipments
+    const { computeControlTowerStats } = require('@/lib/comercio-exterior/customs-clearance.mjs');
+    const towerStats = computeControlTowerStats([
+      {
+        isDispatched: false,
+        clearance: { revalidated: true, proformaReviewed: false, fundsSent: false, dispatchAppointmentDate: '' },
+        storageStatus: day8, // active shipment incurring 3132 MXN storage
+      },
+      {
+        isDispatched: false,
+        clearance: { revalidated: false, proformaReviewed: false, fundsSent: false, dispatchAppointmentDate: '' },
+        storageStatus: day7, // active shipment on Day 7 last free day
+      },
+      {
+        isDispatched: true,
+        clearance: { revalidated: true, proformaReviewed: true, fundsSent: true, dispatchAppointmentDate: '2026-12-08' },
+        storageStatus: day8, // historical dispatched shipment that also incurred 3132 MXN storage
+      },
+    ]);
+    expect(towerStats.activeCount).toBe(2);
+    expect(towerStats.dispatchedCount).toBe(1);
+    expect(towerStats.alertDays5To7Count).toBe(1);
+    expect(towerStats.storageIncurredActiveCount).toBe(1);
+    expect(towerStats.storageIncurredAllCount).toBe(2);
+    expect(towerStats.totalStorageCostMxn).toBe(6264);
+    expect(towerStats.pendingRevalCount).toBe(1);
+    expect(towerStats.pendingFundsCount).toBe(2);
+    expect(towerStats.pendingApptCount).toBe(2);
+  });
+
+  it('supports 1 PO -> N independent partial shipments with automatic remaining balance calculation (PO-20260921-89 case)', () => {
+    const {
+      extractShipmentsFromPO,
+      embedShipmentsInNotes,
+      createNewPartialShipment,
+      getEffectiveItemsForShipment,
+      computePoFulfillmentSummary,
+    } = require('@/lib/comercio-exterior/operation-ambiente.mjs');
+
+    const poItems = [
+      { id: 'it-gl54', sku: 'GL54', name: 'Mesa Plegable 1.80 x 66', quantity: 3320, unit_price_usd: 10.95 },
+      { id: 'it-gl01', sku: 'GL01', name: 'Mesa Plegable 1.80', quantity: 921, unit_price_usd: 14.9 },
+      { id: 'it-gl19', sku: 'GL19', name: 'Mesa Plegable Personal 76', quantity: 612, unit_price_usd: 6.0 },
+    ];
+    const po = { id: 'po-89', po_number: 'PO-20260921-89', notes: '', items: poItems };
+
+    // Shipment 1 ships ONLY 3,320 pcs of GL54 (2 containers)
+    const sh1 = {
+      ...extractShipmentsFromPO(po)[0],
+      invoiceNumber: 'SN-26J152-1',
+      blNumber: '031G606873',
+      shippedQtyByItemId: { 'it-gl54': '3320', 'it-gl01': '0', 'it-gl19': '0' },
+      finalInvoiceTotalUsd: '36354.00',
+    };
+
+    const eff1 = getEffectiveItemsForShipment(poItems, sh1);
+    expect(eff1).toHaveLength(1);
+    expect(eff1[0].sku).toBe('GL54');
+    expect(eff1[0].quantity).toBe(3320);
+
+    // Create Shipment 2 -> automatically pre-fills ONLY the remaining GL01 (921) & GL19 (612)
+    const sh2 = createNewPartialShipment({
+      po,
+      existingShipments: [sh1],
+      poItems,
+    });
+    expect(sh2.shipmentIndex).toBe(2);
+    expect(sh2.shippedQtyByItemId['it-gl54']).toBe('0');
+    expect(sh2.shippedQtyByItemId['it-gl01']).toBe('921');
+    expect(sh2.shippedQtyByItemId['it-gl19']).toBe('612');
+
+    const eff2 = getEffectiveItemsForShipment(poItems, sh2);
+    expect(eff2.map((x) => `${x.sku}:${x.quantity}`)).toEqual(['GL01:921', 'GL19:612']);
+
+    // Persist both shipments and verify round-trip + PO fulfillment balance = 0 remaining
+    const savedNotes = embedShipmentsInNotes('', [sh1, sh2]);
+    const reloaded = extractShipmentsFromPO({ ...po, notes: savedNotes });
+    expect(reloaded).toHaveLength(2);
+    expect(reloaded[0].invoiceNumber).toBe('SN-26J152-1');
+    expect(reloaded[1].shipmentIndex).toBe(2);
+
+    const balance = computePoFulfillmentSummary(poItems, reloaded);
+    expect(balance.totalOrdered).toBe(4853);
+    expect(balance.totalShipped).toBe(4853);
+    expect(balance.totalRemaining).toBe(0);
+    expect(balance.isFullyAllocated).toBe(true);
+
+    // Multi-file auto-classifier verification
+    const { classifyShippingDocumentSlot } = require('@/lib/comercio-exterior/operation-ambiente.mjs');
+    expect(classifyShippingDocumentSlot('Proforma Invoice SN-26J152-1.xlsx', 'manufacturer')).toBe('pi_confirmation');
+    expect(classifyShippingDocumentSlot('Invoice SN-26J152-1.pdf', 'manufacturer')).toBe('invoice');
+    expect(classifyShippingDocumentSlot('Packing List.pdf', 'manufacturer')).toBe('packing_list');
+    expect(classifyShippingDocumentSlot('MBL_031G606873.pdf', 'admin')).toBe('bl');
+    expect(classifyShippingDocumentSlot('Debit Note Freight.pdf', 'admin')).toBe('debit_note');
+    expect(classifyShippingDocumentSlot('Carta_No_Previo_SN-26J152-1.pdf', 'admin')).toBe('carta_318');
+  });
+
+  test('loads dynamic SIN IVA inland freight routes from Proveedores (e.g. GLO) without hardcoded BSL/ENCISO tariffs', () => {
+    const {
+      stripVatToSubtotal,
+      computeInlandFiscalSummary,
+      embedInlandRoutesInNotes,
+      extractInlandRoutesFromNotes,
+      stripInlandRoutesTag,
+    } = require('@/lib/comercio-exterior/inland-freight.mjs');
+
+    // Exact VAT stripping (legacy VAT-inclusive quotes -> clean SIN IVA subtotals)
+    expect(stripVatToSubtotal(106720)).toBe(92000);
+    expect(stripVatToSubtotal(68440)).toBe(59000);
+    expect(stripVatToSubtotal(91640)).toBe(79000);
+    expect(stripVatToSubtotal(45936)).toBe(39600);
+    expect(stripVatToSubtotal(64960)).toBe(56000);
+
+    // Fiscal breakdown for carrier invoice reference (+16% IVA, -4% Autotransporte retention)
+    const fiscal = computeInlandFiscalSummary(92000, 0.16, 0.04);
+    expect(fiscal.subtotalSinIva).toBe(92000);
+    expect(fiscal.ivaMxn).toBe(14720);
+    expect(fiscal.retentionMxn).toBe(3680);
+    expect(fiscal.netPayableToCarrierMxn).toBe(103040);
+
+    // Embed & extract routes in suppliers.notes without corrupting visible notes
+    const rawNotes = embedInlandRoutesInNotes('Transportista preferente puerto Manzanillo', [
+      {
+        id: 'glo-mzn-slw-full',
+        originPort: 'Manzanillo (160)',
+        originShort: 'MZN',
+        destination: 'Saltillo',
+        mode: 'FULL',
+        amountSinIva: 92000,
+        retentionRate: 0.04,
+        tariffYear: '2026',
+      },
+      {
+        id: 'glo-mzn-tla-senc',
+        originPort: 'Manzanillo (160)',
+        originShort: 'MZN',
+        destination: 'Tlalnepantla',
+        mode: 'SENCILLO',
+        amountSinIva: 54000,
+        retentionRate: 0.04,
+        tariffYear: '2026',
+      },
+    ]);
+    expect(stripInlandRoutesTag(rawNotes)).toBe('Transportista preferente puerto Manzanillo');
+    expect(extractInlandRoutesFromNotes(rawNotes)).toHaveLength(2);
+
+    // Render ImportCostingForm with GLO as a service supplier
+    localStorage.clear();
+    render(
+      <ImportCostingForm
+        products={[]}
+        serviceSuppliers={[
+          {
+            id: 'sup-glo',
+            company_name: 'GLO Logística',
+            short_name: 'GLO',
+            service_types: ['flete'],
+            notes: rawNotes,
+            is_active: true,
+          },
+        ]}
+      />
+    );
+
+    const tariffSelect = screen.getByLabelText('Selector de tarifa de flete terrestre');
+    const optionTexts = Array.from(tariffSelect.querySelectorAll('option')).map((o) => o.textContent);
+
+    // Zero hardcoded BSL / ENCISO broker names in the inland freight selector
+    expect(optionTexts.some((t) => /BSL|ENCISO/i.test(t))).toBe(false);
+    // Dynamic GLO SIN IVA routes appear
+    expect(optionTexts.some((t) => /GLO.*MZN → Saltillo \(FULL\).*92,000 SIN IVA/i.test(t))).toBe(true);
+
+    // Selecting GLO route populates the exact SIN IVA amount into the landed cost input
+    fireEvent.change(tariffSelect, { target: { value: 'sup-glo::glo-mzn-slw-full' } });
+    expect(screen.getByLabelText('Flete terrestre nacional MXN')).toHaveValue(92000);
+  });
+
+  test('normalizes invoice dates across ISO and DD/MM/YYYY formats and reconciles 1 SKU split into 2 proforma partidas by fraction', () => {
+    const {
+      normalizeDateToIso,
+      areDatesEquivalent,
+      parseProformaPartidas,
+    } = require('@/lib/comercio-exterior/glosa.mjs');
+
+    expect(normalizeDateToIso('2026-10-22')).toBe('2026-10-22');
+    expect(normalizeDateToIso('22/10/2026')).toBe('2026-10-22');
+    expect(normalizeDateToIso('22-10-2026')).toBe('2026-10-22');
+    expect(normalizeDateToIso('22 OCT 2026')).toBe('2026-10-22');
+    expect(areDatesEquivalent('2026-10-22', '22/10/2026')).toBe(true);
+    expect(areDatesEquivalent('2026-10-22', '23/10/2026')).toBe(false);
+
+    // Must stop at FIN DE PEDIMENTO and never return duplicate SEC 001 partidas
+    const singlePartidaPdfText = `
+PARTIDAS
+001 94037003 00 0 1 6 3,320.000 6 3,320.00000 CHN CHN IGI 25.00000 1 0 238175 IVA 16.00000 1 0 191760 NOM-050-SCFI-2004
+********** FIN DE PEDIMENTO ****** NUM. TOTAL DE PARTIDAS: 1 ****** CLAVE PREVALIDADOR: 010 **********
+001 94037003 00 0 1 6 3,320.000
+`;
+    const parsedSingle = parseProformaPartidas(singlePartidaPdfText);
+    expect(parsedSingle).toHaveLength(1);
+    expect(parsedSingle[0].seq).toBe(1);
+    expect(parsedSingle[0].qty).toBe(3320);
+    expect(parsedSingle[0].igiRate).toBe(25);
+
+    // Scenario with 1 SKU (3,320 PZA, 94037003, 25% IGI) vs Proforma splitting by container into 2 partidas (1,660 + 1,660 = 3,320 PZA)
+    localStorage.clear();
+    render(
+      <ImportCostingForm
+        products={[]}
+        initialScenario={{
+          ...PRESET_SCENARIOS['MZ26-9883-00'],
+          id: 'TEST-SPLIT-PARTIDAS',
+          invoiceDate: '2026-10-22',
+          declaredInvoiceDate: '22/10/2026',
+          lines: [
+            {
+              id: 'gl54',
+              sku: 'GL54',
+              name: 'Mesa Plegable 1.80 x 66',
+              category: 'MESAS',
+              fraction: '94037003',
+              quantity: '3320',
+              price: '10.95',
+              salePriceMxn: '600',
+              igiRate: '25',
+              unitCbm: '',
+            },
+          ],
+          declaredPartidas: [
+            { seq: 1, fraction: '94037003', nico: '00', qty: 1660, igiRate: 25, ccMxn: 0, nom: 'NOM-050-SCFI-2004' },
+            { seq: 2, fraction: '94037003', nico: '00', qty: 1660, igiRate: 25, ccMxn: 0, nom: 'NOM-050-SCFI-2004' },
+          ],
+        }}
+      />
+    );
+
+    const glosaMatrix = within(screen.getByRole('region', { name: 'Matriz de glosa del pedimento' }));
+    // Reconciled green badge appears, NOT a red mismatch error
+    expect(glosaMatrix.getByText(/Cuadra por Fracción \(1 SKU ↔ 2 partidas · 3,320 PZA\)/i)).toBeInTheDocument();
+    expect(glosaMatrix.queryByText(/Corregir Fecha de Factura/i)).not.toBeInTheDocument();
+    expect(glosaMatrix.queryByText(/Discrepancia en total de partidas/i)).not.toBeInTheDocument();
+  });
+
+  test('parses Altamira (810 · Patente 3441) multi-page pedimento layout including comma weights, incrementables, supplier address, BL, container, and all 4 IGI/IGE partidas', () => {
+    const { parseProformaText } = require('@/lib/comercio-exterior/glosa.mjs');
+    const altamiraText = `
+Referencia: DAGA5886
+PEDIMENTO
+26 81 3441 6100168 IMP A1 IMD
+9 18.42500 15,530.500 810
+1 7 7
+ 27,702.40
+ 510,416
+ 339,893
+ 339,893.00 1,013 169,510 0 0
+GPR230911971
+GREENLAND PRODUCTS S.A DE C.V
+VITO ALESSIO ROBLES No Ext. 3550 No. Int. 9 Col. NAZARIO S ORTIZ GARZA C.P.25100 SALTILLO, COAHUILA DE ZARAGOZA, MEXICO
+CLAVE DE LA SECCION ADUANERA DE DESPACHO:
+810
+MARCAS, NÚMEROS Y TOTAL DE BULTOS: S/M S/N 1344
+FECHA ENTRADA 18/10/2026
+FECHA DE PAGO 27/10/2026
+CUADRO DE LIQUIDACION
+EFECTIVO
+OTROS
+TOTAL
+ 234,806
+ 0
+ 234,806
+ANEXO DEL PEDIMENTO
+91330502MA28C9083E HUZHOU SHINAIER FURNISHING CO., LTD. LINGANG RD No Ext. 11 C.P.313000 DAIXI TOWN,WUXING DISTRICT, HUZHOU CITY, ZHEJIANG, CHINA
+VINCULACION
+NO
+NUMERO DE ACUSE DE VALOR FECHA INCOTERM MONEDA FACT. VAL. MON. FACT. FACTOR MON. FACT. VAL. DOLARES
+SN-26J070-1 07/08/2026 FOB USD 18,447.40 1.00000000 18,447.40
+COVE268D5SHY8
+NÚMERO (GUIA/ORDEN EMBARQUE)/ID MEDUACO23603 M
+NÚMERO/TIPO MSNU7425028 3
+PARTIDAS
+ 1
+94037003 00 0 1 6 50.000 6 50.00000 CHN CHN IGI/IGE 25.000000 1 0 6,052
+MESA PLEGABLE DE PLASTICO IVA 16.000000 1 0 4,873
+N3 NOM-050-SCFI-2004
+OBSERVACIONES A NIVEL PARTIDA
+MARCA:GREENLAND
+SKU:SN-F180-15
+ 2
+94037003 00 0 1 6 727.000 6 727.00000 CHN CHN IGI/IGE 25.000000 1 0 61,854
+MESA PLEGABLE DE PLASTICO IVA 16.000000 1 0 49,800
+N3 NOM-050-SCFI-2004
+OBSERVACIONES A NIVEL PARTIDA
+MARCA:GREENLAND
+SKU:SN-F180-7
+ 3
+94037003 00 0 1 6 260.000 6 260.00000 CHN CHN IGI/IGE 25.000000 1 0 28,056
+MESA PLEGABLE DE PLASTICO IVA 16.000000 1 0 22,589
+N3 NOM-050-SCFI-2004
+OBSERVACIONES A NIVEL PARTIDA
+MARCA:GREENLAND
+SKU:SN-F180-2W
+ 4
+94037003 00 0 1 6 307.000 6 307.00000 CHN CHN IGI/IGE 25.000000 1 0 31,641
+MESA PLEGABLE DE PLASTICO IVA 16.000000 1 0 25,475
+N3 NOM-050-SCFI-2004
+FIN DE PEDIMENTO NUM. TOTAL DE PARTIDAS: 4 CLAVE PREVALIDADOR: 010
+`;
+
+    const parsed = parseProformaText(altamiraText);
+    expect(parsed.pedimentoNumber).toBe('26 81 3441 6100168');
+    expect(parsed.customsOffice).toBe('810 · Altamira, Tamaulipas');
+    expect(parsed.declaredTdcPedimento).toBe('18.425');
+    expect(parsed.declaredGrossWeightKg).toBe('15530.5');
+    expect(parsed.declaredPackages).toBe('1344');
+    expect(parsed.declaredEntryDate).toBe('18/10/2026');
+    expect(parsed.declaredPaymentDate).toBe('27/10/2026');
+    expect(parsed.declaredValorDolares).toBe('27702.4');
+    expect(parsed.declaredValorAduanaMxn).toBe('510416');
+    expect(parsed.declaredValorComercialMxn).toBe('339893');
+    expect(parsed.declaredSeguroMxn).toBe('1013');
+    expect(parsed.declaredFleteMxn).toBe('169510');
+    expect(parsed.declaredTotalLiquidationMxn).toBe('234806');
+    expect(parsed.declaredImporterRfc).toBe('GPR230911971');
+    expect(parsed.declaredImporterAddress).toContain('25100');
+    expect(parsed.declaredInvoiceNumber).toBe('SN-26J070-1');
+    expect(parsed.declaredCoveNumber).toBe('COVE268D5SHY8');
+    expect(parsed.declaredInvoiceDate).toBe('07/08/2026');
+    expect(parsed.declaredIncoterm).toBe('FOB');
+    expect(parsed.declaredValMonFactUsd).toBe('18447.4');
+    expect(parsed.declaredSupplierTaxId).toBe('91330502MA28C9083E');
+    expect(parsed.declaredSupplierName).toBe('HUZHOU SHINAIER FURNISHING CO., LTD.');
+    expect(parsed.declaredSupplierAddress).toContain('LINGANG RD');
+    expect(parsed.declaredSupplierAddress).not.toContain('HUZHOU SHINAIER');
+    expect(parsed.declaredVinculacion).toBe('NO');
+    expect(parsed.declaredBlNumber).toBe('MEDUACO23603');
+    expect(parsed.declaredContainers).toBe('MSNU7425028');
+    expect(parsed.declaredPartidas).toHaveLength(4);
+    expect(parsed.declaredPartidas.map((p) => `${p.seq}:${p.fraction}:${p.qty}:${p.igiRate}`)).toEqual([
+      '1:94037003:50:25',
+      '2:94037003:727:25',
+      '3:94037003:260:25',
+      '4:94037003:307:25',
+    ]);
+  });
+
+  test('includes Cargo Insurance (Seguro de Mercancía USD) in Commercial Landed Cost and allocates by value share', () => {
+    const model = calculateExcelWorkbookModel({
+      tdcCompraGoods: '19.8',
+      tdcOceanFreight: '19.8',
+      tdcPedimento: '19.027',
+      oceanFreightPureUsd: '13616',
+      oceanCarrierChargesUsd: '444',
+      forwardingFeeUsd: '0',
+      insuranceUsd: '101',
+      inlandFreightMxn: '92672.41',
+      dtaRatePermille: '8',
+      prvMxn: '330',
+      ivaRatePct: '16',
+      allocationMode: 'hybrid_cbm',
+      lines: [
+        {
+          id: 'gl54',
+          sku: 'GL54',
+          name: 'Mesa Plegable 1.80',
+          category: 'MESAS',
+          fraction: '94037003',
+          quantity: '3320',
+          price: '10.95',
+          salePriceMxn: '550',
+          igiRate: '25',
+          unitCbm: '',
+        },
+      ],
+      agencyExpenses: [],
+    });
+
+    expect(model.includeInsuranceInCommercialCost).toBe(true);
+    expect(model.insuranceCommercialMxn).toBeCloseTo(101 * 19.8, 2); // 1,999.80
+    expect(model.totalLandedCostMxn).toBeCloseTo(
+      model.totalGoodsMxn +
+        model.oceanTotalMxn +
+        model.forwardingFeeMxn +
+        model.insuranceCommercialMxn +
+        model.inlandFreightMxn +
+        model.importNetForCostingMxn,
+      2
+    );
+    // Single active SKU absorbs 100% of totalLandedCostMxn including insurance
+    expect(model.lines[0].totalLineLandedMxn).toBeCloseTo(model.totalLandedCostMxn, 2);
+  });
+
+  test('enforces NIF C-4 / IAS 2 standard: strips 16% VAT from retail prices and agency fees for pure SIN IVA margin while tracking full VAT in Treasury Cash Outlay', () => {
+    const model = calculateExcelWorkbookModel({
+      tdcCompraGoods: '19.8',
+      tdcOceanFreight: '19.8',
+      tdcPedimento: '19.027',
+      oceanFreightPureUsd: '13616',
+      oceanCarrierChargesUsd: '444',
+      forwardingFeeUsd: '0',
+      insuranceUsd: '101',
+      inlandFreightMxn: '92672.41',
+      dtaRatePermille: '8',
+      prvMxn: '330',
+      ivaRatePct: '16',
+      salePricesIncludeVat: true,
+      agencyExpensesIncludeVat: true,
+      allocationMode: 'hybrid_cbm',
+      lines: [
+        {
+          id: 'gl54',
+          sku: 'GL54',
+          name: 'Mesa Plegable 1.80',
+          category: 'MESAS',
+          fraction: '94037003',
+          quantity: '3320',
+          price: '10.95',
+          salePriceMxn: '550', // Gross PVP incl. 16% IVA
+          igiRate: '25',
+          unitCbm: '',
+        },
+      ],
+      agencyExpenses: [
+        { id: 'hon', name: 'HONORARIOS AGENCIA', amount: '11600', basis: 'value' }, // 10,000 + 1,600 IVA
+      ],
+    });
+
+    // Agency VAT stripped from Landed Cost: $11,600 / 1.16 = $10,000 net + $1,600 VAT
+    expect(model.totalAgencyNetSinIvaMxn).toBeCloseTo(10000, 2);
+    expect(model.agencyVatMxn).toBeCloseTo(1600, 2);
+
+    // Sale Revenue stripped of 16% VAT: 3,320 * $550 = $1,826,000 gross -> $1,574,137.93 net + $251,862.07 VAT
+    expect(model.totalSaleGrossMxn).toBeCloseTo(1826000, 2);
+    expect(model.totalSaleMxn).toBeCloseTo(1826000 / 1.16, 2);
+    expect(model.totalSaleVatMxn).toBeCloseTo(1826000 - 1826000 / 1.16, 2);
+    expect(model.lines[0].salePriceNetMxn).toBeCloseTo(550 / 1.16, 4);
+
+    // Real Gross Profit = Net Sale SIN IVA - Total Landed Cost SIN IVA (zero fake VAT profit)
+    expect(model.grossProfitMxn).toBeCloseTo(model.totalSaleMxn - model.totalLandedCostMxn, 2);
+
+    // Treasury Cash Outlay includes ALL input VAT (customs + agency + inland)
+    expect(model.inlandVatMxn).toBeCloseTo(92672.41 * 0.16, 2);
+    expect(model.totalOperationInputVatMxn).toBeCloseTo(
+      model.customsRecoverableVatMxn + model.agencyVatMxn + model.inlandVatMxn,
+      2
+    );
+    expect(model.totalCashOutlayMxn).toBeCloseTo(
+      model.totalLandedCostMxn + model.totalOperationInputVatMxn,
+      2
+    );
+    expect(model.netVatBalanceMxn).toBeCloseTo(
+      model.totalSaleVatMxn - model.totalOperationInputVatMxn,
+      2
+    );
+  });
 });

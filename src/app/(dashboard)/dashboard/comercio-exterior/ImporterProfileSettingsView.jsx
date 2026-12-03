@@ -13,12 +13,21 @@ import {
   Trash2,
   Plus,
   Image as ImageIcon,
+  Truck,
+  ExternalLink,
+  RefreshCw,
 } from 'lucide-react';
 import { getDefaultImporterProfile } from '@/lib/comercio-exterior/operation-ambiente.mjs';
+import {
+  extractInlandRoutesFromNotes,
+  computeInlandFiscalSummary,
+} from '@/lib/comercio-exterior/inland-freight.mjs';
 
 export default function ImporterProfileSettingsView({
   importerProfile = null,
   onSaveProfile,
+  serviceSuppliers = [],
+  onRefreshServiceSuppliers,
 }) {
   const [draft, setDraft] = useState(() => getDefaultImporterProfile(importerProfile || {}));
   const [newBrand, setNewBrand] = useState('');
@@ -676,6 +685,359 @@ export default function ImporterProfileSettingsView({
           </div>
         </section>
       </div>
+
+      {/* 7. Catálogo Editable de Terminales / Patios (Contecon · TIMSA · SSA — Vigencia 2026 / 2027) */}
+      <section className="bg-white border border-slate-200/90 rounded-2xl p-4 sm:p-5 shadow-sm space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <div className="flex items-center gap-2">
+              <Anchor className="w-4 h-4 text-sky-700" />
+              <h2 className="text-sm sm:text-base font-black text-slate-900 m-0">
+                7. Tarifario de Terminales / Recintos Fiscalizados (Contecon · TIMSA · SSA)
+              </h2>
+            </div>
+            <p className="text-xs text-slate-500 m-0 mt-0.5">
+              100% editable para actualizar en segundos al cambiar de tarifas 2026 → 2027. Las tarifas se expresan antes de IVA (16%) por contenedor.
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() =>
+              setDraft((d) => ({
+                ...d,
+                terminalTariffs: [
+                  ...(d.terminalTariffs || []),
+                  {
+                    id: `term_${Date.now()}`,
+                    name: 'Nueva Terminal',
+                    portCode: '160',
+                    portLabel: 'Manzanillo (160)',
+                    tariffYear: '2027',
+                    currency: 'MXN',
+                    freeDays: 7,
+                    ivaRate: 0.16,
+                    baseHandlingPerContainer: 6500,
+                    previoPerContainer: 4000,
+                    rojoInspectionPerContainer: 5500,
+                    storageBrackets: [
+                      { label: 'Días 8 a 15', fromDay: 8, toDay: 15, dailyRate: 1300 },
+                      { label: 'Días 16 a 30', fromDay: 16, toDay: 30, dailyRate: 1900 },
+                      { label: 'Día 31 en adelante', fromDay: 31, toDay: 999, dailyRate: 2600 },
+                    ],
+                  },
+                ],
+              }))
+            }
+            className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl bg-sky-700 hover:bg-sky-800 text-white text-xs font-bold border-none cursor-pointer"
+          >
+            <Plus className="w-3.5 h-3.5" /> Agregar Terminal
+          </button>
+        </div>
+
+        <div className="space-y-3">
+          {(draft.terminalTariffs || []).map((term, tIdx) => {
+            const updateTerm = (patch) =>
+              setDraft((d) => ({
+                ...d,
+                terminalTariffs: (d.terminalTariffs || []).map((item, idx) =>
+                  idx === tIdx ? { ...item, ...patch } : item
+                ),
+              }));
+            const updateBracket = (bIdx, patch) =>
+              setDraft((d) => ({
+                ...d,
+                terminalTariffs: (d.terminalTariffs || []).map((item, idx) =>
+                  idx === tIdx
+                    ? {
+                        ...item,
+                        storageBrackets: (item.storageBrackets || []).map((br, i) =>
+                          i === bIdx ? { ...br, ...patch } : br
+                        ),
+                      }
+                    : item
+                ),
+              }));
+
+            return (
+              <div
+                key={term.id || tIdx}
+                className="p-3.5 rounded-xl bg-slate-50 border border-slate-200 space-y-2.5 text-xs"
+              >
+                <div className="grid grid-cols-2 sm:grid-cols-6 gap-2 items-end">
+                  <div className="col-span-2">
+                    <label className="block text-[10px] font-bold text-slate-500 uppercase">
+                      Nombre Terminal / Recinto
+                    </label>
+                    <input
+                      type="text"
+                      value={term.name || ''}
+                      onChange={(e) => updateTerm({ name: e.target.value })}
+                      className="w-full px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white font-black text-xs"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[10px] font-bold text-slate-500 uppercase">
+                      Puerto
+                    </label>
+                    <input
+                      type="text"
+                      value={term.portLabel || ''}
+                      onChange={(e) => updateTerm({ portLabel: e.target.value })}
+                      className="w-full px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white text-xs"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[10px] font-bold text-slate-500 uppercase">
+                      Vigencia
+                    </label>
+                    <input
+                      type="text"
+                      value={term.tariffYear || '2026'}
+                      onChange={(e) => updateTerm({ tariffYear: e.target.value })}
+                      className="w-full px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white font-mono font-bold text-xs"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[10px] font-bold text-slate-500 uppercase">
+                      Días Libres
+                    </label>
+                    <input
+                      type="number"
+                      min="1"
+                      value={term.freeDays ?? 7}
+                      onChange={(e) => updateTerm({ freeDays: Number(e.target.value) || 7 })}
+                      className="w-full px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white font-mono font-bold text-xs text-center"
+                    />
+                  </div>
+                  <div className="flex items-end gap-1.5">
+                    <div className="flex-1">
+                      <label className="block text-[10px] font-bold text-slate-500 uppercase">
+                        Moneda
+                      </label>
+                      <select
+                        value={term.currency || 'MXN'}
+                        onChange={(e) => updateTerm({ currency: e.target.value })}
+                        className="w-full px-2 py-1.5 rounded-lg border border-slate-300 bg-white font-bold text-xs"
+                      >
+                        <option value="MXN">MXN</option>
+                        <option value="USD">USD</option>
+                      </select>
+                    </div>
+                    {(draft.terminalTariffs || []).length > 1 && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setDraft((d) => ({
+                            ...d,
+                            terminalTariffs: (d.terminalTariffs || []).filter((_, i) => i !== tIdx),
+                          }))
+                        }
+                        className="p-2 text-slate-400 hover:text-rose-600 bg-transparent border-none cursor-pointer"
+                        title="Eliminar terminal"
+                      >
+                        <Trash2 className="w-4 h-4" />
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-2 sm:grid-cols-6 gap-2 pt-1">
+                  <div>
+                    <label className="block text-[10px] font-bold text-slate-500">
+                      Maniobra Base / CNT
+                    </label>
+                    <input
+                      type="number"
+                      step="0.01"
+                      value={term.baseHandlingPerContainer ?? 0}
+                      onChange={(e) =>
+                        updateTerm({ baseHandlingPerContainer: Number(e.target.value) || 0 })
+                      }
+                      className="w-full px-2 py-1 rounded-lg border border-slate-300 bg-white font-mono text-xs text-right"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[10px] font-bold text-slate-500">
+                      Previo / CNT
+                    </label>
+                    <input
+                      type="number"
+                      step="0.01"
+                      value={term.previoPerContainer ?? 0}
+                      onChange={(e) =>
+                        updateTerm({ previoPerContainer: Number(e.target.value) || 0 })
+                      }
+                      className="w-full px-2 py-1 rounded-lg border border-slate-300 bg-white font-mono text-xs text-right"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[10px] font-bold text-slate-500">
+                      Rojo (Inspección) / CNT
+                    </label>
+                    <input
+                      type="number"
+                      step="0.01"
+                      value={term.rojoInspectionPerContainer ?? 0}
+                      onChange={(e) =>
+                        updateTerm({ rojoInspectionPerContainer: Number(e.target.value) || 0 })
+                      }
+                      className="w-full px-2 py-1 rounded-lg border border-slate-300 bg-white font-mono text-xs text-right"
+                    />
+                  </div>
+
+                  {(term.storageBrackets || []).map((br, bIdx) => (
+                    <div key={bIdx}>
+                      <label className="block text-[10px] font-bold text-rose-700">
+                        Almac. {br.label} (/día)
+                      </label>
+                      <input
+                        type="number"
+                        step="0.01"
+                        value={br.dailyRate ?? 0}
+                        onChange={(e) =>
+                          updateBracket(bIdx, { dailyRate: Number(e.target.value) || 0 })
+                        }
+                        className="w-full px-2 py-1 rounded-lg border border-rose-200 bg-white font-mono font-bold text-xs text-right"
+                      />
+                    </div>
+                  ))}
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      </section>
+
+      {/* 8. Tarifario de Flete Terrestre Nacional (Sincronizado con Proveedores · SIN IVA) */}
+      <section className="bg-white border border-slate-200/90 rounded-2xl p-4 sm:p-5 shadow-sm space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <div className="flex items-center gap-2">
+              <Truck className="w-4 h-4 text-[#6a9a04]" />
+              <h2 className="text-sm sm:text-base font-black text-slate-900 m-0">
+                8. Tarifario de Flete Terrestre Nacional — SIN IVA (Sincronizado con Proveedores)
+              </h2>
+            </div>
+            <p className="text-xs text-slate-500 m-0 mt-0.5">
+              Las rutas terrestres se administran directamente en cada transportista dentro de{' '}
+              <strong>Proveedores</strong> (ej. GLO) con tarifas <strong>SIN IVA</strong> para el Costo Total Aterrizado.
+            </p>
+          </div>
+          <div className="flex items-center gap-2">
+            {onRefreshServiceSuppliers && (
+              <button
+                type="button"
+                onClick={onRefreshServiceSuppliers}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold border-none cursor-pointer"
+              >
+                <RefreshCw className="w-3.5 h-3.5" /> Sincronizar
+              </button>
+            )}
+            <a
+              href="/dashboard/proveedores"
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl bg-[#6a9a04] hover:bg-[#5a8503] text-white text-xs font-bold no-underline"
+            >
+              <span>Abrir Módulo Proveedores</span>
+              <ExternalLink className="w-3.5 h-3.5" />
+            </a>
+          </div>
+        </div>
+
+        {(() => {
+          const carriers = (serviceSuppliers || []).filter((s) => {
+            const routes = extractInlandRoutesFromNotes(s.notes);
+            const isTrucking = Array.isArray(s.service_types) && s.service_types.includes('flete');
+            return isTrucking || routes.length > 0;
+          });
+          if (carriers.length === 0) {
+            return (
+              <div className="p-4 rounded-xl bg-slate-50 border border-dashed border-slate-300 text-xs text-slate-500">
+                No se detectaron proveedores con servicio de <strong>Flete Terrestre</strong> ni rutas configuradas. Entra a{' '}
+                <a
+                  href="/dashboard/proveedores"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="text-[#6a9a04] font-bold underline"
+                >
+                  Proveedores
+                </a>{' '}
+                y captura tus rutas SIN IVA en el transportista correspondiente (ej. GLO).
+              </div>
+            );
+          }
+          return (
+            <div className="space-y-3">
+              {carriers.map((carrier) => {
+                const routes = extractInlandRoutesFromNotes(carrier.notes).filter((r) => r.active !== false);
+                return (
+                  <div
+                    key={carrier.id}
+                    className="p-3.5 rounded-xl bg-slate-50 border border-slate-200 space-y-2 text-xs"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <span className="font-black text-slate-900 text-sm">
+                          {carrier.company_name || carrier.short_name || carrier.name}
+                        </span>
+                        <span className="ml-2 text-[11px] font-bold text-emerald-700 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded-full">
+                          {routes.length} ruta{routes.length === 1 ? '' : 's'} activa{routes.length === 1 ? '' : 's'} SIN IVA
+                        </span>
+                      </div>
+                      <a
+                        href={`/dashboard/proveedores/${carrier.id}?tab=routes`}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-white hover:bg-emerald-50 text-[#6a9a04] border border-slate-200 font-bold text-xs no-underline"
+                      >
+                        <span>{routes.length > 0 ? 'Editar Tarifas' : 'Configurar Rutas'}</span>
+                        <ExternalLink className="w-3 h-3" />
+                      </a>
+                    </div>
+                    {routes.length > 0 ? (
+                      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
+                        {routes.map((r) => {
+                          const fiscal = computeInlandFiscalSummary(r.amountSinIva, r.ivaRate, r.retentionRate);
+                          return (
+                            <div
+                              key={r.id}
+                              className="p-2.5 rounded-lg bg-white border border-slate-200 flex items-center justify-between gap-2"
+                            >
+                              <div className="min-w-0">
+                                <div className="font-bold text-slate-900 truncate">
+                                  {r.originShort} → {r.destination}{' '}
+                                  <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-slate-100 text-slate-600">
+                                    {r.mode}
+                                  </span>
+                                </div>
+                                <div className="text-[10px] text-slate-400">
+                                  Vig. {r.tariffYear || '2026'} · Neto pagar: $
+                                  {fiscal.netPayableToCarrierMxn.toLocaleString('es-MX', { minimumFractionDigits: 2 })}
+                                </div>
+                              </div>
+                              <div className="text-right shrink-0">
+                                <div className="font-mono font-black text-emerald-700">
+                                  ${r.amountSinIva.toLocaleString('es-MX')}
+                                </div>
+                                <div className="text-[9px] font-bold text-slate-400 uppercase">SIN IVA</div>
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    ) : (
+                      <p className="text-[11px] text-amber-700 m-0">
+                        Sin rutas registradas aún. Haz clic en <strong>Configurar Rutas</strong> para cargar las tarifas SIN IVA de este transportista.
+                      </p>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          );
+        })()}
+      </section>
 
       {/* Botón Guardar inferior para no tener que subir hasta arriba */}
       <div className="flex justify-end pt-1">
