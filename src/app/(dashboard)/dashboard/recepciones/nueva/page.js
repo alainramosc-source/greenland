@@ -48,6 +48,9 @@ export default function NuevaRecepcionPage() {
     totalQuantity,
     chargeAmount,
     getLandedPerUnit,
+    inlandTariffGroups,
+    freightServiceOrderAmount,
+    estimatedServicesVatMxn,
     // Methods
     handlePOChange,
     handleWarehouseChange,
@@ -178,6 +181,8 @@ export default function NuevaRecepcionPage() {
         form={form}
         setForm={setForm}
         totalAdditionalCosts={totalAdditionalCosts}
+        inlandTariffGroups={inlandTariffGroups}
+        freightServiceOrderAmount={freightServiceOrderAmount}
         isCompleted={isCompleted}
         isAuthorized={isAuthorized}
       />
@@ -193,6 +198,8 @@ export default function NuevaRecepcionPage() {
         totalOriginCostMXN={totalOriginCostMXN}
         totalAdditionalCosts={totalAdditionalCosts}
         totalLandedCost={totalLandedCost}
+        freightServiceOrderAmount={freightServiceOrderAmount}
+        estimatedServicesVatMxn={estimatedServicesVatMxn}
         chargeAmount={chargeAmount}
         tcGoods={tcGoods}
         getLandedPerUnit={getLandedPerUnit}

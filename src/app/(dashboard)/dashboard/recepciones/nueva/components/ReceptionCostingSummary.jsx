@@ -11,6 +11,8 @@ export default function ReceptionCostingSummary({
   totalOriginCostMXN,
   totalAdditionalCosts,
   totalLandedCost,
+  freightServiceOrderAmount = 0,
+  estimatedServicesVatMxn = 0,
   chargeAmount,
   tcGoods,
   getLandedPerUnit,
@@ -52,14 +54,36 @@ export default function ReceptionCostingSummary({
 
         <div className="bg-blue-50/80 rounded-2xl p-4 text-center border-2 border-blue-200">
           <p className="text-xs font-bold text-blue-600 uppercase tracking-wider m-0 mb-1">
-            Costo Landed Total (MXN)
+            Costo Landed Inventario (SIN IVA)
           </p>
           <p className="text-2xl font-black text-blue-700 m-0">
             ${totalLandedCost.toLocaleString('es-MX', { minimumFractionDigits: 2 })}
           </p>
-          <p className="text-[11px] text-blue-500 font-semibold m-0 mt-1">Total Puesto en Bodegas</p>
+          <p className="text-[11px] text-blue-500 font-semibold m-0 mt-1">
+            Estándar NIF C-4 · Entra directo a avg_cost
+          </p>
         </div>
       </div>
+
+      {/* NIF C-4 VAT & GLO Service Order Separation Note */}
+      {(estimatedServicesVatMxn > 0 || (!form.freight_external && freightServiceOrderAmount > 0)) && (
+        <div className="mb-5 px-4 py-2.5 rounded-xl bg-slate-50 border border-slate-200 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600">
+          <span>
+            <strong>IVA Acreditable Ref. (Servicios MXN · fuera de inventario):</strong>{' '}
+            <span className="font-mono font-bold text-slate-800">
+              ${estimatedServicesVatMxn.toLocaleString('es-MX', { minimumFractionDigits: 2 })} MXN
+            </span>
+          </span>
+          {!form.freight_external && freightServiceOrderAmount > 0 && (
+            <span className="text-emerald-800 font-bold">
+              Orden GLO (Proveedores):{' '}
+              <span className="font-mono">
+                ${freightServiceOrderAmount.toLocaleString('es-MX', { minimumFractionDigits: 2 })} MXN
+              </span>
+            </span>
+          )}
+        </div>
+      )}
 
       {/* Landed Cost Prorated Table by SKU */}
       {items.length > 0 && totalAdditionalCosts > 0 && (

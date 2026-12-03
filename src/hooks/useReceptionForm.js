@@ -3,6 +3,10 @@ import { useState, useEffect, useRef, useMemo } from 'react';
 import { useRouter, useSearchParams } from 'next/navigation';
 import { createClient } from '@/utils/supabase/client';
 import { Html5Qrcode } from 'html5-qrcode';
+import {
+  buildDynamicInlandTariffs,
+  computeInlandFiscalSummary,
+} from '@/lib/comercio-exterior/inland-freight.mjs';
 
 export const cleanOperationNumber = (rawOp) => {
   if (!rawOp) return '';
@@ -70,6 +74,7 @@ export function useReceptionForm() {
   const [distributors, setDistributors] = useState([]);
   const [purchaseOrders, setPurchaseOrders] = useState([]);
   const [suppliers, setSuppliers] = useState([]);
+  const [serviceSuppliers, setServiceSuppliers] = useState([]);
 
   // User
   const [userId, setUserId] = useState(null);
@@ -90,6 +95,7 @@ export function useReceptionForm() {
     customs_broker_ref: '',
     freight_maritime: '',
     freight_national: '',
+    freight_order_tax_mode: editId ? 'sin_iva' : 'net_with_ret', // 'net_with_ret' (+16% -4% = 1.12) | 'with_iva' (+16% = 1.16) | 'sin_iva' (1.00)
     freight_external: false, // true = transportista externo/no frecuente: no se genera orden de flete
     freight_external_carrier: '',
     import_taxes: '',
@@ -171,7 +177,7 @@ export function useReceptionForm() {
       supabase.from('products').select('id, name, sku, price').eq('is_active', true).order('sku'),
       supabase.from('warehouses').select('*').eq('is_active', true).order('name'),
       supabase.from('profiles').select('id, full_name, client_number, assigned_warehouse_id').eq('role', 'distributor').eq('sub_role', 'distributor_pro').eq('is_active', true).order('full_name'),
-      supabase.from('suppliers').select('id, name, short_name, is_active').order('short_name'),
+      supabase.from('suppliers').select('id, name, company_name, short_name, type, service_types, notes, is_active').order('short_name'),
       supabase.from('purchase_orders').select('id, po_number, status, supplier_id, destination_code').in('status', ['draft', 'sent', 'partially_received']).order('created_at', { ascending: false }),
     ]);
     if (posRes.error) console.error('PO fetch error:', posRes.error);
@@ -181,7 +187,9 @@ export function useReceptionForm() {
     setProducts(productsRes.data || []);
     setWarehouses(allWarehouses);
     setDistributors(distributorsRes.data || []);
-    setSuppliers(allSuppliers.filter(s => s.is_active));
+    const activeSuppliers = allSuppliers.filter(s => s.is_active);
+    setSuppliers(activeSuppliers);
+    setServiceSuppliers(activeSuppliers.filter(s => !s.type || s.type === 'service'));
 
     const supplierMap = Object.fromEntries(allSuppliers.map(s => [s.id, s.short_name]));
     const enrichPO = (po) => ({
@@ -243,6 +251,7 @@ export function useReceptionForm() {
           customs_broker_ref: reception.customs_broker_ref || '',
           freight_maritime: reception.freight_maritime || '',
           freight_national: reception.freight_national || '',
+          freight_order_tax_mode: reception.status === 'completed' ? 'sin_iva' : 'net_with_ret',
           freight_external: !!reception.freight_external,
           freight_external_carrier: reception.freight_external_carrier || '',
           import_taxes: reception.import_taxes || '',
@@ -534,7 +543,7 @@ export function useReceptionForm() {
     }
   };
 
-  // Calculations (MXN)
+  // Calculations (MXN — NIF C-4 / IAS 2: Landed Cost is 100% SIN IVA)
   const tcGoods = Number(form.exchange_rate_goods) || 1;
   const tcFreight = Number(form.exchange_rate_freight) || 1;
   const totalOriginCostUSD = useMemo(() => {
@@ -550,6 +559,32 @@ export function useReceptionForm() {
     toNum(form.other_costs);
   const totalLandedCost = totalOriginCostMXN + totalAdditionalCosts;
   const totalQuantity = useMemo(() => items.reduce((s, i) => s + toNum(i.quantity), 0), [items]);
+
+  // Dynamic trucking routes (SIN IVA) from /dashboard/proveedores (e.g. GLO)
+  const { groups: inlandTariffGroups } = useMemo(
+    () => buildDynamicInlandTariffs(serviceSuppliers),
+    [serviceSuppliers]
+  );
+
+  // Separate GLO Service Order payable amount from NIF C-4 SIN IVA inventory cost
+  const freightServiceOrderAmount = useMemo(() => {
+    const baseSinIva = toNum(form.freight_national);
+    if (baseSinIva <= 0) return 0;
+    const mode = form.freight_order_tax_mode || 'net_with_ret';
+    if (mode === 'sin_iva') return Math.round(baseSinIva * 100) / 100;
+    const retention = mode === 'with_iva' ? 0 : 0.04;
+    return computeInlandFiscalSummary(baseSinIva, 0.16, retention).netPayableToCarrierMxn;
+  }, [form.freight_national, form.freight_order_tax_mode]);
+
+  // Reference VAT (16%) on Mexican national services (not added to inventory; Treasury / IVA Acreditable only)
+  const estimatedServicesVatMxn = useMemo(() => {
+    const nationalServicesSinIva =
+      toNum(form.freight_national) +
+      toNum(form.port_handling) +
+      toNum(form.customs_broker) +
+      toNum(form.other_costs);
+    return Math.round(nationalServicesSinIva * 0.16 * 100) / 100;
+  }, [form.freight_national, form.port_handling, form.customs_broker, form.other_costs]);
 
   const getLandedPerUnit = (item) => {
     if (totalOriginCostMXN === 0 || !item.quantity) return 0;
@@ -765,7 +800,7 @@ export function useReceptionForm() {
         description: `Flete contenedor ${form.container_label || ''} — ${formattedOp || ''}`.replace(/\s+/g, ' ').trim(),
         location: destLocation,
         reference_info: refParts.join(' | '),
-        agreed_amount: toNum(form.freight_national),
+        agreed_amount: freightServiceOrderAmount || toNum(form.freight_national),
         scheduled_date: form.reception_date,
       };
 
@@ -930,6 +965,7 @@ export function useReceptionForm() {
       !confirm(
         `¿Confirmar recepción?\n\n` +
         `• Total: ${items.length} partidas (${totalQuantity} pzas)\n` +
+        `• Costo Inventario (NIF C-4 SIN IVA): $${totalLandedCost.toLocaleString('es-MX', { minimumFractionDigits: 2 })} MXN\n` +
         (isMultiWarehouse
           ? `• Distribución Multibodega:\n${whSummaryText}\n`
           : `• Ingreso a ${warehouseName(form.warehouse_id)}\n`) +
@@ -939,7 +975,7 @@ export function useReceptionForm() {
           : '') +
         (form.freight_external
           ? `• Flete nacional con transportista externo (${form.freight_external_carrier}): NO se generará orden de flete\n`
-          : `• Se generará la orden de flete para el transportista registrado\n`) +
+          : `• Orden de flete para transportista (GLO): $${(freightServiceOrderAmount || toNum(form.freight_national)).toLocaleString('es-MX', { minimumFractionDigits: 2 })} MXN\n`) +
         `\nEsta acción no se puede deshacer.`
       )
     ) {
@@ -951,6 +987,18 @@ export function useReceptionForm() {
     try {
       const result = await saveReception(true);
       if (!result) return;
+      // Sync GLO service order agreed_amount with the payable invoice total (+16% IVA / -4% Ret.) while keeping inventory 100% SIN IVA
+      if (
+        !result.already_completed &&
+        !form.freight_external &&
+        freightServiceOrderAmount > 0 &&
+        Math.abs(freightServiceOrderAmount - toNum(form.freight_national)) >= 0.01
+      ) {
+        await supabase
+          .from('service_orders')
+          .update({ agreed_amount: freightServiceOrderAmount })
+          .eq('reception_id', result.id);
+      }
       alert(
         (result.already_completed ? 'Esta recepción ya estaba confirmada. No se duplicó inventario.' : '✅ Recepción confirmada exitosamente') +
         (result.warning ? '\n\n⚠️ ' + result.warning : '')
@@ -1007,6 +1055,9 @@ export function useReceptionForm() {
     totalQuantity,
     chargeAmount,
     getLandedPerUnit,
+    inlandTariffGroups,
+    freightServiceOrderAmount,
+    estimatedServicesVatMxn,
     // Methods
     handlePOChange,
     handleWarehouseChange,
