@@ -170,6 +170,7 @@ export default function ImportCostingForm({
   initialScenario = null,
 }) {
   const [activeModuleTab, setActiveModuleTab] = useState('quoter');
+  const [livePurchaseOrders, setLivePurchaseOrders] = useState(() => purchaseOrders);
   const [liveServiceSuppliers, setLiveServiceSuppliers] = useState(() => serviceSuppliers);
   const [refreshingTariffs, setRefreshingTariffs] = useState(false);
   const [sheets, setSheets] = useState(() => [
@@ -216,6 +217,21 @@ export default function ImportCostingForm({
   useEffect(() => {
     setLiveServiceSuppliers(serviceSuppliers);
   }, [serviceSuppliers]);
+
+  useEffect(() => {
+    setLivePurchaseOrders((prev) => {
+      if (!Array.isArray(purchaseOrders) || purchaseOrders.length === 0) return prev;
+      if (!Array.isArray(prev) || prev.length === 0) return purchaseOrders;
+      const prevById = new Map(prev.map((o) => [o.id, o]));
+      return purchaseOrders.map((incoming) => {
+        const local = prevById.get(incoming.id);
+        if (!local) return incoming;
+        const localTs = Date.parse(local.updated_at || '') || 0;
+        const incTs = Date.parse(incoming.updated_at || '') || 0;
+        return localTs > incTs ? local : incoming;
+      });
+    });
+  }, [purchaseOrders]);
 
   const { groups: inlandTariffGroups, flatTariffs: dynamicInlandTariffs } = useMemo(
     () => buildDynamicInlandTariffs(liveServiceSuppliers),
@@ -1839,7 +1855,8 @@ export default function ImportCostingForm({
 
       {activeModuleTab === 'ambiente' ? (
         <OperationAmbienteView
-          purchaseOrders={purchaseOrders}
+          purchaseOrders={livePurchaseOrders}
+          onOrdersChange={setLivePurchaseOrders}
           manufacturers={manufacturerDirectory}
           products={products}
           importerFiscalProfile={importerProfile}

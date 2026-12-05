@@ -94,7 +94,7 @@ const fmtMoney = (v) =>
     maximumFractionDigits: 2,
   })}`;
 
-export async function downloadOfficialCustomsLetterPdf(params = {}) {
+async function renderOfficialCustomsLetterDoc(params = {}) {
   const { jsPDF } = await import('jspdf');
   const m = buildCustomsLetterModel(params);
   const doc = new jsPDF({
@@ -476,6 +476,21 @@ export async function downloadOfficialCustomsLetterPdf(params = {}) {
   };
   const safeInv = String(m.invoiceNumber || m.poNumber || 'Operacion').replace(/[^A-Za-z0-9_-]/g, '_');
   const fileName = `${fileSlugMap[m.letterType] || 'Carta_Aduanal'}_${safeInv}.pdf`;
+  return { doc, fileName };
+}
+
+export async function downloadOfficialCustomsLetterPdf(params = {}) {
+  const { doc, fileName } = await renderOfficialCustomsLetterDoc(params);
   doc.save(fileName);
   return fileName;
+}
+
+export async function buildOfficialCustomsLetterPdf(params = {}) {
+  const { doc, fileName } = await renderOfficialCustomsLetterDoc(params);
+  const arrayBuffer = doc.output('arraybuffer');
+  return {
+    fileName,
+    mimeType: 'application/pdf',
+    bytes: new Uint8Array(arrayBuffer),
+  };
 }

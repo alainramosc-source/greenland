@@ -553,6 +553,18 @@ export default function CustomsClearanceTracker({
                     </div>
                   ) : (
                     <div className="space-y-1">
+                      {storageStatus.adminControlAllContainers > 0 && (
+                        <div className="flex items-center justify-between text-[11px] text-rose-900">
+                          <span>
+                            Admón y Control (cargo único Día {storageStatus.freeDays + 1}+):{' '}
+                            {fmtMoney(storageStatus.adminControlPerContainer, storageStatus.currency)} ×{' '}
+                            {storageStatus.containerCount} cnt
+                          </span>
+                          <span className="font-mono font-bold">
+                            {fmtMoney(storageStatus.adminControlAllContainers, storageStatus.currency)}
+                          </span>
+                        </div>
+                      )}
                       {storageStatus.bracketBreakdown.map((br) => (
                         <div
                           key={br.label}
@@ -570,7 +582,7 @@ export default function CustomsClearanceTracker({
                       <div className="flex items-center justify-between font-black text-rose-950 pt-1 border-t border-rose-200">
                         <span className="inline-flex items-center gap-1">
                           <DollarSign className="w-3.5 h-3.5" />
-                          Total Almacenaje c/IVA (16%):
+                          Total Almacenaje + Admón c/IVA (16%):
                         </span>
                         <span className="font-mono text-sm">
                           {fmtMoney(storageStatus.storageGrandTotal, storageStatus.currency)}

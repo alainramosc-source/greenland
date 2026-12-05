@@ -3,6 +3,8 @@ import { createClient } from '@/utils/supabase/server';
 import ImportCostingForm from './ImportCostingForm';
 import { extractProductCustoms } from '@/lib/comercio-exterior/product-customs.mjs';
 
+export const dynamic = 'force-dynamic';
+
 export default async function ForeignTradePage() {
   const supabase = await createClient();
   const { data: { user } } = await supabase.auth.getUser();

@@ -1,7 +1,7 @@
 'use client';
 
 import { createClient } from '@/utils/supabase/client';
-import { useEffect, useState, useMemo } from 'react';
+import { useEffect, useState, useMemo, useRef } from 'react';
 import Link from 'next/link';
 import {
   FileBox,
@@ -34,13 +34,19 @@ import {
   extractShipmentsFromPO,
   embedShipmentsInNotes,
   createNewPartialShipment,
+  mergeSupplierEditIntoDbShipments,
   computePoFulfillmentSummary,
+  augmentPoItemsWithContainerExtras,
+  extractSkuQtyMapFromContainers,
+  getShipmentItemQtyMap,
   extractSupplierContract,
   embedSupplierContractInNotes,
   toIsoDateInput,
   parseExcelPasteContainers,
   getDefaultImporterProfile,
   classifyShippingDocumentSlot,
+  filterDocsForShipment,
+  buildShipmentDocStoragePath,
 } from '@/lib/comercio-exterior/operation-ambiente.mjs';
 
 const STATUS_CONFIG = {
@@ -63,6 +69,12 @@ export default function SupplierOrdersPage() {
   const [selectedShipmentId, setSelectedShipmentId] = useState('emb-1');
   const [ambiente, setAmbiente] = useState({});
   const [poDocs, setPoDocs] = useState([]);
+  const latestAmbienteRef = useRef(ambiente);
+  const latestShipmentsRef = useRef(shipmentsList);
+  const latestPoDocsRef = useRef(poDocs);
+  latestAmbienteRef.current = ambiente;
+  latestShipmentsRef.current = shipmentsList;
+  latestPoDocsRef.current = poDocs;
   const [saving, setSaving] = useState(false);
   const [savingProfile, setSavingProfile] = useState(false);
   const [isProfileLocked, setIsProfileLocked] = useState(false);
@@ -74,6 +86,7 @@ export default function SupplierOrdersPage() {
   const [showContainerPanel, setShowContainerPanel] = useState(false);
   const [excelPasteText, setExcelPasteText] = useState('');
   const [uploadingSlot, setUploadingSlot] = useState(null);
+  const [validationErrors, setValidationErrors] = useState([]);
   const [toast, setToast] = useState(null);
   const [profileForm, setProfileForm] = useState({
     company_name: '',
@@ -154,7 +167,7 @@ export default function SupplierOrdersPage() {
             .order('created_at', { ascending: false }),
           supabase
             .from('supplier_sku_mapping')
-            .select('product_id, supplier_sku, products(sku, name)')
+            .select('product_id, supplier_sku, unit_price_usd, products(sku, name)')
             .eq('supplier_id', mfg.id),
         ]);
 
@@ -162,6 +175,7 @@ export default function SupplierOrdersPage() {
         const maps = (skuMapRes.data || []).map((row) => ({
           product_id: row.product_id,
           supplier_sku: row.supplier_sku,
+          unit_price_usd: row.unit_price_usd != null ? Number(row.unit_price_usd) : 0,
           internal_sku: row.products?.sku || '',
           product_name: row.products?.name || '',
         }));
@@ -193,9 +207,6 @@ export default function SupplierOrdersPage() {
     if (!selectedPO) return;
     const extractedList = extractShipmentsFromPO(selectedPO, supplierRecord).map((sh) => {
       const next = { ...sh };
-      if (!next.incotermPort && supplierPorts.length === 1) {
-        next.incotermPort = supplierPorts[0];
-      }
       if (!next.brandName || next.brandName === 'SIN MARCA') {
         next.brandName = importerBrands[0] || 'GREENLAND';
       }
@@ -207,6 +218,7 @@ export default function SupplierOrdersPage() {
     setSelectedShipmentId(active.shipmentId);
     setAmbiente(active);
     setAutoFillBanner('');
+    setValidationErrors([]);
     setShowContainerPanel((active.containers || []).length > 0);
     async function loadDocs() {
       const { data: rec } = await supabase
@@ -236,6 +248,7 @@ export default function SupplierOrdersPage() {
     setAmbiente(found);
     setShowContainerPanel((found.containers || []).length > 0);
     setAutoFillBanner('');
+    setValidationErrors([]);
   };
 
   const handleAddPartialShipment = () => {
@@ -245,18 +258,61 @@ export default function SupplierOrdersPage() {
       supplier: supplierRecord,
       existingShipments: shipmentsList,
       poItems: selectedPO.items || [],
+      supplierSkuMappings,
     });
     const nextList = [...shipmentsList, newSh];
     setShipmentsList(nextList);
     setSelectedShipmentId(newSh.shipmentId);
     setAmbiente(newSh);
     setShowContainerPanel(false);
+    setAutoFillBanner('');
+    setValidationErrors([]);
     showToast(
-      `Created Shipment #${newSh.shipmentIndex} with remaining unshipped PO quantities! Remember to Save.`
+      `Created Shipment #${newSh.shipmentIndex}! Upload documents & select Port of Loading to Save.`
     );
   };
 
+  const handleRemovePartialShipment = async (shId) => {
+    if (!selectedPO || shipmentsList.length <= 1) return;
+    const target = shipmentsList.find((s) => s.shipmentId === shId);
+    const label = target ? `Shipment #${target.shipmentIndex}` : shId;
+    if (
+      typeof window !== 'undefined' &&
+      !window.confirm(`Remove ${label} from ${selectedPO.po_number}?`)
+    ) {
+      return;
+    }
+    const nextList = shipmentsList
+      .filter((s) => s.shipmentId !== shId)
+      .map((s, idx) => ({ ...s, shipmentIndex: idx + 1 }));
+    const nextActive =
+      ambiente.shipmentId === shId ? nextList[0] : nextList.find((s) => s.shipmentId === ambiente.shipmentId) || nextList[0];
+
+    setShipmentsList(nextList);
+    setSelectedShipmentId(nextActive.shipmentId);
+    setAmbiente(nextActive);
+    setShowContainerPanel((nextActive.containers || []).length > 0);
+    setAutoFillBanner('');
+
+    try {
+      const updatedNotes = embedShipmentsInNotes(selectedPO.notes || '', nextList);
+      const { error } = await supabase
+        .from('purchase_orders')
+        .update({ notes: updatedNotes, updated_at: new Date().toISOString() })
+        .eq('id', selectedPO.id);
+      if (!error) {
+        setPurchaseOrders((prev) =>
+          prev.map((p) => (p.id === selectedPO.id ? { ...p, notes: updatedNotes } : p))
+        );
+        showToast(`${label} removed and saved.`);
+      }
+    } catch (err) {
+      showToast('Removed locally; error saving: ' + (err?.message || 'Error'));
+    }
+  };
+
   const setAmbField = (field, val) => {
+    if (validationErrors.length > 0) setValidationErrors([]);
     updateCurrentShipment((prev) => ({ ...prev, [field]: val }));
   };
 
@@ -362,6 +418,28 @@ export default function SupplierOrdersPage() {
 
   const handleSaveManufacturerSubmission = async () => {
     if (!selectedPO) return;
+    const missing = [];
+    if (!String(ambiente.invoiceNumber || '').trim()) {
+      missing.push('Commercial Invoice Number (No. Factura)');
+    }
+    if (!String(ambiente.invoiceDate || '').trim()) {
+      missing.push('Invoice Date');
+    }
+    if (!String(ambiente.incoterm || '').trim()) {
+      missing.push('INCOTERM');
+    }
+    if (!String(ambiente.incotermPort || '').trim()) {
+      missing.push('Port of Loading (POL)');
+    }
+    if (!(Number(ambiente.finalInvoiceTotalUsd) > 0)) {
+      missing.push('Final Commercial Invoice Value (USD)');
+    }
+    if (missing.length > 0) {
+      setValidationErrors(missing);
+      showToast(`Cannot save — complete required fields: ${missing.join(', ')}`);
+      return;
+    }
+    setValidationErrors([]);
     setSaving(true);
     try {
       const nextStage =
@@ -371,15 +449,41 @@ export default function SupplierOrdersPage() {
           ? 'in_production'
           : ambiente.stage || 'po_issued';
 
+      const fromCnt = extractSkuQtyMapFromContainers(
+        ambiente.containers || [],
+        selectedPO.items || [],
+        supplierSkuMappings
+      );
+      const syncedShippedMap =
+        fromCnt.totalMatchedQty > 0 && !ambiente.shippedQtyManualOverride
+          ? Object.fromEntries(
+              Object.entries(fromCnt.qtyByItemId).map(([k, v]) => [k, String(v)])
+            )
+          : ambiente.shippedQtyByItemId || {};
+
       const updatedAmb = {
         ...ambiente,
         stage: nextStage,
+        shippedQtyByItemId: syncedShippedMap,
         invoicePlaceOfIssue: ambiente.invoicePlaceOfIssue || supplierRecord?.address || '',
       };
-      const updatedList = (shipmentsList.length > 0 ? shipmentsList : [updatedAmb]).map((s) =>
-        s.shipmentId === updatedAmb.shipmentId ? updatedAmb : s
+      // Always read LIVE purchase_orders.notes from Supabase first so a stale Manufacturer tab
+      // can NEVER overwrite Admin/Foreign-Trade data (Op#, Ref AA, BL, Freight, Clearance Dates, or split tabs)!
+      const { data: livePoRow } = await supabase
+        .from('purchase_orders')
+        .select('notes')
+        .eq('id', selectedPO.id)
+        .maybeSingle();
+      const liveNotes = livePoRow?.notes ?? selectedPO.notes ?? '';
+      const liveDbShipments = extractShipmentsFromPO(
+        { ...selectedPO, notes: liveNotes },
+        supplierRecord
       );
-      const updatedNotes = embedShipmentsInNotes(selectedPO.notes || '', updatedList);
+      const mergedRes = mergeSupplierEditIntoDbShipments({
+        dbShipments: liveDbShipments,
+        supplierShipment: updatedAmb,
+      });
+      const updatedNotes = embedShipmentsInNotes(liveNotes, mergedRes.shipments);
 
       const { error } = await supabase
         .from('purchase_orders')
@@ -390,13 +494,15 @@ export default function SupplierOrdersPage() {
         .eq('id', selectedPO.id);
       if (error) throw error;
 
-      setAmbiente(updatedAmb);
-      setShipmentsList(updatedList);
+      latestAmbienteRef.current = mergedRes.activeShipment;
+      latestShipmentsRef.current = mergedRes.shipments;
+      setAmbiente(mergedRes.activeShipment);
+      setShipmentsList(mergedRes.shipments);
       setPurchaseOrders((prev) =>
         prev.map((p) => (p.id === selectedPO.id ? { ...p, notes: updatedNotes } : p))
       );
       showToast(
-        `Saved Shipment #${updatedAmb.shipmentIndex || 1}! Commercial Invoice, Packing List & Containers synced with Foreign Trade.`
+        `Saved Shipment #${mergedRes.activeShipment.shipmentIndex || 1}! Commercial Invoice, Packing List & Containers synced safely with Foreign Trade.`
       );
     } catch (err) {
       showToast('Error saving data: ' + (err?.message || 'Error'));
@@ -441,9 +547,17 @@ export default function SupplierOrdersPage() {
         receptionId = newRec.id;
       }
 
-      // Overwrite/replace previous versions for single-document slots (PI, Invoice, Packing List) to prevent duplicates
+      // Overwrite/replace previous versions ONLY within the active shipment (never touch other partial shipments!)
+      const activeAmb = latestAmbienteRef.current || ambiente;
+      const activeShId = activeAmb?.shipmentId || selectedShipmentId || 'emb-1';
+      const isFirstSh = (activeAmb?.shipmentIndex || 1) === 1;
+      const currentShipmentDocs = filterDocsForShipment(
+        latestPoDocsRef.current || poDocs,
+        activeShId,
+        isFirstSh
+      );
       if (['pi_confirmation', 'invoice', 'packing_list'].includes(slotType)) {
-        const existingSlotDocs = poDocs.filter((d) => d.file_type === slotType);
+        const existingSlotDocs = currentShipmentDocs.filter((d) => d.file_type === slotType);
         if (existingSlotDocs.length > 0) {
           const oldPaths = existingSlotDocs.map((d) => d.storage_path).filter(Boolean);
           const oldIds = existingSlotDocs.map((d) => d.id).filter(Boolean);
@@ -457,7 +571,7 @@ export default function SupplierOrdersPage() {
       }
 
       const ext = file.name.split('.').pop();
-      const path = `${receptionId}/${slotType}_${Date.now()}.${ext}`;
+      const path = buildShipmentDocStoragePath(receptionId, activeShId, slotType, ext);
       const { error: upErr } = await supabase.storage
         .from('reception-docs')
         .upload(path, file, { contentType: file.type });
@@ -476,11 +590,14 @@ export default function SupplierOrdersPage() {
         .single();
       if (dbErr) throw dbErr;
 
-      setPoDocs((prev) =>
+      const replacedIds = new Set(
         ['pi_confirmation', 'invoice', 'packing_list'].includes(slotType)
-          ? [...prev.filter((d) => d.file_type !== slotType), docRow]
-          : [...prev, docRow]
+          ? currentShipmentDocs.filter((d) => d.file_type === slotType).map((d) => d.id)
+          : []
       );
+      const nextDocs = [...(latestPoDocsRef.current || poDocs).filter((d) => !replacedIds.has(d.id)), docRow];
+      latestPoDocsRef.current = nextDocs;
+      setPoDocs(nextDocs);
 
       // Smart Auto-Fill + immediate auto-save to Supabase
       if (['invoice', 'packing_list', 'pi_confirmation'].includes(slotType)) {
@@ -508,10 +625,25 @@ export default function SupplierOrdersPage() {
       stage: nextStage,
       invoicePlaceOfIssue: nextAmb.invoicePlaceOfIssue || supplierRecord?.address || '',
     };
-    const updatedList = (shipmentsList.length > 0 ? shipmentsList : [finalAmb]).map((s) =>
-      s.shipmentId === finalAmb.shipmentId ? finalAmb : s
+    // Always fetch LIVE notes from Supabase first and merge ONLY Manufacturer fields so Admin data is NEVER wiped!
+    const { data: livePoRow } = await supabase
+      .from('purchase_orders')
+      .select('notes')
+      .eq('id', selectedPO.id)
+      .maybeSingle();
+    const liveNotes = livePoRow?.notes ?? selectedPO.notes ?? '';
+    const liveDbShipments = extractShipmentsFromPO(
+      { ...selectedPO, notes: liveNotes },
+      supplierRecord
     );
-    const updatedNotes = embedShipmentsInNotes(selectedPO.notes || '', updatedList);
+    const mergedRes = mergeSupplierEditIntoDbShipments({
+      dbShipments: liveDbShipments,
+      supplierShipment: finalAmb,
+    });
+    const updatedNotes = embedShipmentsInNotes(liveNotes, mergedRes.shipments);
+    // Update refs synchronously so subsequent files in a Bulk Upload ALWAYS merge on top of this update!
+    latestAmbienteRef.current = mergedRes.activeShipment;
+    latestShipmentsRef.current = mergedRes.shipments;
     const { error } = await supabase
       .from('purchase_orders')
       .update({
@@ -520,8 +652,8 @@ export default function SupplierOrdersPage() {
       })
       .eq('id', selectedPO.id);
     if (!error) {
-      setAmbiente(finalAmb);
-      setShipmentsList(updatedList);
+      setAmbiente(mergedRes.activeShipment);
+      setShipmentsList(mergedRes.shipments);
       setPurchaseOrders((prev) =>
         prev.map((p) => (p.id === selectedPO.id ? { ...p, notes: updatedNotes } : p))
       );
@@ -558,24 +690,36 @@ export default function SupplierOrdersPage() {
       const fields = parsed?.fields;
       if (fields && typeof fields === 'object') {
         const filledLabels = [];
-        const nextAmb = { ...ambiente };
-        if (fields.invoiceNumber && (!nextAmb.invoiceNumber || slotType === 'invoice')) {
+        // Always read from latestAmbienteRef so bulk uploads accumulate cleanly instead of overwriting prior files!
+        const nextAmb = { ...(latestAmbienteRef.current || ambiente) };
+        const isCommercialInvoice = slotType === 'invoice';
+        const isPackingList = slotType === 'packing_list';
+        const isProforma = slotType === 'pi_confirmation';
+
+        // Commercial Invoice is authoritative for Invoice #, Date, Total USD & Incoterm.
+        // Packing List only fills those if currently empty; Proforma Invoice (PI) never overwrites Commercial Invoice fields.
+        if (fields.invoiceNumber && !isProforma && (isCommercialInvoice || !nextAmb.invoiceNumber)) {
           nextAmb.invoiceNumber = fields.invoiceNumber;
           filledLabels.push(`Invoice # ${fields.invoiceNumber}`);
         }
-        if (fields.invoiceDateIso) {
+        if (fields.invoiceDateIso && !isProforma && (isCommercialInvoice || !nextAmb.invoiceDate)) {
           nextAmb.invoiceDate = fields.invoiceDateIso;
           filledLabels.push(`Date ${fields.invoiceDateIso}`);
         }
-        if (fields.incoterm) {
+        if (fields.incoterm && (isCommercialInvoice || !nextAmb.incoterm)) {
           nextAmb.incoterm = fields.incoterm;
           filledLabels.push(`INCOTERM ${fields.incoterm}`);
         }
-        if (fields.portOfLoading) {
+        if (fields.portOfLoading && (isCommercialInvoice || !nextAmb.incotermPort)) {
           nextAmb.incotermPort = fields.portOfLoading;
           filledLabels.push(`Port ${fields.portOfLoading}`);
         }
-        if (fields.finalInvoiceTotalUsd && Number(fields.finalInvoiceTotalUsd) > 0) {
+        if (
+          fields.finalInvoiceTotalUsd &&
+          Number(fields.finalInvoiceTotalUsd) > 0 &&
+          !isProforma &&
+          (isCommercialInvoice || !Number(nextAmb.finalInvoiceTotalUsd))
+        ) {
           nextAmb.finalInvoiceTotalUsd = String(fields.finalInvoiceTotalUsd);
           filledLabels.push(
             `Total USD $${Number(fields.finalInvoiceTotalUsd).toLocaleString('en-US', {
@@ -586,15 +730,33 @@ export default function SupplierOrdersPage() {
         if (fields.blNumber && !nextAmb.blNumber) {
           nextAmb.blNumber = fields.blNumber;
         }
-        if (Array.isArray(fields.containers) && fields.containers.length > 0) {
+        // Packing List is authoritative for Containers; Commercial Invoice only fills containers if empty
+        if (
+          Array.isArray(fields.containers) &&
+          fields.containers.length > 0 &&
+          (isPackingList || !(nextAmb.containers || []).length)
+        ) {
           nextAmb.containers = fields.containers;
+          const cntSkuMap = extractSkuQtyMapFromContainers(
+            fields.containers,
+            selectedPO?.items || [],
+            supplierSkuMappings
+          );
+          if (cntSkuMap.totalMatchedQty > 0) {
+            nextAmb.shippedQtyByItemId = Object.fromEntries(
+              Object.entries(cntSkuMap.qtyByItemId).map(([k, v]) => [k, String(v)])
+            );
+            nextAmb.shippedQtyManualOverride = false;
+          }
           filledLabels.push(`${fields.containers.length} container(s)`);
           setShowContainerPanel(true);
         }
         if (filledLabels.length > 0) {
           await persistShipmentImmediately(nextAmb);
-          setAutoFillBanner(
-            `Auto-filled & saved from ${fileObj.name}: ${filledLabels.join(' · ')}`
+          setAutoFillBanner((prev) =>
+            prev
+              ? `${prev} | ${fileObj.name}: ${filledLabels.join(' · ')}`
+              : `Auto-filled & saved from ${fileObj.name}: ${filledLabels.join(' · ')}`
           );
         }
       }
@@ -640,12 +802,26 @@ export default function SupplierOrdersPage() {
   const handleBulkUploadDocs = async (files) => {
     const fileArr = Array.from(files || []).filter(Boolean);
     if (fileArr.length === 0 || !selectedPO) return;
-    for (const f of fileArr) {
-      const targetSlot = classifyShippingDocumentSlot(f.name, 'manufacturer');
-      await handleUploadDoc(f, targetSlot);
+    setAutoFillBanner('');
+    // Process Commercial Invoice FIRST, then Packing List, then PI/other so authoritative fields always win cleanly
+    const slotPriority = {
+      invoice: 1,
+      packing_list: 2,
+      pi_confirmation: 3,
+      certificate: 4,
+    };
+    const sorted = fileArr
+      .map((file) => ({
+        file,
+        slot: classifyShippingDocumentSlot(file.name, 'manufacturer'),
+      }))
+      .sort((a, b) => (slotPriority[a.slot] || 9) - (slotPriority[b.slot] || 9));
+
+    for (const { file, slot } of sorted) {
+      await handleUploadDoc(file, slot);
     }
-    if (fileArr.length > 1) {
-      showToast(`Uploaded & auto-classified ${fileArr.length} files!`);
+    if (sorted.length > 1) {
+      showToast(`Uploaded & auto-classified ${sorted.length} files!`);
     }
   };
 
@@ -667,9 +843,22 @@ export default function SupplierOrdersPage() {
       showToast('No valid container numbers detected (e.g. WHSU8155936). Copy rows from Excel and paste here.');
       return;
     }
+    const cntSkuMap = extractSkuQtyMapFromContainers(
+      parsed,
+      selectedPO?.items || [],
+      supplierSkuMappings
+    );
     const nextAmb = {
       ...ambiente,
       containers: parsed,
+      ...(cntSkuMap.totalMatchedQty > 0
+        ? {
+            shippedQtyByItemId: Object.fromEntries(
+              Object.entries(cntSkuMap.qtyByItemId).map(([k, v]) => [k, String(v)])
+            ),
+            shippedQtyManualOverride: false,
+          }
+        : {}),
     };
     setExcelPasteText('');
     setShowContainerPanel(true);
@@ -688,7 +877,11 @@ export default function SupplierOrdersPage() {
 
   // INTERNATIONAL MANUFACTURER PORTAL (BILINGUAL EN / ES)
   if (supplierRecord && supplierRecord.type === 'manufacturer') {
-    const items = selectedPO?.items || [];
+    const items = augmentPoItemsWithContainerExtras({
+      poItems: selectedPO?.items || [],
+      shipments: shipmentsList,
+      supplierSkuMappings,
+    });
     const totalPoUsd = items.reduce(
       (s, i) => s + (Number(i.quantity) || 0) * (Number(i.unit_price_usd) || 0),
       0
@@ -911,7 +1104,13 @@ export default function SupplierOrdersPage() {
                 <div className="space-y-4 pt-3 border-t border-slate-200">
                   {/* Partial Shipments Bar (1 PO -> N Shipments) + PO Remaining Balance */}
                   {(() => {
-                    const poFulfillment = computePoFulfillmentSummary(items, shipmentsList);
+                    const poFulfillment = computePoFulfillmentSummary(
+                      items,
+                      shipmentsList,
+                      supplierSkuMappings
+                    );
+                    const hasVariance =
+                      poFulfillment.netDiff !== 0 || poFulfillment.varianceItems.length > 0;
                     return (
                       <div className="p-3 rounded-xl bg-violet-50/70 border border-violet-200 flex flex-wrap items-center justify-between gap-2">
                         <div className="flex flex-wrap items-center gap-1.5">
@@ -921,19 +1120,36 @@ export default function SupplierOrdersPage() {
                           {shipmentsList.map((sh) => {
                             const isActive = sh.shipmentId === ambiente.shipmentId;
                             return (
-                              <button
-                                key={sh.shipmentId}
-                                type="button"
-                                onClick={() => handleSelectShipment(sh.shipmentId)}
-                                className={`px-3 py-1.5 rounded-lg text-xs font-extrabold border cursor-pointer transition-all ${
-                                  isActive
-                                    ? 'bg-violet-700 text-white border-violet-700 shadow-xs'
-                                    : 'bg-white text-violet-950 border-violet-200 hover:bg-violet-100'
-                                }`}
-                              >
-                                Shipment #{sh.shipmentIndex} ·{' '}
-                                {sh.invoiceNumber || 'Pending Invoice'} ({(sh.containers || []).length} CNT)
-                              </button>
+                              <div key={sh.shipmentId} className="inline-flex items-center">
+                                <button
+                                  type="button"
+                                  onClick={() => handleSelectShipment(sh.shipmentId)}
+                                  className={`px-3 py-1.5 text-xs font-extrabold border cursor-pointer transition-all ${
+                                    shipmentsList.length > 1 ? 'rounded-l-lg border-r-0' : 'rounded-lg'
+                                  } ${
+                                    isActive
+                                      ? 'bg-violet-700 text-white border-violet-700 shadow-xs'
+                                      : 'bg-white text-violet-950 border-violet-200 hover:bg-violet-100'
+                                  }`}
+                                >
+                                  Shipment #{sh.shipmentIndex} ·{' '}
+                                  {sh.invoiceNumber || 'Pending Invoice'} ({(sh.containers || []).length} CNT)
+                                </button>
+                                {shipmentsList.length > 1 && (
+                                  <button
+                                    type="button"
+                                    onClick={() => handleRemovePartialShipment(sh.shipmentId)}
+                                    title={`Delete Shipment #${sh.shipmentIndex}`}
+                                    className={`px-2 py-1.5 rounded-r-lg text-xs font-black border cursor-pointer transition-all ${
+                                      isActive
+                                        ? 'bg-violet-800 hover:bg-rose-600 text-white border-violet-700'
+                                        : 'bg-white hover:bg-rose-50 text-slate-400 hover:text-rose-600 border-violet-200'
+                                    }`}
+                                  >
+                                    ×
+                                  </button>
+                                )}
+                              </div>
                             );
                           })}
                           <button
@@ -946,18 +1162,48 @@ export default function SupplierOrdersPage() {
                           </button>
                         </div>
 
-                        <div className="text-[11px] font-mono font-bold text-violet-900">
-                          PO Balance: Ordered {poFulfillment.totalOrdered.toLocaleString('en-US')} ·
-                          Allocated {poFulfillment.totalShipped.toLocaleString('en-US')} · Remaining{' '}
-                          <span
-                            className={
-                              poFulfillment.totalRemaining > 0
-                                ? 'text-amber-700 font-black'
-                                : 'text-emerald-700 font-black'
-                            }
-                          >
-                            {poFulfillment.totalRemaining.toLocaleString('en-US')} PZA
+                        <div className="text-[11px] font-mono font-bold text-violet-900 flex flex-wrap items-center gap-1.5">
+                          <span>
+                            PO Balance: Ordered {poFulfillment.totalOrdered.toLocaleString('en-US')} ·
+                            Shipped {poFulfillment.totalShipped.toLocaleString('en-US')} ·
                           </span>
+                          {poFulfillment.totalShipped === 0 ? (
+                            <span className="text-slate-600 font-black">
+                              Pending {poFulfillment.totalOrdered.toLocaleString('en-US')} PZA
+                            </span>
+                          ) : !hasVariance ? (
+                            <span className="text-emerald-700 font-black">✓ Exact (0 diff)</span>
+                          ) : (
+                            <>
+                              <span
+                                className={
+                                  poFulfillment.netDiff < 0
+                                    ? 'text-amber-700 font-black'
+                                    : poFulfillment.netDiff > 0
+                                    ? 'text-blue-700 font-black'
+                                    : 'text-amber-700 font-black'
+                                }
+                              >
+                                Diff {poFulfillment.netDiff > 0 ? '+' : ''}
+                                {poFulfillment.netDiff.toLocaleString('en-US')} PZA
+                              </span>
+                              {poFulfillment.varianceItems.length > 0 && (
+                                <span
+                                  className="px-1.5 py-0.5 rounded bg-amber-100/90 border border-amber-300 text-amber-900 text-[10px] font-extrabold"
+                                  title={poFulfillment.varianceItems
+                                    .map(
+                                      (v) =>
+                                        `${v.sku}: Ordered ${v.ordered}, Shipped ${v.shipped} (${v.diff > 0 ? '+' : ''}${v.diff})`
+                                    )
+                                    .join(' | ')}
+                                >
+                                  {poFulfillment.varianceItems
+                                    .map((v) => `${v.sku} ${v.diff > 0 ? '+' : ''}${v.diff}`)
+                                    .join(' · ')}
+                                </span>
+                              )}
+                            </>
+                          )}
                         </div>
                       </div>
                     );
@@ -1071,7 +1317,12 @@ export default function SupplierOrdersPage() {
                           label: '4. Certificate of Origin / Quality / Other (Optional)',
                         },
                       ].map((slot) => {
-                        const docsForSlot = poDocs.filter((d) => d.file_type === slot.type);
+                        const shipmentScopedDocs = filterDocsForShipment(
+                          poDocs,
+                          ambiente?.shipmentId || selectedShipmentId || 'emb-1',
+                          (ambiente?.shipmentIndex || 1) === 1
+                        );
+                        const docsForSlot = shipmentScopedDocs.filter((d) => d.file_type === slot.type);
                         return (
                           <div
                             key={slot.type}
@@ -1169,7 +1420,11 @@ export default function SupplierOrdersPage() {
                             placeholder="Auto-filled on upload"
                             value={ambiente.invoiceNumber || ''}
                             onChange={(e) => setAmbField('invoiceNumber', e.target.value)}
-                            className="w-full px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white font-mono font-bold text-xs"
+                            className={`w-full px-2.5 py-1.5 rounded-lg border font-mono font-bold text-xs ${
+                              validationErrors.includes('Commercial Invoice Number (No. Factura)')
+                                ? 'border-rose-500 bg-rose-50/50'
+                                : 'border-slate-300 bg-white'
+                            }`}
                           />
                         </div>
                         <div>
@@ -1180,7 +1435,11 @@ export default function SupplierOrdersPage() {
                             type="date"
                             value={toIsoDateInput(ambiente.invoiceDate)}
                             onChange={(e) => setAmbField('invoiceDate', e.target.value)}
-                            className="w-full px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white font-mono font-bold text-xs"
+                            className={`w-full px-2.5 py-1.5 rounded-lg border font-mono font-bold text-xs ${
+                              validationErrors.includes('Invoice Date')
+                                ? 'border-rose-500 bg-rose-50/50'
+                                : 'border-slate-300 bg-white'
+                            }`}
                           />
                         </div>
                         <div>
@@ -1188,10 +1447,15 @@ export default function SupplierOrdersPage() {
                             3. INCOTERM *
                           </label>
                           <select
-                            value={ambiente.incoterm || 'FOB'}
+                            value={ambiente.incoterm || ''}
                             onChange={(e) => setAmbField('incoterm', e.target.value)}
-                            className="w-full px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white font-mono font-bold text-xs"
+                            className={`w-full px-2.5 py-1.5 rounded-lg border font-mono font-bold text-xs ${
+                              validationErrors.includes('INCOTERM')
+                                ? 'border-rose-500 bg-rose-50/50'
+                                : 'border-slate-300 bg-white'
+                            }`}
                           >
+                            <option value="">-- Select INCOTERM --</option>
                             <option value="FOB">FOB</option>
                             <option value="EXW">EXW</option>
                             <option value="CIF">CIF</option>
@@ -1204,10 +1468,17 @@ export default function SupplierOrdersPage() {
                           </label>
                           {supplierPorts.length > 0 ? (
                             <select
-                              value={ambiente.incotermPort || supplierPorts[0] || ''}
+                              value={ambiente.incotermPort || ''}
                               onChange={(e) => setAmbField('incotermPort', e.target.value)}
-                              className="w-full px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white font-bold text-xs"
+                              className={`w-full px-2.5 py-1.5 rounded-lg border font-bold text-xs ${
+                                validationErrors.includes('Port of Loading (POL)')
+                                  ? 'border-rose-500 bg-rose-50/50 text-rose-900'
+                                  : !ambiente.incotermPort
+                                  ? 'border-amber-400 bg-amber-50/40 text-amber-900'
+                                  : 'border-slate-300 bg-white text-slate-900'
+                              }`}
                             >
+                              <option value="">-- Select Port of Loading (Required) --</option>
                               {!supplierPorts.includes(ambiente.incotermPort) &&
                                 ambiente.incotermPort && (
                                   <option value={ambiente.incotermPort}>
@@ -1223,10 +1494,16 @@ export default function SupplierOrdersPage() {
                           ) : (
                             <input
                               type="text"
-                              placeholder="Select or enter loading port"
+                              placeholder="Select or enter loading port (Required)"
                               value={ambiente.incotermPort || ''}
                               onChange={(e) => setAmbField('incotermPort', e.target.value)}
-                              className="w-full px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white text-xs"
+                              className={`w-full px-2.5 py-1.5 rounded-lg border text-xs ${
+                                validationErrors.includes('Port of Loading (POL)')
+                                  ? 'border-rose-500 bg-rose-50/50'
+                                  : !ambiente.incotermPort
+                                  ? 'border-amber-400 bg-amber-50/40'
+                                  : 'border-slate-300 bg-white'
+                              }`}
                             />
                           )}
                         </div>
@@ -1261,7 +1538,7 @@ export default function SupplierOrdersPage() {
 
                         <div>
                           <label className="block text-[10px] font-bold text-slate-600 flex items-center justify-between gap-1">
-                            <span>Final Commercial Invoice Value (USD)</span>
+                            <span>Final Commercial Invoice Value (USD) *</span>
                             {Number(ambiente.finalInvoiceTotalUsd) > 0 &&
                               Math.abs(Number(ambiente.finalInvoiceTotalUsd) - totalPoUsd) >= 0.01 && (
                                 <span className="text-[9px] font-black px-1.5 py-0.2 rounded bg-amber-100 text-amber-800 border border-amber-300">
@@ -1285,7 +1562,11 @@ export default function SupplierOrdersPage() {
                                 : ''
                             }
                             onChange={(e) => setAmbField('finalInvoiceTotalUsd', e.target.value)}
-                            className="w-full px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white font-mono font-black text-xs text-slate-900"
+                            className={`w-full px-2.5 py-1.5 rounded-lg border font-mono font-black text-xs text-slate-900 ${
+                              validationErrors.includes('Final Commercial Invoice Value (USD)')
+                                ? 'border-rose-500 bg-rose-50/50'
+                                : 'border-slate-300 bg-white'
+                            }`}
                           />
                         </div>
 
@@ -1500,78 +1781,122 @@ export default function SupplierOrdersPage() {
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-slate-100 font-mono">
-                        {items.map((it) => {
-                          const mapRow = supplierSkuMappings.find(
-                            (m) => m.product_id === it.product_id
+                        {(() => {
+                          const resolvedShipmentQtys = getShipmentItemQtyMap(
+                            items,
+                            ambiente,
+                            supplierSkuMappings
                           );
-                          const shippedMap = ambiente.shippedQtyByItemId || {};
-                          const hasCustomQty =
-                            shippedMap[it.id] !== undefined && shippedMap[it.id] !== '';
-                          const effectiveQty = hasCustomQty
-                            ? Number(shippedMap[it.id]) || 0
-                            : Number(it.quantity) || 0;
-                          const rowDiff = effectiveQty - (Number(it.quantity) || 0);
+                          return items.map((it) => {
+                            const mapRow = supplierSkuMappings.find(
+                              (m) => m.product_id === it.product_id
+                            );
+                            const shippedMap = ambiente.shippedQtyByItemId || {};
+                            const hasResolved = Boolean(resolvedShipmentQtys.map);
+                            const effectiveQty = hasResolved
+                              ? Number(resolvedShipmentQtys.map[it.id] || 0)
+                              : Number(it.quantity) || 0;
+                            const inputValue = hasResolved ? String(effectiveQty) : '';
+                            const rowDiff = effectiveQty - (Number(it.quantity) || 0);
 
-                          return (
-                            <tr key={it.id}>
-                              <td className="py-2 px-3 font-black text-violet-800">
-                                {mapRow?.supplier_sku || '—'}
-                              </td>
-                              <td className="py-2 px-3 font-bold text-[#6a9a04]">
-                                {it.products?.sku || '—'}
-                              </td>
-                              <td className="py-2 px-3 font-sans font-semibold text-slate-800">
-                                {it.products?.name || '—'}
-                              </td>
-                              <td className="py-2 px-3 text-right text-slate-600">
-                                {Number(it.quantity || 0).toLocaleString('en-US')} PZA
-                              </td>
-                              <td className="py-2 px-3 text-right">
-                                <input
-                                  type="number"
-                                  placeholder={String(it.quantity || 0)}
-                                  value={hasCustomQty ? shippedMap[it.id] : ''}
-                                  onChange={(e) => {
-                                    const rawVal = e.target.value;
-                                    const nextMap = { ...shippedMap, [it.id]: rawVal };
-                                    const nextTotal = items.reduce((sum, row) => {
-                                      const q =
-                                        nextMap[row.id] !== undefined && nextMap[row.id] !== ''
-                                          ? Number(nextMap[row.id]) || 0
-                                          : Number(row.quantity) || 0;
-                                      return sum + q * (Number(row.unit_price_usd) || 0);
-                                    }, 0);
-                                    updateCurrentShipment((prev) => ({
-                                      ...prev,
-                                      shippedQtyByItemId: nextMap,
-                                      finalInvoiceTotalUsd: nextTotal.toFixed(2),
-                                    }));
-                                  }}
-                                  className={`w-24 px-2 py-1 text-right rounded border font-mono font-bold text-xs ${
-                                    rowDiff !== 0
-                                      ? 'border-amber-400 bg-amber-50 text-amber-900'
-                                      : 'border-slate-300 bg-white text-slate-900'
-                                  }`}
-                                />
-                              </td>
-                              <td className="py-2 px-3 text-right">
-                                ${Number(it.unit_price_usd || 0).toFixed(2)}
-                              </td>
-                              <td className="py-2 px-3 text-right font-black text-slate-900">
-                                $
-                                {(
-                                  effectiveQty * Number(it.unit_price_usd || 0)
-                                ).toLocaleString('en-US', {
-                                  minimumFractionDigits: 2,
-                                  maximumFractionDigits: 2,
-                                })}
-                              </td>
-                            </tr>
-                          );
-                        })}
+                            return (
+                              <tr
+                                key={it.id}
+                                className={
+                                  it.isExtraNotInPo
+                                    ? 'bg-amber-50/60'
+                                    : hasResolved && effectiveQty === 0
+                                    ? 'opacity-50'
+                                    : ''
+                                }
+                              >
+                                <td className="py-2 px-3 font-black text-violet-800">
+                                  {mapRow?.supplier_sku || it.supplier_sku || '—'}
+                                </td>
+                                <td className="py-2 px-3 font-bold text-[#6a9a04]">
+                                  {it.products?.sku || it.sku || '—'}
+                                </td>
+                                <td className="py-2 px-3 font-sans font-semibold text-slate-800">
+                                  <span>{it.products?.name || it.name || '—'}</span>
+                                  {it.isExtraNotInPo && (
+                                    <span className="ml-2 inline-flex items-center px-1.5 py-0.5 rounded bg-amber-100 border border-amber-300 text-amber-900 text-[9px] font-black uppercase">
+                                      + Extra (Not in PO)
+                                    </span>
+                                  )}
+                                </td>
+                                <td className="py-2 px-3 text-right text-slate-600">
+                                  {Number(it.quantity || 0).toLocaleString('en-US')} PZA
+                                </td>
+                                <td className="py-2 px-3 text-right">
+                                  <input
+                                    type="number"
+                                    placeholder={String(it.quantity || 0)}
+                                    value={inputValue}
+                                    onChange={(e) => {
+                                      const rawVal = e.target.value;
+                                      const baseMap = hasResolved
+                                        ? Object.fromEntries(
+                                            Object.entries(resolvedShipmentQtys.map).map(([k, v]) => [
+                                              k,
+                                              String(v),
+                                            ])
+                                          )
+                                        : { ...shippedMap };
+                                      const nextMap = { ...baseMap, [it.id]: rawVal };
+                                      const nextTotal = items.reduce((sum, row) => {
+                                        const q =
+                                          nextMap[row.id] !== undefined && nextMap[row.id] !== ''
+                                            ? Number(nextMap[row.id]) || 0
+                                            : Number(row.quantity) || 0;
+                                        return sum + q * (Number(row.unit_price_usd) || 0);
+                                      }, 0);
+                                      updateCurrentShipment((prev) => ({
+                                        ...prev,
+                                        shippedQtyByItemId: nextMap,
+                                        shippedQtyManualOverride: true,
+                                        finalInvoiceTotalUsd: nextTotal.toFixed(2),
+                                      }));
+                                    }}
+                                    className={`w-24 px-2 py-1 text-right rounded border font-mono font-bold text-xs ${
+                                      hasResolved && effectiveQty > 0 && rowDiff !== 0
+                                        ? 'border-amber-400 bg-amber-50 text-amber-900'
+                                        : 'border-slate-300 bg-white text-slate-900'
+                                    }`}
+                                  />
+                                </td>
+                                <td className="py-2 px-3 text-right">
+                                  ${Number(it.unit_price_usd || 0).toFixed(2)}
+                                </td>
+                                <td className="py-2 px-3 text-right font-black text-slate-900">
+                                  $
+                                  {(
+                                    effectiveQty * Number(it.unit_price_usd || 0)
+                                  ).toLocaleString('en-US', {
+                                    minimumFractionDigits: 2,
+                                    maximumFractionDigits: 2,
+                                  })}
+                                </td>
+                              </tr>
+                            );
+                          });
+                        })()}
                       </tbody>
                     </table>
                   </div>
+
+                  {validationErrors.length > 0 && (
+                    <div className="p-3 rounded-xl bg-rose-50 border border-rose-300 text-rose-900 text-xs font-bold flex items-start gap-2">
+                      <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+                      <div>
+                        <div className="font-black">
+                          Cannot save yet — all required fields in Section B must be completed:
+                        </div>
+                        <div className="text-[11px] font-medium mt-0.5">
+                          Missing: {validationErrors.join(' · ')}
+                        </div>
+                      </div>
+                    </div>
+                  )}
 
                   <div className="flex justify-end">
                     <button

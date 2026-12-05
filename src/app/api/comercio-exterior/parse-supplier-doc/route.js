@@ -38,29 +38,36 @@ function normalizeToIsoDate(val) {
       return `${m[3]}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
     }
   }
-  // Month name formats: e.g. "Oct 22, 2026" or "22 Oct 2026" or "October 22, 2026"
+  // Month name formats: e.g. "Oct 22, 2026", "22 Oct 2026", "10-Sep-26", "10/Sep/2026"
   const months = {
     JAN: '01', FEB: '02', MAR: '03', APR: '04', MAY: '05', JUN: '06',
     JUL: '07', AUG: '08', SEP: '09', OCT: '10', NOV: '11', DEC: '12',
     ENE: '01', ABR: '04', AGO: '08', DIC: '12',
   };
+  const expandYear = (y) => (String(y).length === 2 ? `20${y}` : String(y));
   m = s
     .toUpperCase()
     .match(
-      /\b(JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC|ENE|ABR|AGO|DIC)[A-Z]*\.?\s+(\d{1,2})(?:ST|ND|RD|TH)?,?\s+(20\d{2})\b/
+      /\b(JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC|ENE|ABR|AGO|DIC)[A-Z]*\.?[\s/.-]+(\d{1,2})(?:ST|ND|RD|TH)?,?[\s/.-]+(20\d{2}|\d{2})\b/
     );
   if (m && months[m[1]]) {
-    return `${m[3]}-${months[m[1]]}-${m[2].padStart(2, '0')}`;
+    return `${expandYear(m[3])}-${months[m[1]]}-${m[2].padStart(2, '0')}`;
   }
   m = s
     .toUpperCase()
     .match(
-      /\b(\d{1,2})(?:ST|ND|RD|TH)?\s+(JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC|ENE|ABR|AGO|DIC)[A-Z]*\.?,?\s+(20\d{2})\b/
+      /\b(\d{1,2})(?:ST|ND|RD|TH)?[\s/.-]+(JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC|ENE|ABR|AGO|DIC)[A-Z]*\.?,?[\s/.-]+(20\d{2}|\d{2})\b/
     );
   if (m && months[m[2]]) {
-    return `${m[3]}-${months[m[2]]}-${m[1].padStart(2, '0')}`;
+    return `${expandYear(m[3])}-${months[m[2]]}-${m[1].padStart(2, '0')}`;
   }
   return '';
+}
+
+function isContainerNumberLike(val = '') {
+  const s = String(val || '').trim().toUpperCase();
+  // ISO 6346 container numbers (e.g. HPCU5348463, WHSU6958796, HPFU5348463) are 4 letters + 7 digits
+  return /^[A-Z]{4}\d{7}$/.test(s);
 }
 
 // --- Full CIDFont / ToUnicode CMap + FlateDecode + Plain Text PDF Decoder ---
@@ -219,8 +226,14 @@ function matchSupplierPort(rawText = '', loadingPorts = []) {
 
 function extractInvoiceNumberFromFilename(fileName = '') {
   const base = String(fileName || '').replace(/\.[^.]+$/, '');
-  const m = base.match(/\b([A-Z]{2,4}[-_]?20?\d{2}[A-Z0-9-]{2,15})\b/i);
-  return m ? m[1].toUpperCase() : '';
+  const matches = base.match(/\b([A-Z]{2,4}[-_]?20?\d{2}[A-Z0-9-]{2,15})\b/gi) || [];
+  for (const cand of matches) {
+    const up = cand.toUpperCase();
+    if (!isContainerNumberLike(up) && !/^PO[-_]?\d/i.test(up)) {
+      return up;
+    }
+  }
+  return '';
 }
 
 function parseInvoiceAndContainersFromText(text = '', loadingPorts = [], poSkus = []) {
@@ -235,12 +248,11 @@ function parseInvoiceAndContainersFromText(text = '', loadingPorts = [], poSkus 
   };
   if (!text) return result;
 
-  // 1. Invoice Number
+  // 1. Invoice Number (never match Container No., Booking No., PO No., Seal No., or ISO container IDs!)
   const invPatterns = [
     /(?:COMMERCIAL\s+)?INVOICE\s*(?:NO\.?|NUMBER|#|:)\s*[:#]?\s*([A-Z0-9][A-Z0-9\-/_]{3,28})/i,
     /\bINV(?:OICE)?\.?\s*(?:NO\.?|#)\s*[:.]?\s*([A-Z0-9][A-Z0-9\-/_]{3,28})/i,
     /\b(?:PI|PROFORMA|CONTRACT|FACTURA)\s*(?:NO\.?|#|:)\s*[:#]?\s*([A-Z0-9][A-Z0-9\-/_]{3,28})/i,
-    /\bNO\.?\s*[:.]\s*([A-Z]{1,4}[-]?[A-Z0-9]{4,20})\b/i,
   ];
   for (const rx of invPatterns) {
     const m = text.match(rx);
@@ -248,6 +260,7 @@ function parseInvoiceAndContainersFromText(text = '', loadingPorts = [], poSkus 
       m &&
       m[1] &&
       !/^(DATE|NO|NUMBER|VALUE|TOTAL|USD|FOB|CIF|CHINA|PACKING|LIST)$/i.test(m[1]) &&
+      !isContainerNumberLike(m[1]) &&
       /\d/.test(m[1])
     ) {
       result.invoiceNumber = m[1].trim().toUpperCase();
@@ -611,8 +624,8 @@ export async function POST(request) {
         : [
             'Extract commercial shipping fields from this international export document (Commercial Invoice, Proforma Invoice, or Packing List) and return ONLY valid JSON with no markdown fences:',
             '{"invoiceNumber":"","invoiceDateIso":"YYYY-MM-DD","incoterm":"FOB|EXW|CIF|CFR|DDP or empty","portOfLoading":"","finalInvoiceTotalUsd":"","blNumber":"","containers":[{"containerNumber":"","sealNumber":"","type":"40HQ","packages":"","grossWeightKg":"","skuBreakdownText":""}]}',
-            'Rules: invoiceDateIso MUST be YYYY-MM-DD. finalInvoiceTotalUsd MUST be a plain number like "36354.00" with no $ or commas. containerNumber MUST be ISO 11-char code like WHSU8155936.',
-            loadingPorts.length ? `Preferred Port of Loading values: ${loadingPorts.join(', ')}` : '',
+            'Rules: invoiceDateIso MUST be YYYY-MM-DD. finalInvoiceTotalUsd MUST be a plain number like "36354.00" with no $ or commas. containerNumber MUST be ISO 11-char code like WHSU8155936. portOfLoading: ONLY fill if the EXACT port/terminal name (e.g. Shekou, Yantian, Ningbo, Shanghai) is explicitly written on the document; if it only says a generic city like "Shenzhen" or is missing, return "" so the user selects it manually.',
+            loadingPorts.length ? `Valid specific Port of Loading values (ONLY return one if explicitly named on the document — NEVER guess): ${loadingPorts.join(', ')}` : '',
             poSkus.length ? `Known SKUs (internal or supplier): ${poSkus.join(', ')}` : '',
             !isPdf && extracted.extractedTextPreview
               ? `DOCUMENT TEXT:\n${extracted.extractedTextPreview}`
@@ -714,10 +727,22 @@ export async function POST(request) {
       }
     }
 
-    // Last-resort filename hint for Invoice Number if still blank
+    // Never allow a container number (e.g. HPCU5348463 / HPFU5348463) or B/L number to leak into invoiceNumber
+    if (
+      extracted.invoiceNumber &&
+      (isContainerNumberLike(extracted.invoiceNumber) ||
+        (extracted.blNumber && extracted.invoiceNumber === extracted.blNumber) ||
+        (extracted.containers || []).some(
+          (c) => String(c.containerNumber || '').toUpperCase() === extracted.invoiceNumber
+        ))
+    ) {
+      extracted.invoiceNumber = '';
+    }
+
+    // Last-resort filename hint for Invoice Number if still blank (strictly for Commercial Invoice / PI, never Packing List)
     if (!extracted.invoiceNumber && (docType === 'invoice' || docType === 'pi_confirmation')) {
       const fromName = extractInvoiceNumberFromFilename(rawFileName);
-      if (fromName) extracted.invoiceNumber = fromName;
+      if (fromName && !isContainerNumberLike(fromName)) extracted.invoiceNumber = fromName;
     }
 
     const { extractedTextPreview, ...cleanFields } = extracted;

@@ -18,6 +18,7 @@ import {
   RefreshCw,
 } from 'lucide-react';
 import { getDefaultImporterProfile } from '@/lib/comercio-exterior/operation-ambiente.mjs';
+import { DEFAULT_TERMINAL_TARIFFS } from '@/lib/comercio-exterior/customs-clearance.mjs';
 import {
   extractInlandRoutesFromNotes,
   computeInlandFiscalSummary,
@@ -32,7 +33,7 @@ export default function ImporterProfileSettingsView({
   const [draft, setDraft] = useState(() => getDefaultImporterProfile(importerProfile || {}));
   const [newBrand, setNewBrand] = useState('');
   const [newOffice, setNewOffice] = useState({ code: '', label: '', titular: '', cargo: '' });
-  const [newBroker, setNewBroker] = useState({ patent: '', name: '', agency: '' });
+  const [newBroker, setNewBroker] = useState({ patent: '', name: '', agency: '', emails: '', ccEmails: '' });
   const [savedBanner, setSavedBanner] = useState(false);
 
   useEffect(() => {
@@ -130,10 +131,12 @@ export default function ImporterProfileSettingsView({
           patent: newBroker.patent.trim(),
           name: newBroker.name.trim().toUpperCase(),
           agency: newBroker.agency.trim(),
+          emails: newBroker.emails.trim(),
+          ccEmails: newBroker.ccEmails.trim(),
         },
       ],
     }));
-    setNewBroker({ patent: '', name: '', agency: '' });
+    setNewBroker({ patent: '', name: '', agency: '', emails: '', ccEmails: '' });
   };
 
   const handleSave = () => {
@@ -626,29 +629,61 @@ export default function ImporterProfileSettingsView({
             {(draft.customsBrokers || []).map((b, idx) => (
               <div
                 key={`${b.patent}-${idx}`}
-                className="p-2.5 rounded-xl bg-slate-50 border border-slate-200 flex items-center justify-between gap-2 text-xs"
+                className="p-2.5 rounded-xl bg-slate-50 border border-slate-200 space-y-2 text-xs"
               >
-                <div>
-                  <div className="font-bold text-slate-900">
-                    A.A. {b.name}{' '}
-                    <span className="font-mono text-amber-800">· Patente {b.patent}</span>
+                <div className="flex items-center justify-between gap-2">
+                  <div>
+                    <div className="font-bold text-slate-900">
+                      A.A. {b.name}{' '}
+                      <span className="font-mono text-amber-800">· Patente {b.patent}</span>
+                    </div>
+                    {b.agency && <div className="text-[11px] text-slate-500">{b.agency}</div>}
                   </div>
-                  {b.agency && <div className="text-[11px] text-slate-500">{b.agency}</div>}
+                  {(draft.customsBrokers || []).length > 1 && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setDraft((d) => ({
+                          ...d,
+                          customsBrokers: (d.customsBrokers || []).filter((_, i) => i !== idx),
+                        }))
+                      }
+                      className="text-slate-400 hover:text-rose-600 bg-transparent border-none cursor-pointer"
+                    >
+                      <Trash2 className="w-4 h-4" />
+                    </button>
+                  )}
                 </div>
-                {(draft.customsBrokers || []).length > 1 && (
-                  <button
-                    type="button"
-                    onClick={() =>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                  <input
+                    type="text"
+                    placeholder="Correos Para (ej. ejecutivo@agencia.com, trafico@...)"
+                    value={b.emails || ''}
+                    onChange={(e) =>
                       setDraft((d) => ({
                         ...d,
-                        customsBrokers: (d.customsBrokers || []).filter((_, i) => i !== idx),
+                        customsBrokers: (d.customsBrokers || []).map((item, i) =>
+                          i === idx ? { ...item, emails: e.target.value } : item
+                        ),
                       }))
                     }
-                    className="text-slate-400 hover:text-rose-600 bg-transparent border-none cursor-pointer"
-                  >
-                    <Trash2 className="w-4 h-4" />
-                  </button>
-                )}
+                    className="px-2 py-1 rounded-lg border border-slate-200 bg-white text-[11px] text-slate-700"
+                  />
+                  <input
+                    type="text"
+                    placeholder="Correos CC (opcional, separados por coma)"
+                    value={b.ccEmails || ''}
+                    onChange={(e) =>
+                      setDraft((d) => ({
+                        ...d,
+                        customsBrokers: (d.customsBrokers || []).map((item, i) =>
+                          i === idx ? { ...item, ccEmails: e.target.value } : item
+                        ),
+                      }))
+                    }
+                    className="px-2 py-1 rounded-lg border border-slate-200 bg-white text-[11px] text-slate-700"
+                  />
+                </div>
               </div>
             ))}
           </div>
@@ -656,24 +691,38 @@ export default function ImporterProfileSettingsView({
           <div className="grid grid-cols-2 gap-2 pt-2 border-t border-slate-100 text-xs">
             <input
               type="text"
-              placeholder="No. Patente (ej. 3772)"
+              placeholder="No. Patente (ej. 3441)"
               value={newBroker.patent}
               onChange={(e) => setNewBroker((f) => ({ ...f, patent: e.target.value }))}
               className="px-2.5 py-1.5 rounded-lg border border-slate-300 font-mono text-xs"
             />
             <input
               type="text"
-              placeholder="Agencia / Puerto (opcional)"
+              placeholder="Agencia / Puerto (ej. Altamira)"
               value={newBroker.agency}
               onChange={(e) => setNewBroker((f) => ({ ...f, agency: e.target.value }))}
               className="px-2.5 py-1.5 rounded-lg border border-slate-300 text-xs"
             />
             <input
               type="text"
-              placeholder="Nombre Agente Aduanal (ej. MARIO H. VENEGAS CUBERO)"
+              placeholder="Nombre Agente Aduanal (ej. CARLOS ALBERTO GARCIA GONZALEZ)"
               value={newBroker.name}
               onChange={(e) => setNewBroker((f) => ({ ...f, name: e.target.value }))}
               className="col-span-2 px-2.5 py-1.5 rounded-lg border border-slate-300 text-xs"
+            />
+            <input
+              type="text"
+              placeholder="Correos Para (ejecutivos AA, separados por coma)"
+              value={newBroker.emails}
+              onChange={(e) => setNewBroker((f) => ({ ...f, emails: e.target.value }))}
+              className="px-2.5 py-1.5 rounded-lg border border-slate-300 text-xs"
+            />
+            <input
+              type="text"
+              placeholder="Correos CC (opcional)"
+              value={newBroker.ccEmails}
+              onChange={(e) => setNewBroker((f) => ({ ...f, ccEmails: e.target.value }))}
+              className="px-2.5 py-1.5 rounded-lg border border-slate-300 text-xs"
             />
             <button
               type="button"
@@ -700,38 +749,58 @@ export default function ImporterProfileSettingsView({
               100% editable para actualizar en segundos al cambiar de tarifas 2026 → 2027. Las tarifas se expresan antes de IVA (16%) por contenedor.
             </p>
           </div>
-          <button
-            type="button"
-            onClick={() =>
-              setDraft((d) => ({
-                ...d,
-                terminalTariffs: [
-                  ...(d.terminalTariffs || []),
-                  {
-                    id: `term_${Date.now()}`,
-                    name: 'Nueva Terminal',
-                    portCode: '160',
-                    portLabel: 'Manzanillo (160)',
-                    tariffYear: '2027',
-                    currency: 'MXN',
-                    freeDays: 7,
-                    ivaRate: 0.16,
-                    baseHandlingPerContainer: 6500,
-                    previoPerContainer: 4000,
-                    rojoInspectionPerContainer: 5500,
-                    storageBrackets: [
-                      { label: 'Días 8 a 15', fromDay: 8, toDay: 15, dailyRate: 1300 },
-                      { label: 'Días 16 a 30', fromDay: 16, toDay: 30, dailyRate: 1900 },
-                      { label: 'Día 31 en adelante', fromDay: 31, toDay: 999, dailyRate: 2600 },
-                    ],
-                  },
-                ],
-              }))
-            }
-            className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl bg-sky-700 hover:bg-sky-800 text-white text-xs font-bold border-none cursor-pointer"
-          >
-            <Plus className="w-3.5 h-3.5" /> Agregar Terminal
-          </button>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                const freshTariffs = DEFAULT_TERMINAL_TARIFFS.map((t) => ({
+                  ...t,
+                  storageBrackets: (t.storageBrackets || []).map((b) => ({ ...b })),
+                }));
+                const nextDraft = { ...draft, terminalTariffs: freshTariffs };
+                setDraft(nextDraft);
+                onSaveProfile?.(nextDraft);
+                setSavedFlag(true);
+                setTimeout(() => setSavedFlag(false), 3000);
+              }}
+              className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl bg-emerald-50 hover:bg-emerald-100 text-emerald-900 border border-emerald-300 text-xs font-extrabold cursor-pointer"
+            >
+              <RefreshCw className="w-3.5 h-3.5" /> Cargar y Aplicar Tarifas Oficiales 2026 (SSA · Contecon)
+            </button>
+            <button
+              type="button"
+              onClick={() =>
+                setDraft((d) => ({
+                  ...d,
+                  terminalTariffs: [
+                    ...(d.terminalTariffs || []),
+                    {
+                      id: `term_${Date.now()}`,
+                      name: 'Nueva Terminal',
+                      portCode: '160',
+                      portLabel: 'Manzanillo (160)',
+                      tariffYear: '2027',
+                      currency: 'MXN',
+                      freeDays: 7,
+                      ivaRate: 0.16,
+                      baseHandlingPerContainer: 9800,
+                      previoPerContainer: 3800,
+                      rojoInspectionPerContainer: 7600,
+                      storageAdminControlFee: 4800,
+                      storageBrackets: [
+                        { label: 'Días 8 a 10', fromDay: 8, toDay: 10, dailyRate: 3050 },
+                        { label: 'Días 11 a 15', fromDay: 11, toDay: 15, dailyRate: 3950 },
+                        { label: 'Día 16 en adelante', fromDay: 16, toDay: 999, dailyRate: 4500 },
+                      ],
+                    },
+                  ],
+                }))
+              }
+              className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl bg-sky-700 hover:bg-sky-800 text-white text-xs font-bold border-none cursor-pointer"
+            >
+              <Plus className="w-3.5 h-3.5" /> Agregar Terminal
+            </button>
+          </div>
         </div>
 
         <div className="space-y-3">
@@ -872,7 +941,7 @@ export default function ImporterProfileSettingsView({
                   </div>
                   <div>
                     <label className="block text-[10px] font-bold text-slate-500">
-                      Rojo (Inspección) / CNT
+                      Rojo (Desycon) / CNT
                     </label>
                     <input
                       type="number"
@@ -882,6 +951,20 @@ export default function ImporterProfileSettingsView({
                         updateTerm({ rojoInspectionPerContainer: Number(e.target.value) || 0 })
                       }
                       className="w-full px-2 py-1 rounded-lg border border-slate-300 bg-white font-mono text-xs text-right"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[10px] font-bold text-rose-700">
+                      Admón y Control (Día 8+) / CNT
+                    </label>
+                    <input
+                      type="number"
+                      step="0.01"
+                      value={term.storageAdminControlFee ?? 0}
+                      onChange={(e) =>
+                        updateTerm({ storageAdminControlFee: Number(e.target.value) || 0 })
+                      }
+                      className="w-full px-2 py-1 rounded-lg border border-rose-300 bg-rose-50/40 font-mono text-xs text-right font-bold"
                     />
                   </div>
 

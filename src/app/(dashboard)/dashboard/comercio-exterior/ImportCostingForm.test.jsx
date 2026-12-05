@@ -426,7 +426,7 @@ describe('ImportCostingForm & Excel Workbook Model', () => {
     expect(day7.status).toBe('critical_last_day');
     expect(day7.storageGrandTotal).toBe(0);
 
-    // Day 8 (Dec 8 -> 1 chargeable day in Bracket 8-15 @ 1350 MXN * 2 cnt = 2700 + 16% IVA = 3132)
+    // Day 8 Contecon (Of. SEMAR 2890/2026: 1 day @ 3036.92 + Admin/Control 5367.11 = 8404.03/cnt * 2 cnt = 16808.06 + 16% IVA = 19497.35)
     const day8 = calculateTerminalStorageStatus({
       groundDate: '2026-12-01',
       dispatchDate: '2026-12-08',
@@ -436,21 +436,24 @@ describe('ImportCostingForm & Excel Workbook Model', () => {
     expect(day8.totalDaysOnGround).toBe(8);
     expect(day8.chargeableDays).toBe(1);
     expect(day8.status).toBe('storage_incurred');
-    expect(day8.storageAllContainersSubtotal).toBe(2700);
-    expect(day8.storageIva).toBe(432);
-    expect(day8.storageGrandTotal).toBe(3132);
+    expect(day8.adminControlPerContainer).toBe(5367.11);
+    expect(day8.storageAllContainersSubtotal).toBe(16808.06);
+    expect(day8.storageIva).toBe(2689.29);
+    expect(day8.storageGrandTotal).toBe(19497.35);
 
-    // Day 20 (Dec 20 -> 13 chargeable days = 8 days in 8-15 @ 1350 + 5 days in 16-30 @ 1950 = 10800 + 9750 = 20550 per cnt)
+    // Day 20 SSA Marine México (Vigente 14-Sep-2026: 13 chargeable days = 3d @ 3127.75 + 5d @ 4184.51 + 5d @ 4601.89 + Admin 4869.92 = 58185.17/cnt)
+    const ssa = DEFAULT_TERMINAL_TARIFFS.find((t) => t.id === 'ssa_mzo');
     const day20 = calculateTerminalStorageStatus({
       groundDate: '2026-12-01',
       dispatchDate: '2026-12-20',
-      terminal: contecon,
+      terminal: ssa,
       containerCount: 1,
     });
     expect(day20.totalDaysOnGround).toBe(20);
     expect(day20.chargeableDays).toBe(13);
-    expect(day20.bracketBreakdown).toHaveLength(2);
-    expect(day20.storagePerContainerSubtotal).toBe(20550);
+    expect(day20.bracketBreakdown).toHaveLength(3);
+    expect(day20.adminControlPerContainer).toBe(4869.92);
+    expect(day20.storagePerContainerSubtotal).toBe(58185.17);
 
     // Control Tower KPI aggregation across active & historical shipments
     const { computeControlTowerStats } = require('@/lib/comercio-exterior/customs-clearance.mjs');
@@ -476,7 +479,7 @@ describe('ImportCostingForm & Excel Workbook Model', () => {
     expect(towerStats.alertDays5To7Count).toBe(1);
     expect(towerStats.storageIncurredActiveCount).toBe(1);
     expect(towerStats.storageIncurredAllCount).toBe(2);
-    expect(towerStats.totalStorageCostMxn).toBe(6264);
+    expect(towerStats.totalStorageCostMxn).toBe(38994.7);
     expect(towerStats.pendingRevalCount).toBe(1);
     expect(towerStats.pendingFundsCount).toBe(2);
     expect(towerStats.pendingApptCount).toBe(2);
@@ -538,15 +541,285 @@ describe('ImportCostingForm & Excel Workbook Model', () => {
     expect(balance.totalShipped).toBe(4853);
     expect(balance.totalRemaining).toBe(0);
     expect(balance.isFullyAllocated).toBe(true);
+    expect(reloaded[0].incotermPort).toBe('');
+    expect(reloaded[1].incotermPort).toBe('');
 
-    // Multi-file auto-classifier verification
-    const { classifyShippingDocumentSlot } = require('@/lib/comercio-exterior/operation-ambiente.mjs');
+    // Real-world PO-20260903-56 container-based partial shipment variance check (-15 PZA net: GL43 -20, GL12 +4, GL13 +1)
+    const tentPoItems = [
+      { id: 'it-gl08', sku: 'GL08', name: 'Toldo 3x3 Negra', quantity: 1160, unit_price_usd: 20.77 },
+      { id: 'it-gl43', sku: 'GL43', name: 'Toldo 3x3 Hexagonal', quantity: 765, unit_price_usd: 29.92 },
+      { id: 'it-gl07', sku: 'GL07', name: 'Toldo 3x3 Blanca', quantity: 1081, unit_price_usd: 26.41 },
+      { id: 'it-gl12', sku: 'GL12', name: 'Toldo 3x4.5', quantity: 291, unit_price_usd: 35.54 },
+      { id: 'it-gl13', sku: 'GL13', name: 'Toldo 3x6', quantity: 272, unit_price_usd: 49.29 },
+    ];
+    const tentShipments = [
+      {
+        shipmentId: 'emb-1',
+        shipmentIndex: 1,
+        invoiceNumber: 'CI2026910A9',
+        containers: [
+          { id: 'c1', containerNumber: 'WHSU6958796', skuBreakdownText: 'GL43: 745' },
+          { id: 'c2', containerNumber: 'HPCU5348463', skuBreakdownText: 'GL12: 295, GL13: 273' },
+        ],
+        shippedQtyByItemId: {},
+      },
+      {
+        shipmentId: 'emb-2',
+        shipmentIndex: 2,
+        invoiceNumber: 'CI2026910A9-2',
+        containers: [
+          { id: 'c3', containerNumber: 'WHSU6629759', skuBreakdownText: 'GL07: 1081' },
+          { id: 'c4', containerNumber: 'WHSU8647659', skuBreakdownText: 'GL08: 1160' },
+        ],
+        // Even with stale pre-filled full-PO quantities, real container SKUs must win!
+        shippedQtyByItemId: {
+          'it-gl08': '1160',
+          'it-gl43': '765',
+          'it-gl07': '1081',
+          'it-gl12': '291',
+          'it-gl13': '272',
+        },
+      },
+    ];
+    const tentBalance = computePoFulfillmentSummary(tentPoItems, tentShipments);
+    expect(tentBalance.totalOrdered).toBe(3569);
+    expect(tentBalance.totalShipped).toBe(3554);
+    expect(tentBalance.netDiff).toBe(-15);
+    expect(tentBalance.totalRemaining).toBe(15);
+    expect(tentBalance.isFullyAllocated).toBe(false);
+    expect(tentBalance.varianceItems.map((v) => `${v.sku}:${v.diff}`)).toEqual([
+      'GL43:-20',
+      'GL12:4',
+      'GL13:1',
+    ]);
+
+    // Excel copy-paste Packing List with unlabeled per-container subtotal rows must NOT double cartons or weights!
+    const { parseExcelPasteContainers } = require('@/lib/comercio-exterior/operation-ambiente.mjs');
+    const shinaierPaste = [
+      '\tQuantity\t\tUnit G.W.(KGS)\tG.W.(KGS)\tUnit N.W.(KGS)\tN.W.(KGS)\tMeas.(CBM)',
+      '\tCTNS\tPCS\t\t\t\t\t',
+      'ONEU4822727/CNEF54180\t\t\t\t\t\t\t',
+      'SN-F180-6 6FT FOLD IN HALF TABLE WHITE\t1209\t1209\t13\t15717.00\t12.50\t15112.50\t67.000',
+      'SN-F244 8FT FOLD IN HALF TABLE WHITE\t9\t9\t19\t171.00\t17.50\t157.50\t1.000',
+      '\t1218\t\t\t15888\t\t\t68',
+      'TCNU6894371/CNEB48562\t\t\t\t\t\t\t',
+      'SN-F244 8FT FOLD IN HALF TABLE WHITE\t17\t17\t19\t323.00\t17.50\t297.50\t1.000',
+      'SN-C04 FOLDING CHAIR WHITE\t500\t2000\t19\t9500.00\t18.00\t9000.00\t68.000',
+      '\t517\t\t\t9823\t\t\t69',
+      'GCXU5508548/CNEB48561\t\t\t\t\t\t\t',
+      'SN-F180-15 6FT FOLD IN HALF TABLE WHITE\t525\t525\t13.65\t7166.25\t13.30\t6982.50\t34.000',
+      'SN-F180-2W 6FT FOLD IN HALF TABLE BLACK\t320\t320\t11\t3520.00\t10.60\t3392.00\t18.000',
+      'SN-F122-6 4FT FOLD IN HALF TABLE WHITE\t588\t588\t8.4\t4939.20\t8.00\t4704.00\t17.000',
+      'SN-F180-6 6FT FOLD IN HALF TABLE WHITE\t18\t18\t13\t234.00\t12.50\t225.00\t1.000',
+      '\t1451\t\t\t15859.45\t\t\t70',
+      'ONEU4822218/CNEF54168\t\t\t\t\t\t\t',
+      'SN-C17 FOLDING CHAIR WHITE\t418\t2508\t26\t10868.00\t24.60\t10282.80\t68.000',
+    ].join('\n');
+    const parsedCnts = parseExcelPasteContainers(shinaierPaste, { defaultDispatch: '-00' });
+    expect(parsedCnts).toHaveLength(4);
+    expect(parsedCnts[0].containerNumber).toBe('ONEU4822727');
+    expect(parsedCnts[0].packages).toBe('1218');
+    expect(parsedCnts[0].grossWeightKg).toBe('15888.00');
+    expect(parsedCnts[1].packages).toBe('517');
+    expect(parsedCnts[1].grossWeightKg).toBe('9823.00');
+    expect(parsedCnts[2].packages).toBe('1451');
+    expect(parsedCnts[2].grossWeightKg).toBe('15859.45');
+    expect(parsedCnts[3].packages).toBe('418');
+    expect(parsedCnts[3].grossWeightKg).toBe('10868.00');
+
+    // Verify thousands-formatted SKU breakdown ("1,209", "2,000", "2,508") parses full quantities without splitting on commas!
+    const { extractSkuQtyMapFromContainers } = require('@/lib/comercio-exterior/operation-ambiente.mjs');
+    const shinaierPoItems = [
+      { id: 's-gl01', sku: 'GL01', product_id: 'p1', quantity: 1227 },
+      { id: 's-gl03', sku: 'GL03', product_id: 'p2', quantity: 2000 },
+      { id: 's-gl02', sku: 'GL02', product_id: 'p3', quantity: 588 },
+      { id: 's-gl15', sku: 'GL15', product_id: 'p4', quantity: 525 },
+      { id: 's-gl04', sku: 'GL04', product_id: 'p5', quantity: 320 },
+      { id: 's-gl22', sku: 'GL22', product_id: 'p6', quantity: 2504 },
+    ];
+    const shinaierMappings = [
+      { product_id: 'p1', supplier_sku: 'SN-F180-6', internal_sku: 'GL01' },
+      { product_id: 'p2', supplier_sku: 'SN-C04', internal_sku: 'GL03' },
+      { product_id: 'p3', supplier_sku: 'SN-F122-6', internal_sku: 'GL02' },
+      { product_id: 'p4', supplier_sku: 'SN-F180-15', internal_sku: 'GL15' },
+      { product_id: 'p5', supplier_sku: 'SN-F180-2W', internal_sku: 'GL04' },
+      { product_id: 'p6', supplier_sku: 'SN-C17', internal_sku: 'GL22' },
+    ];
+    const mappedParsedCnts = parseExcelPasteContainers(shinaierPaste, {
+      defaultDispatch: '-00',
+      skuMappings: shinaierMappings,
+      poItems: shinaierPoItems,
+    });
+    const skuMapRes = extractSkuQtyMapFromContainers(
+      mappedParsedCnts,
+      shinaierPoItems,
+      shinaierMappings
+    );
+    expect(skuMapRes.qtyByItemId['s-gl01']).toBe(1227);
+    expect(skuMapRes.qtyByItemId['s-gl03']).toBe(2000);
+    expect(skuMapRes.qtyByItemId['s-gl02']).toBe(588);
+    expect(skuMapRes.qtyByItemId['s-gl15']).toBe(525);
+    expect(skuMapRes.qtyByItemId['s-gl04']).toBe(320);
+    expect(skuMapRes.qtyByItemId['s-gl22']).toBe(2508);
+
+    // 1-click split into independent dispatch tabs (e.g. 1 full -00 + 2 sencillos -01 & -02)
+    const { splitShipmentByDispatches } = require('@/lib/comercio-exterior/operation-ambiente.mjs');
+    const fourCntsWith3Dispatches = mappedParsedCnts.map((c, i) => ({
+      ...c,
+      dispatchCode: i < 2 ? '-00' : i === 2 ? '-01' : '-02',
+    }));
+    const sourceSh = {
+      shipmentId: 'emb-1',
+      shipmentIndex: 1,
+      operationNumber: 'Op51',
+      customsBrokerRef: 'MZ26-9883-00',
+      invoiceNumber: 'SN-26J133-1',
+      blNumber: 'ONEYNBG123456',
+      oceanFreightPureUsd: '10200.00',
+      insuranceUsd: '110.00',
+      finalInvoiceTotalUsd: '69748.80',
+      containers: fourCntsWith3Dispatches,
+      clearanceByScope: {
+        ALL: {
+          shippingLineCode: 'ONE',
+          vesselVoyage: 'ONE AQUILA / 023E',
+          terminalId: 'cmsa',
+          groundDate: '2026-10-15',
+          pedimentoPaid: true,
+          modulationResult: 'verde',
+        },
+      },
+    };
+    const splitRes = splitShipmentByDispatches({
+      shipment: sourceSh,
+      existingShipments: [sourceSh],
+      poItems: shinaierPoItems,
+      supplierSkuMappings: shinaierMappings,
+    });
+    expect(splitRes).not.toBeNull();
+    expect(splitRes.shipments).toHaveLength(3);
+    expect(splitRes.shipments.map((s) => s.customsBrokerRef)).toEqual([
+      'MZ26-9883-00',
+      'MZ26-9883-01',
+      'MZ26-9883-02',
+    ]);
+    expect(splitRes.shipments.map((s) => s.containers.length)).toEqual([2, 1, 1]);
+    expect(splitRes.shipments.map((s) => s.oceanFreightPureUsd)).toEqual([
+      '5100.00',
+      '2550.00',
+      '2550.00',
+    ]);
+    expect(splitRes.shipments.map((s) => s.insuranceUsd)).toEqual(['55.00', '27.50', '27.50']);
+    // Shared arrival copied, per-pedimento status isolated cleanly on new tabs!
+    expect(splitRes.shipments[1].blNumber).toBe('ONEYNBG123456');
+    expect(splitRes.shipments[1].clearanceByScope.ALL.shippingLineCode).toBe('ONE');
+    expect(splitRes.shipments[1].clearanceByScope.ALL.groundDate).toBe('2026-10-15');
+    expect(splitRes.shipments[1].clearanceByScope.ALL.pedimentoPaid).toBe(false);
+    expect(splitRes.shipments[1].clearanceByScope.ALL.modulationResult).toBe('');
+    // PO Balance across all 3 split tabs must NOT duplicate a single piece!
+    const splitBalance = computePoFulfillmentSummary(
+      shinaierPoItems,
+      splitRes.shipments,
+      shinaierMappings
+    );
+    expect(splitBalance.totalOrdered).toBe(7164);
+    expect(splitBalance.totalShipped).toBe(7168);
+    expect(splitBalance.netDiff).toBe(4);
+
+    // Extra SKU inside containers NOT present on original PO (SN-F244 / GL06: 9 + 17 = 26 PZA) must auto-append!
+    const { augmentPoItemsWithContainerExtras } = require('@/lib/comercio-exterior/operation-ambiente.mjs');
+    const mappingsWithGl06 = [
+      ...shinaierMappings,
+      {
+        product_id: 'p-gl06',
+        supplier_sku: 'SN-F244',
+        internal_sku: 'GL06',
+        product_name: 'Mesa Plegable 2.44',
+        unit_price_usd: 26.8,
+      },
+    ];
+    const augmentedItems = augmentPoItemsWithContainerExtras({
+      poItems: shinaierPoItems,
+      shipments: [sourceSh],
+      supplierSkuMappings: mappingsWithGl06,
+    });
+    const extraGl06 = augmentedItems.find((x) => x.sku === 'GL06');
+    expect(extraGl06).toBeTruthy();
+    expect(extraGl06.isExtraNotInPo).toBe(true);
+    expect(extraGl06.quantity).toBe(0);
+    expect(extraGl06.unit_price_usd).toBe(26.8);
+
+    const augmentedBalance = computePoFulfillmentSummary(
+      augmentedItems,
+      [sourceSh],
+      mappingsWithGl06
+    );
+    expect(augmentedBalance.totalOrdered).toBe(7164);
+    expect(augmentedBalance.totalShipped).toBe(7194);
+    expect(augmentedBalance.netDiff).toBe(30);
+    expect(augmentedBalance.varianceItems.map((v) => `${v.sku}:${v.diff}`)).toEqual([
+      'GL22:4',
+      'GL06:26',
+    ]);
+
+    // Stale Manufacturer tab saving over an already-split Admin PO must NEVER wipe Admin's Op#, Ref AA, BL, Freight, Clearance Dates, or split tabs!
+    const { mergeSupplierEditIntoDbShipments } = require('@/lib/comercio-exterior/operation-ambiente.mjs');
+    const staleSupplierSave = {
+      shipmentId: 'emb-1',
+      shipmentIndex: 1,
+      stage: 'docs_uploaded',
+      operationNumber: '',
+      customsBrokerRef: '',
+      blNumber: '',
+      oceanFreightPureUsd: '',
+      insuranceUsd: '',
+      invoiceNumber: 'SN-26J133-1',
+      invoiceDate: '2026-09-29',
+      incoterm: 'FOB',
+      incotermPort: 'Ningbo, China',
+      finalInvoiceTotalUsd: '69748.80',
+      containers: mappedParsedCnts, // All 4 containers from stale supplier tab
+      clearanceByScope: { ALL: {} },
+    };
+    const safeMerged = mergeSupplierEditIntoDbShipments({
+      dbShipments: splitRes.shipments, // Admin ALREADY split into 3 tabs (-00, -01, -02) with Op51, BL, Freight, ONE, groundDate!
+      supplierShipment: staleSupplierSave,
+    });
+    expect(safeMerged.shipments).toHaveLength(3);
+    expect(safeMerged.shipments[0].operationNumber).toBe('Op51');
+    expect(safeMerged.shipments[0].customsBrokerRef).toBe('MZ26-9883-00');
+    expect(safeMerged.shipments[0].blNumber).toBe('ONEYNBG123456');
+    expect(safeMerged.shipments[0].oceanFreightPureUsd).toBe('5100.00');
+    expect(safeMerged.shipments[0].clearanceByScope.ALL.shippingLineCode).toBe('ONE');
+    expect(safeMerged.shipments[0].clearanceByScope.ALL.groundDate).toBe('2026-10-15');
+    expect(safeMerged.shipments[0].containers).toHaveLength(2); // Keeps ONLY -00's 2 containers!
+    expect(safeMerged.shipments[1].customsBrokerRef).toBe('MZ26-9883-01');
+    expect(safeMerged.shipments[1].containers).toHaveLength(1); // -01 tab untouched!
+    expect(safeMerged.shipments[2].customsBrokerRef).toBe('MZ26-9883-02');
+    expect(safeMerged.shipments[2].containers).toHaveLength(1); // -02 tab untouched!
+
+    // Multi-file auto-classifier & per-shipment document isolation verification
+    const {
+      classifyShippingDocumentSlot,
+      filterDocsForShipment,
+      buildShipmentDocStoragePath,
+    } = require('@/lib/comercio-exterior/operation-ambiente.mjs');
     expect(classifyShippingDocumentSlot('Proforma Invoice SN-26J152-1.xlsx', 'manufacturer')).toBe('pi_confirmation');
     expect(classifyShippingDocumentSlot('Invoice SN-26J152-1.pdf', 'manufacturer')).toBe('invoice');
     expect(classifyShippingDocumentSlot('Packing List.pdf', 'manufacturer')).toBe('packing_list');
     expect(classifyShippingDocumentSlot('MBL_031G606873.pdf', 'admin')).toBe('bl');
     expect(classifyShippingDocumentSlot('Debit Note Freight.pdf', 'admin')).toBe('debit_note');
     expect(classifyShippingDocumentSlot('Carta_No_Previo_SN-26J152-1.pdf', 'admin')).toBe('carta_318');
+
+    const sh2Path = buildShipmentDocStoragePath('rec-1', 'emb-2', 'invoice', 'pdf');
+    expect(sh2Path).toMatch(/^rec-1\/sh_emb-2\/invoice_\d+\.pdf$/);
+    const mixedDocs = [
+      { id: 'd1', file_type: 'invoice', storage_path: 'rec-1/invoice_111.pdf' }, // legacy -> Shipment #1 only
+      { id: 'd2', file_type: 'invoice', storage_path: sh2Path }, // Shipment #2 only
+    ];
+    expect(filterDocsForShipment(mixedDocs, 'emb-1', true).map((d) => d.id)).toEqual(['d1']);
+    expect(filterDocsForShipment(mixedDocs, 'emb-2', false).map((d) => d.id)).toEqual(['d2']);
+    expect(filterDocsForShipment(mixedDocs, 'emb-3', false)).toEqual([]);
   });
 
   test('loads dynamic SIN IVA inland freight routes from Proveedores (e.g. GLO) without hardcoded BSL/ENCISO tariffs', () => {
@@ -905,5 +1178,97 @@ FIN DE PEDIMENTO NUM. TOTAL DE PARTIDAS: 4 CLAVE PREVALIDADOR: 010
       model.totalSaleVatMxn - model.totalOperationInputVatMxn,
       2
     );
+  });
+
+  test('builds executive Customs Broker email draft and Outlook Classic X-Unsent .eml with embedded PDF attachments', () => {
+    const {
+      buildBrokerEmailDraft,
+      buildOutlookUnsentEml,
+      parseEmailList,
+    } = require('@/lib/comercio-exterior/dispatch-package.mjs');
+
+    expect(parseEmailList('ejecutivo@bsl.com.mx; trafico@bsl.com.mx, invalid-email')).toEqual([
+      'ejecutivo@bsl.com.mx',
+      'trafico@bsl.com.mx',
+    ]);
+
+    const draft = buildBrokerEmailDraft({
+      po: { po_number: 'PO-20260921-89', destination_code: 'VITO' },
+      supplier: { name: 'HUZHOU SHINAIER FURNISHING CO., LTD.', taxId: '91330502MA28C9083E' },
+      ambiente: {
+        operationNumber: 'Op48',
+        customsBrokerRef: 'MZ26-10002',
+        invoiceNumber: 'SN-26J152-1',
+        invoiceDate: '2026-10-22',
+        blNumber: '031G606873',
+        incoterm: 'FOB',
+        portOfLoading: 'Ningbo, China',
+        etdDate: '2026-10-25',
+        shippingLineCode: 'WHLC',
+        vesselVoyage: 'WAN HAI 326 / E056',
+        oceanFreightPureUsd: '13616',
+        insuranceUsd: '101',
+        clearance: { etaDate: '2026-11-27', groundDate: '2026-11-28' },
+      },
+      dispatch: {
+        dispatchCode: '-00',
+        containerListStr: 'WHSU8155936, WHSU8696381',
+        totalGrossWeightKg: 31872,
+        totalPackages: 3320,
+        allocatedOceanPureUsd: 13616,
+        allocatedInsuranceUsd: 101,
+        containers: [
+          { containerNo: 'WHSU8155936', sealNo: 'WHLX774124', packages: 1660, grossWeightKg: 15936, skusText: 'GL54: 1,660' },
+          { containerNo: 'WHSU8696381', sealNo: 'WHLX774125', packages: 1660, grossWeightKg: 15936, skusText: 'GL54: 1,660' },
+        ],
+      },
+      poItems: [{ sku: 'GL54', name: 'Mesa Plegable 1.80', quantity: 3320, unit_price_usd: 10.95 }],
+      importerProfile: {
+        name: 'GREENLAND PRODUCTS, S.A. DE C.V.',
+        rfc: 'GPR230911971',
+        legalRepName: 'Alain Alejandro Ramos Cervantes',
+        email: 'alain.ramos@greenland-products.com.mx',
+      },
+      selectedBroker: { patent: '3904', name: 'ROBERTO ROCHA GONZALEZ', agency: 'BSL Manzanillo' },
+      selectedOffice: { code: '160', label: 'Aduana de Manzanillo (160)' },
+      selectedTerminal: { name: 'Contecon Manzanillo (CMSA)' },
+      customInstructions: 'Despachar en modalidad FULL con GLO a Saltillo.',
+      attachedFileNames: ['Invoice_SN-26J152-1.pdf', 'Carta_Regla_3_1_8_SN-26J152-1.pdf'],
+      attachedDocTypes: ['invoice', 'packing_list', 'carta_318', 'no_previo'],
+    });
+
+    expect(draft.subject).toContain('IMPORTACIÓN #48 2026 MXZLO // WHL 031G606873');
+    expect(draft.subject).toContain('**GREENLAND PRODUCTS**');
+    expect(draft.htmlBody).toContain('WHSU8155936');
+    expect(draft.htmlBody).toContain('NINGBO');
+    expect(draft.htmlBody).toContain('MANZANILLO');
+    expect(draft.htmlBody).toContain('FULL<br/>A<br/>SALTILLO');
+    expect(draft.htmlBody).toContain('13,616.00');
+    expect(draft.htmlBody).toContain('101.00');
+    expect(draft.htmlBody).toContain('Aún tengo pendiente el BL para revalidar');
+    expect(draft.htmlBody).toContain('Despachar en modalidad FULL con GLO a Saltillo.');
+
+    const eml = buildOutlookUnsentEml({
+      from: 'alain.ramos@greenland-products.com.mx',
+      to: 'ejecutivo@bsl.com.mx',
+      cc: 'alain.ramos@greenland-products.com.mx',
+      subject: draft.subject,
+      htmlBody: draft.htmlBody,
+      textBody: draft.textBody,
+      attachments: [
+        {
+          fileName: 'Carta_Regla_3_1_8_SN-26J152-1.pdf',
+          mimeType: 'application/pdf',
+          bytes: new Uint8Array([0x25, 0x50, 0x44, 0x46, 0x2d, 0x31, 0x2e, 0x34]), // %PDF-1.4
+        },
+      ],
+    });
+
+    expect(eml.startsWith('X-Unsent: 1\r\n')).toBe(true);
+    expect(eml).toContain('To: ejecutivo@bsl.com.mx\r\n');
+    expect(eml).toContain('Cc: alain.ramos@greenland-products.com.mx\r\n');
+    expect(eml).toContain('Content-Type: multipart/mixed;');
+    expect(eml).toContain('Content-Disposition: attachment; filename="Carta_Regla_3_1_8_SN-26J152-1.pdf"');
+    expect(eml).toContain('JVBERi0xLjQ='); // Base64 of %PDF-1.4
   });
 });

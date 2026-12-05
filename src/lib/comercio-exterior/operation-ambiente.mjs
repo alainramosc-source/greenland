@@ -114,16 +114,22 @@ export const DEFAULT_CUSTOMS_BROKERS = [
     patent: '3904',
     name: 'ROBERTO ROCHA GONZALEZ',
     agency: 'BSL NUEVO LAREDO, S.C. (Manzanillo)',
+    emails: '',
+    ccEmails: '',
   },
   {
     patent: '3772',
     name: 'MARIO H. VENEGAS CUBERO',
     agency: 'Lázaro Cárdenas',
+    emails: '',
+    ccEmails: '',
   },
   {
     patent: '1931',
     name: 'PAMELA GEORGINA ENCISO HERNANDEZ',
     agency: '',
+    emails: '',
+    ccEmails: '',
   },
 ];
 
@@ -161,6 +167,19 @@ export function getDefaultImporterProfile(overrides = {}) {
   }
   if (!Array.isArray(merged.terminalTariffs) || merged.terminalTariffs.length === 0) {
     merged.terminalTariffs = DEFAULT_TERMINAL_TARIFFS;
+  } else {
+    // Auto-migrate legacy pre-SEMAR-2026 placeholder terminal tariffs (missing storageAdminControlFee)
+    const defaultById = new Map(DEFAULT_TERMINAL_TARIFFS.map((t) => [t.id, t]));
+    merged.terminalTariffs = merged.terminalTariffs.map((t) => {
+      const official = defaultById.get(t?.id);
+      if (official && t.storageAdminControlFee === undefined) {
+        return {
+          ...official,
+          storageBrackets: official.storageBrackets.map((b) => ({ ...b })),
+        };
+      }
+      return t;
+    });
   }
   return merged;
 }
@@ -208,7 +227,7 @@ export function createDefaultAmbiente(po = {}, supplier = null, importerProfile 
     invoiceDate: '',
     invoicePlaceOfIssue: supplier?.address || '',
     incoterm: supplier?.default_incoterm || 'FOB',
-    incotermPort: supplierPorts[0] || '',
+    incotermPort: '',
     originCountry: 'CHINA',
     umcLabel: 'PIEZA',
     currency: 'USD',
@@ -347,6 +366,253 @@ export function embedAmbienteInNotes(cleanNotes = '', ambiente = {}) {
   return embedShipmentsInNotes(cleanNotes, [ambiente]);
 }
 
+// Detects any SKUs loaded inside containers that were NOT originally on the PO (e.g. extra GL06 tables added to fill a 40HQ)
+// and appends them as synthetic PO item rows (quantity: 0, isExtraNotInPo: true) with catalog name & FOB price so they appear
+// automatically in Supplier Portal, Foreign Trade Admin, PO Balance, Official Letters & Quoter!
+export function augmentPoItemsWithContainerExtras({
+  poItems = [],
+  shipments = [],
+  supplierSkuMappings = [],
+  products = [],
+} = {}) {
+  const baseItems = Array.isArray(poItems) ? [...poItems] : [];
+  const norm = (s) =>
+    String(s || '')
+      .toUpperCase()
+      .replace(/[^A-Z0-9]/g, '');
+
+  const existingKeys = new Set();
+  const existingProductIds = new Set();
+  for (const it of baseItems) {
+    if (it.product_id) existingProductIds.add(String(it.product_id));
+    const intSku = it.sku || it.products?.sku || '';
+    if (intSku) existingKeys.add(norm(intSku));
+    if (it.supplier_sku) existingKeys.add(norm(it.supplier_sku));
+    const mapRow = (supplierSkuMappings || []).find(
+      (m) => m.product_id && String(m.product_id) === String(it.product_id)
+    );
+    if (mapRow?.supplier_sku) existingKeys.add(norm(mapRow.supplier_sku));
+  }
+
+  // Sort mappings & catalog products longest-SKU-first for unambiguous matching
+  const sortedMappings = [...(supplierSkuMappings || [])].sort(
+    (a, b) =>
+      Math.max(String(b.supplier_sku || '').length, String(b.internal_sku || '').length) -
+      Math.max(String(a.supplier_sku || '').length, String(a.internal_sku || '').length)
+  );
+  const sortedProducts = [...(products || [])].sort(
+    (a, b) => String(b.sku || '').length - String(a.sku || '').length
+  );
+
+  const addedExtraKeys = new Set();
+  const shList = Array.isArray(shipments) ? shipments : shipments ? [shipments] : [];
+
+  for (const sh of shList) {
+    for (const cnt of sh?.containers || []) {
+      const raw = String(cnt?.skuBreakdownText || '').trim();
+      if (!raw) continue;
+      const segments = raw
+        .split(/(?:,(?!\d{3}(?!\d))|[;|\n])+/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+      for (const seg of segments) {
+        const m = seg.match(/^(.+?)\s*(?:[:=×]|(?:\s+[xX]\s+)|(?:\s+-\s+))\s*([\d,]+(?:\.\d+)?)\b/);
+        if (!m) continue;
+        const leftLabel = m[1].trim();
+        const qty = Number(String(m[2]).replace(/,/g, '')) || 0;
+        const leftNorm = norm(leftLabel);
+        if (!leftNorm || qty <= 0) continue;
+
+        // Already belongs to an original PO item?
+        let matchedExisting = existingKeys.has(leftNorm);
+        if (!matchedExisting) {
+          for (const k of existingKeys) {
+            if (k.length >= 3 && leftNorm.includes(k)) {
+              matchedExisting = true;
+              break;
+            }
+          }
+        }
+        if (matchedExisting) continue;
+
+        // Look up in supplierSkuMappings first, then catalog products
+        let mapHit = sortedMappings.find((row) => {
+          const sNorm = norm(row.supplier_sku);
+          const iNorm = norm(row.internal_sku || row.sku || row.products?.sku);
+          return (
+            (sNorm.length >= 3 && leftNorm.includes(sNorm)) ||
+            (iNorm.length >= 3 && leftNorm.includes(iNorm))
+          );
+        });
+        let prodHit = mapHit?.product_id
+          ? sortedProducts.find((p) => String(p.id) === String(mapHit.product_id))
+          : sortedProducts.find((p) => {
+              const pNorm = norm(p.sku);
+              return pNorm.length >= 3 && leftNorm.includes(pNorm);
+            });
+
+        if (mapHit?.product_id && existingProductIds.has(String(mapHit.product_id))) continue;
+        if (prodHit?.id && existingProductIds.has(String(prodHit.id))) continue;
+
+        const internalSku =
+          mapHit?.internal_sku ||
+          mapHit?.products?.sku ||
+          prodHit?.sku ||
+          (leftLabel.match(/\(([A-Z0-9._-]+)\)/i)?.[1] || leftLabel).toUpperCase();
+        const supplierSku =
+          mapHit?.supplier_sku ||
+          (leftLabel.includes('(') ? leftLabel.split('(')[0].trim() : '');
+        const productName =
+          mapHit?.product_name ||
+          mapHit?.products?.name ||
+          prodHit?.name ||
+          leftLabel;
+        const unitPriceUsd =
+          Number(mapHit?.unit_price_usd) ||
+          Number(prodHit?.fob_price_usd) ||
+          0;
+        const extraKey = prodHit?.id
+          ? `pid:${prodHit.id}`
+          : mapHit?.product_id
+          ? `pid:${mapHit.product_id}`
+          : `sku:${norm(internalSku)}`;
+
+        if (addedExtraKeys.has(extraKey)) continue;
+        addedExtraKeys.add(extraKey);
+        if (mapHit?.product_id) existingProductIds.add(String(mapHit.product_id));
+        if (prodHit?.id) existingProductIds.add(String(prodHit.id));
+        if (internalSku) existingKeys.add(norm(internalSku));
+        if (supplierSku) existingKeys.add(norm(supplierSku));
+
+        baseItems.push({
+          id: `extra-sku-${mapHit?.product_id || prodHit?.id || norm(internalSku)}`,
+          product_id: mapHit?.product_id || prodHit?.id || null,
+          sku: internalSku,
+          supplier_sku: supplierSku,
+          name: productName,
+          products: { sku: internalSku, name: productName },
+          quantity: 0,
+          unit_price_usd: unitPriceUsd,
+          tariff_fraction: prodHit?.tariff_fraction || '',
+          igi_rate: prodHit?.igi_rate || '',
+          unit_cbm: prodHit?.unit_cbm || '',
+          isExtraNotInPo: true,
+        });
+      }
+    }
+  }
+
+  return baseItems;
+}
+
+// Extracts per-PO-item quantities from container skuBreakdownText (e.g. "GL43: 745", "GL12: 295, GL13: 273")
+export function extractSkuQtyMapFromContainers(
+  containers = [],
+  poItems = [],
+  supplierSkuMappings = []
+) {
+  const skuToItemId = new Map();
+  const norm = (s) =>
+    String(s || '')
+      .toUpperCase()
+      .replace(/[^A-Z0-9]/g, '');
+
+  for (const it of poItems || []) {
+    const internalSku = it.sku || it.products?.sku || '';
+    if (internalSku) skuToItemId.set(norm(internalSku), it.id);
+    if (it.supplier_sku) skuToItemId.set(norm(it.supplier_sku), it.id);
+    const mapRow = (supplierSkuMappings || []).find(
+      (m) => m.product_id && m.product_id === it.product_id
+    );
+    if (mapRow?.supplier_sku) {
+      skuToItemId.set(norm(mapRow.supplier_sku), it.id);
+    }
+  }
+
+  const counts = {};
+  let totalMatchedQty = 0;
+
+  for (const cnt of containers || []) {
+    const raw = String(cnt?.skuBreakdownText || '').trim();
+    if (!raw) continue;
+    // Split entries on commas/semicolons/newlines WITHOUT splitting thousands commas inside numbers like "1,209" or "2,508"!
+    const segments = raw
+      .split(/(?:,(?!\d{3}(?!\d))|[;|\n])+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    for (const seg of segments) {
+      // Match "GL43: 745", "GL43 = 745", "GL43 x 745", "GL43 - 745", "3x3 FOLDING TENT: 745"
+      const m = seg.match(/^(.+?)\s*(?:[:=×]|(?:\s+[xX]\s+)|(?:\s+-\s+))\s*([\d,]+(?:\.\d+)?)\b/);
+      if (!m) continue;
+      const skuKey = norm(m[1]);
+      const qty = Number(String(m[2]).replace(/,/g, '')) || 0;
+      if (!skuKey || qty <= 0) continue;
+      let itemId = skuToItemId.get(skuKey);
+      if (!itemId) {
+        // Fallback: check if any known internal SKU appears inside the left label (e.g. "GL43 Tent")
+        for (const [k, id] of skuToItemId.entries()) {
+          if (k.length >= 3 && skuKey.includes(k)) {
+            itemId = id;
+            break;
+          }
+        }
+      }
+      if (itemId) {
+        counts[itemId] = (counts[itemId] || 0) + qty;
+        totalMatchedQty += qty;
+      }
+    }
+  }
+
+  if (totalMatchedQty <= 0) {
+    return { qtyByItemId: {}, totalMatchedQty: 0 };
+  }
+
+  const qtyByItemId = {};
+  for (const it of poItems || []) {
+    qtyByItemId[it.id] = counts[it.id] || 0;
+  }
+  return { qtyByItemId, totalMatchedQty };
+}
+
+// Resolves authoritative per-item quantities for a single shipment:
+// 1) Container Packing List SKU breakdown (when present and not manually overridden)
+// 2) Explicit shippedQtyByItemId
+// 3) null (no shipment-level split declared yet)
+export function getShipmentItemQtyMap(
+  poItems = [],
+  shipment = {},
+  supplierSkuMappings = []
+) {
+  const fromContainers = extractSkuQtyMapFromContainers(
+    shipment?.containers || [],
+    poItems,
+    supplierSkuMappings
+  );
+  if (fromContainers.totalMatchedQty > 0 && !shipment?.shippedQtyManualOverride) {
+    return { map: fromContainers.qtyByItemId, source: 'containers' };
+  }
+
+  const rawMap = shipment?.shippedQtyByItemId || {};
+  const hasExplicit = Object.values(rawMap).some(
+    (v) => v !== '' && v !== undefined && v !== null
+  );
+  if (hasExplicit) {
+    const map = {};
+    for (const it of poItems || []) {
+      const hasVal = rawMap[it.id] !== '' && rawMap[it.id] !== undefined && rawMap[it.id] !== null;
+      map[it.id] = hasVal ? Number(rawMap[it.id]) || 0 : 0;
+    }
+    return { map, source: 'explicit' };
+  }
+
+  if (fromContainers.totalMatchedQty > 0) {
+    return { map: fromContainers.qtyByItemId, source: 'containers' };
+  }
+
+  return { map: null, source: 'none' };
+}
+
 // Creates a new partial shipment for a PO, pre-filling ONLY the remaining unshipped quantities from previous shipments
 export function createNewPartialShipment({
   po = {},
@@ -354,30 +620,35 @@ export function createNewPartialShipment({
   importerProfile = null,
   existingShipments = [],
   poItems = [],
+  supplierSkuMappings = [],
 }) {
   const nextIndex = (existingShipments || []).length + 1;
   const base = createDefaultAmbiente(po, supplier, importerProfile);
   const first = existingShipments?.[0] || {};
 
-  // Calculate remaining qty per PO item
+  // Calculate remaining qty per PO item using authoritative container breakdown OR explicit split
   const shippedSoFarById = {};
+  let anyPreviousDeclared = false;
   for (const sh of existingShipments || []) {
-    const map = sh?.shippedQtyByItemId || {};
-    for (const [itemId, rawQty] of Object.entries(map)) {
-      if (rawQty !== '' && rawQty !== undefined && rawQty !== null) {
-        shippedSoFarById[itemId] = (shippedSoFarById[itemId] || 0) + (Number(rawQty) || 0);
+    const { map } = getShipmentItemQtyMap(poItems, sh, supplierSkuMappings);
+    if (map) {
+      anyPreviousDeclared = true;
+      for (const [itemId, qty] of Object.entries(map)) {
+        shippedSoFarById[itemId] = (shippedSoFarById[itemId] || 0) + (Number(qty) || 0);
       }
     }
   }
 
   const remainingMap = {};
   let remainingTotalUsd = 0;
-  for (const it of poItems || []) {
-    const ordered = Number(it.quantity) || 0;
-    const already = shippedSoFarById[it.id] || 0;
-    const rem = Math.max(0, ordered - already);
-    remainingMap[it.id] = String(rem);
-    remainingTotalUsd += rem * (Number(it.unit_price_usd) || 0);
+  if (anyPreviousDeclared) {
+    for (const it of poItems || []) {
+      const ordered = Number(it.quantity) || 0;
+      const already = shippedSoFarById[it.id] || 0;
+      const rem = Math.max(0, ordered - already);
+      remainingMap[it.id] = String(rem);
+      remainingTotalUsd += rem * (Number(it.unit_price_usd) || 0);
+    }
   }
 
   return normalizeSingleShipment(
@@ -394,7 +665,7 @@ export function createNewPartialShipment({
       brokerName: first.brokerName || base.brokerName,
       brokerPatent: first.brokerPatent || base.brokerPatent,
       incoterm: first.incoterm || base.incoterm,
-      incotermPort: first.incotermPort || base.incotermPort,
+      incotermPort: '',
       brandName: first.brandName || base.brandName,
       supplierAccepted: Boolean(first.supplierAccepted),
       supplierAcceptedAt: first.supplierAcceptedAt || '',
@@ -407,61 +678,410 @@ export function createNewPartialShipment({
   );
 }
 
-// Returns ONLY the PO items (and their shipment-specific quantities) that belong to this specific partial shipment
-export function getEffectiveItemsForShipment(poItems = [], shipment = {}) {
-  const map = shipment?.shippedQtyByItemId || {};
-  const hasExplicitSplit = Object.values(map).some(
-    (v) => v !== '' && v !== undefined && v !== null
+// Splits a single shipment whose containers are assigned to 2+ dispatches (-00, -01, -02, -03)
+// into independent shipment tabs — copying shared invoice/BL/maritime metadata, prorating freight & insurance
+// by container count (exact sum!), and giving each dispatch its own independent pedimento & clearance checklist.
+export function splitShipmentByDispatches({
+  shipment = {},
+  existingShipments = [],
+  poItems = [],
+  supplierSkuMappings = [],
+}) {
+  const containers = Array.isArray(shipment?.containers) ? shipment.containers : [];
+  if (containers.length < 2) return null;
+
+  const groupsMap = new Map();
+  for (const cnt of containers) {
+    const code = String(cnt?.dispatchCode || '-00').trim() || '-00';
+    if (!groupsMap.has(code)) groupsMap.set(code, []);
+    groupsMap.get(code).push({ ...cnt, dispatchCode: code });
+  }
+
+  const orderedCodes = Array.from(groupsMap.keys()).sort();
+  if (orderedCodes.length < 2) return null;
+
+  const totalContainers = containers.length;
+  const rawBaseRef = String(shipment.customsBrokerRef || '')
+    .trim()
+    .replace(/-\d{2}\s*$/, '');
+
+  const prorateSeries = (totalRaw) => {
+    const total = Number(totalRaw) || 0;
+    if (total <= 0) return orderedCodes.map(() => '');
+    let remaining = total;
+    return orderedCodes.map((code, idx) => {
+      const cnts = groupsMap.get(code).length;
+      if (idx === orderedCodes.length - 1) {
+        return Math.max(0, Number(remaining.toFixed(2))).toFixed(2);
+      }
+      const share = Number(((total * cnts) / totalContainers).toFixed(2));
+      remaining = Number((remaining - share).toFixed(2));
+      return share.toFixed(2);
+    });
+  };
+
+  const oceanPureShares = prorateSeries(shipment.oceanFreightPureUsd);
+  const oceanCarrierShares = prorateSeries(shipment.oceanCarrierChargesUsd);
+  const forwardingShares = prorateSeries(shipment.forwardingFeeUsd);
+  const insuranceShares = prorateSeries(shipment.insuranceUsd);
+
+  // Prorate finalInvoiceTotalUsd using exact SKU value per container group when available, scaled to match original invoice total
+  const origInvoiceTotal = Number(shipment.finalInvoiceTotalUsd) || 0;
+  const groupSkuResults = orderedCodes.map((code) => {
+    const groupCnts = groupsMap.get(code);
+    const extracted = extractSkuQtyMapFromContainers(groupCnts, poItems, supplierSkuMappings);
+    let rawUsd = 0;
+    if (extracted.totalMatchedQty > 0) {
+      for (const it of poItems || []) {
+        rawUsd += (Number(extracted.qtyByItemId[it.id]) || 0) * (Number(it.unit_price_usd) || 0);
+      }
+    }
+    return { extracted, rawUsd };
+  });
+  const totalRawUsd = groupSkuResults.reduce((s, r) => s + r.rawUsd, 0);
+  const invoiceShares = (() => {
+    if (origInvoiceTotal <= 0) {
+      return groupSkuResults.map((r) => (r.rawUsd > 0 ? r.rawUsd.toFixed(2) : ''));
+    }
+    if (totalRawUsd > 0) {
+      let rem = origInvoiceTotal;
+      return groupSkuResults.map((r, idx) => {
+        if (idx === groupSkuResults.length - 1) {
+          return Math.max(0, Number(rem.toFixed(2))).toFixed(2);
+        }
+        const share = Number(((origInvoiceTotal * r.rawUsd) / totalRawUsd).toFixed(2));
+        rem = Number((rem - share).toFixed(2));
+        return share.toFixed(2);
+      });
+    }
+    return prorateSeries(origInvoiceTotal);
+  })();
+
+  const baseAllClearance = createDefaultClearanceEntry({
+    vesselVoyage: shipment.vesselVoyage || '',
+    ...(shipment.clearanceByScope?.ALL || {}),
+  });
+
+  const nowTs = Date.now();
+  const createdTabs = [];
+  const splitShipments = orderedCodes.map((code, idx) => {
+    const groupCnts = groupsMap.get(code);
+    const skuRes = groupSkuResults[idx].extracted;
+    const shippedQtyMap =
+      skuRes.totalMatchedQty > 0
+        ? Object.fromEntries(
+            Object.entries(skuRes.qtyByItemId).map(([k, v]) => [k, String(v)])
+          )
+        : {};
+
+    const scopeOverride = shipment.clearanceByScope?.[code] || {};
+    const groupClearance =
+      idx === 0
+        ? createDefaultClearanceEntry({
+            ...baseAllClearance,
+            ...scopeOverride,
+          })
+        : createDefaultClearanceEntry({
+            // Shared maritime/arrival facts copied automatically
+            shippingLineCode: baseAllClearance.shippingLineCode || '',
+            vesselVoyage: baseAllClearance.vesselVoyage || shipment.vesselVoyage || '',
+            terminalId: baseAllClearance.terminalId || 'contecon_mzo',
+            maritimeMilestone: baseAllClearance.maritimeMilestone || 'in_transit',
+            vesselArrivalDate: baseAllClearance.vesselArrivalDate || '',
+            groundDate: baseAllClearance.groundDate || '',
+            reportedToBroker: Boolean(baseAllClearance.reportedToBroker),
+            reportedToBrokerDate: baseAllClearance.reportedToBrokerDate || '',
+            revalidated: Boolean(baseAllClearance.revalidated),
+            revalidatedAt: baseAllClearance.revalidatedAt || '',
+            forwarderRef: baseAllClearance.forwarderRef || '',
+            destinationCity: baseAllClearance.destinationCity || '',
+            // Per-pedimento checklist & dates stay clean (unless user already filled this scope!)
+            proformaReviewed: false,
+            proformaReviewedAt: '',
+            fundsSent: false,
+            fundsSentAt: '',
+            pedimentoPaid: false,
+            pedimentoPaidAt: '',
+            dispatchAppointmentDate: '',
+            portExitDate: '',
+            dispatched: false,
+            modulationResult: '',
+            comments: '',
+            ...scopeOverride,
+          });
+
+    const newShipmentId = idx === 0 ? shipment.shipmentId : `emb-${nowTs}-${idx + 1}`;
+    const built = {
+      ...shipment,
+      shipmentId: newShipmentId,
+      customsBrokerRef: rawBaseRef ? `${rawBaseRef}${code}` : shipment.customsBrokerRef || '',
+      containers: groupCnts,
+      shippedQtyByItemId: shippedQtyMap,
+      shippedQtyManualOverride: false,
+      oceanFreightPureUsd: oceanPureShares[idx],
+      oceanCarrierChargesUsd: oceanCarrierShares[idx],
+      forwardingFeeUsd: forwardingShares[idx],
+      insuranceUsd: insuranceShares[idx],
+      finalInvoiceTotalUsd: invoiceShares[idx],
+      clearanceByScope: { ALL: groupClearance },
+    };
+    if (idx > 0) createdTabs.push(built);
+    return built;
+  });
+
+  // Replace the source shipment in-place with the expanded split tabs and re-index 1..N cleanly
+  const sourceList =
+    Array.isArray(existingShipments) && existingShipments.length > 0
+      ? existingShipments
+      : [shipment];
+  const nextShipments = [];
+  let replaced = false;
+  for (const sh of sourceList) {
+    if (sh.shipmentId === shipment.shipmentId) {
+      nextShipments.push(...splitShipments);
+      replaced = true;
+    } else {
+      nextShipments.push(sh);
+    }
+  }
+  if (!replaced) nextShipments.push(...splitShipments);
+
+  const reindexed = nextShipments.map((sh, i) => ({
+    ...sh,
+    shipmentIndex: i + 1,
+    shipmentLabel: `Emb. ${i + 1}`,
+  }));
+
+  return {
+    shipments: reindexed,
+    primaryShipment: reindexed.find((s) => s.shipmentId === shipment.shipmentId) || reindexed[0],
+    createdShipments: createdTabs.map(
+      (c) => reindexed.find((s) => s.shipmentId === c.shipmentId) || c
+    ),
+    dispatchCodes: orderedCodes,
+  };
+}
+
+const SUPPLIER_STAGE_ORDER = ['po_issued', 'in_production', 'docs_uploaded'];
+
+// Safely merges a Supplier Portal edit onto the LIVE database shipments so a stale Manufacturer tab
+// can NEVER overwrite Admin/Foreign-Trade fields (Op#, Ref AA, BL, Freight, Insurance, Clearance Dates,
+// Naviera, Buque, Terminal, container dispatchCodes, or split shipment tabs created by Admin!).
+export function mergeSupplierEditIntoDbShipments({
+  dbShipments = [],
+  supplierShipment = {},
+} = {}) {
+  const liveList = Array.isArray(dbShipments) ? [...dbShipments] : [];
+  const targetIdx = liveList.findIndex(
+    (s) => s.shipmentId && s.shipmentId === supplierShipment.shipmentId
   );
-  if (!hasExplicitSplit) return poItems || [];
+
+  const buildSafeMergedShipment = (dbBase = {}, sup = {}) => {
+    // Preserve Admin's container dispatchCode (-00 / -01 / -02) by matching containerNumber
+    const dbDispatchByCnt = new Map(
+      (dbBase.containers || [])
+        .filter((c) => c?.containerNumber && c?.dispatchCode)
+        .map((c) => [String(c.containerNumber).trim().toUpperCase(), c.dispatchCode])
+    );
+    const mergedContainers = Array.isArray(sup.containers)
+      ? sup.containers.map((c) => {
+          const key = String(c?.containerNumber || '').trim().toUpperCase();
+          const preservedDispatch = key ? dbDispatchByCnt.get(key) : null;
+          return preservedDispatch ? { ...c, dispatchCode: preservedDispatch } : c;
+        })
+      : dbBase.containers || [];
+
+    // Only advance stage within early supplier stages; NEVER downgrade an Admin stage (in_transit, port_clearance, dispatched, closed)
+    const dbStage = dbBase.stage || 'po_issued';
+    const supStage = sup.stage || 'po_issued';
+    const finalStage =
+      !SUPPLIER_STAGE_ORDER.includes(dbStage)
+        ? dbStage
+        : SUPPLIER_STAGE_ORDER.indexOf(supStage) > SUPPLIER_STAGE_ORDER.indexOf(dbStage)
+        ? supStage
+        : dbStage;
+
+    return {
+      // 1. Start from LIVE DB shipment -> preserves 100% of Admin fields:
+      //    operationNumber, customsBrokerRef, blNumber, oceanFreightPureUsd, oceanCarrierChargesUsd,
+      //    forwardingFeeUsd, insuranceUsd, inlandFreightMxn, etaDate, etdDate, vesselVoyage,
+      //    clearanceByScope (ALL dates/checklists/terminal/carrier/comments), customsOffice, broker, letters, etc.
+      ...dbBase,
+      // 2. Apply ONLY Manufacturer-owned fields:
+      shipmentId: dbBase.shipmentId || sup.shipmentId || 'emb-1',
+      shipmentIndex: dbBase.shipmentIndex || sup.shipmentIndex || 1,
+      shipmentLabel: dbBase.shipmentLabel || sup.shipmentLabel || 'Emb. 1',
+      stage: finalStage,
+      supplierAccepted:
+        sup.supplierAccepted !== undefined ? Boolean(sup.supplierAccepted) : Boolean(dbBase.supplierAccepted),
+      supplierAcceptedAt: sup.supplierAcceptedAt || dbBase.supplierAcceptedAt || '',
+      supplierAcceptedBy: sup.supplierAcceptedBy || dbBase.supplierAcceptedBy || '',
+      invoiceNumber: sup.invoiceNumber || dbBase.invoiceNumber || '',
+      invoiceDate: sup.invoiceDate || dbBase.invoiceDate || '',
+      invoicePlaceOfIssue: sup.invoicePlaceOfIssue || dbBase.invoicePlaceOfIssue || '',
+      incoterm: sup.incoterm || dbBase.incoterm || '',
+      incotermPort: sup.incotermPort !== undefined ? sup.incotermPort : dbBase.incotermPort || '',
+      brandName: sup.brandName || dbBase.brandName || '',
+      finalInvoiceTotalUsd:
+        sup.finalInvoiceTotalUsd !== undefined && sup.finalInvoiceTotalUsd !== ''
+          ? sup.finalInvoiceTotalUsd
+          : dbBase.finalInvoiceTotalUsd || '',
+      shippedQtyByItemId:
+        sup.shippedQtyByItemId && Object.keys(sup.shippedQtyByItemId).length > 0
+          ? sup.shippedQtyByItemId
+          : dbBase.shippedQtyByItemId || {},
+      shippedQtyManualOverride:
+        sup.shippedQtyManualOverride !== undefined
+          ? Boolean(sup.shippedQtyManualOverride)
+          : Boolean(dbBase.shippedQtyManualOverride),
+      containers: mergedContainers,
+      // Fill BL only if Admin hasn't entered one yet
+      blNumber: dbBase.blNumber || sup.blNumber || '',
+    };
+  };
+
+  if (targetIdx >= 0) {
+    // Check if Admin already split some of these containers into sibling tabs (e.g. -01, -02)
+    const siblingContainerMap = new Map();
+    liveList.forEach((sh, i) => {
+      if (i === targetIdx) return;
+      for (const c of sh.containers || []) {
+        const key = String(c?.containerNumber || '').trim().toUpperCase();
+        if (key) siblingContainerMap.set(key, i);
+      }
+    });
+
+    const supContainers = Array.isArray(supplierShipment.containers)
+      ? supplierShipment.containers
+      : null;
+    let filteredSupShipment = supplierShipment;
+
+    if (supContainers && siblingContainerMap.size > 0) {
+      const targetContainers = [];
+      const siblingUpdatesByIdx = new Map();
+      for (const c of supContainers) {
+        const key = String(c?.containerNumber || '').trim().toUpperCase();
+        if (key && siblingContainerMap.has(key)) {
+          const sibIdx = siblingContainerMap.get(key);
+          if (!siblingUpdatesByIdx.has(sibIdx)) siblingUpdatesByIdx.set(sibIdx, new Map());
+          siblingUpdatesByIdx.get(sibIdx).set(key, c);
+        } else {
+          targetContainers.push(c);
+        }
+      }
+      // Update matching containers in-place inside sibling Admin tabs without moving them or wiping Admin fields
+      for (const [sibIdx, updatesByKey] of siblingUpdatesByIdx.entries()) {
+        const sib = liveList[sibIdx];
+        liveList[sibIdx] = {
+          ...sib,
+          containers: (sib.containers || []).map((origCnt) => {
+            const k = String(origCnt?.containerNumber || '').trim().toUpperCase();
+            const freshCnt = k ? updatesByKey.get(k) : null;
+            if (!freshCnt) return origCnt;
+            return {
+              ...origCnt,
+              sealNumber: freshCnt.sealNumber || origCnt.sealNumber,
+              packages: freshCnt.packages || origCnt.packages,
+              grossWeightKg: freshCnt.grossWeightKg || origCnt.grossWeightKg,
+              netWeightKg: freshCnt.netWeightKg || origCnt.netWeightKg,
+              cbm: freshCnt.cbm || origCnt.cbm,
+              skuBreakdownText: freshCnt.skuBreakdownText || origCnt.skuBreakdownText,
+            };
+          }),
+        };
+      }
+      filteredSupShipment = { ...supplierShipment, containers: targetContainers };
+    }
+
+    const mergedTarget = buildSafeMergedShipment(liveList[targetIdx], filteredSupShipment);
+    liveList[targetIdx] = mergedTarget;
+    return { shipments: liveList, activeShipment: mergedTarget };
+  }
+
+  // Brand-new partial shipment added by supplier -> append cleanly to LIVE DB list without touching existing Admin tabs
+  const nextIndex = liveList.length + 1;
+  const appended = {
+    ...supplierShipment,
+    shipmentIndex: nextIndex,
+    shipmentLabel: supplierShipment.shipmentLabel || `Emb. ${nextIndex}`,
+  };
+  liveList.push(appended);
+  return { shipments: liveList, activeShipment: appended };
+}
+
+// Returns ONLY the PO items (and their shipment-specific quantities) that belong to this specific partial shipment
+export function getEffectiveItemsForShipment(
+  poItems = [],
+  shipment = {},
+  supplierSkuMappings = []
+) {
+  const { map } = getShipmentItemQtyMap(poItems, shipment, supplierSkuMappings);
+  if (!map) return poItems || [];
 
   return (poItems || [])
     .map((it) => {
-      const hasVal = map[it.id] !== '' && map[it.id] !== undefined && map[it.id] !== null;
-      const qty = hasVal ? Number(map[it.id]) || 0 : 0;
+      const qty = Number(map[it.id]) || 0;
       return { ...it, quantity: qty, originalPoQuantity: Number(it.quantity) || 0 };
     })
     .filter((it) => it.quantity > 0);
 }
 
-// Summarizes ordered vs shipped across all partial shipments vs remaining balance per SKU
-export function computePoFulfillmentSummary(poItems = [], shipments = []) {
+// Summarizes ordered vs shipped across all partial shipments with exact signed per-SKU variance
+export function computePoFulfillmentSummary(
+  poItems = [],
+  shipments = [],
+  supplierSkuMappings = []
+) {
+  const resolvedPerShipment = (shipments || []).map((sh) => ({
+    sh,
+    ...getShipmentItemQtyMap(poItems, sh, supplierSkuMappings),
+  }));
+
   const rows = (poItems || []).map((it) => {
     const ordered = Number(it.quantity) || 0;
     let shippedTotal = 0;
-    for (const sh of shipments || []) {
-      const map = sh?.shippedQtyByItemId || {};
-      const hasExplicit = Object.values(map).some(
-        (v) => v !== '' && v !== undefined && v !== null
-      );
-      if (hasExplicit) {
+    for (const { sh, map } of resolvedPerShipment) {
+      if (map) {
         shippedTotal += Number(map[it.id] || 0);
       } else if ((shipments || []).length === 1 && sh?.invoiceNumber) {
         shippedTotal += ordered;
       }
     }
+    const diff = shippedTotal - ordered;
     const remaining = Math.max(0, ordered - shippedTotal);
+    const overShipped = Math.max(0, shippedTotal - ordered);
     return {
       itemId: it.id,
       sku: it.sku || it.products?.sku || '',
       name: it.name || it.products?.name || '',
       ordered,
       shippedTotal,
+      diff,
       remaining,
-      overShipped: Math.max(0, shippedTotal - ordered),
+      overShipped,
     };
   });
 
   const totalOrdered = rows.reduce((s, r) => s + r.ordered, 0);
   const totalShipped = rows.reduce((s, r) => s + r.shippedTotal, 0);
-  const totalRemaining = rows.reduce((s, r) => s + r.remaining, 0);
+  const netDiff = totalShipped - totalOrdered;
+  const totalRemaining = Math.max(0, totalOrdered - totalShipped);
+  const skuShortfallTotal = rows.reduce((s, r) => s + r.remaining, 0);
+  const skuOverageTotal = rows.reduce((s, r) => s + r.overShipped, 0);
+  const varianceItems = rows
+    .filter((r) => r.diff !== 0)
+    .map((r) => ({ sku: r.sku || r.name || r.itemId, diff: r.diff, ordered: r.ordered, shipped: r.shippedTotal }));
 
   return {
     rows,
     totalOrdered,
     totalShipped,
+    netDiff,
     totalRemaining,
-    isFullyAllocated: totalRemaining === 0 && totalShipped > 0,
+    skuShortfallTotal,
+    skuOverageTotal,
+    varianceItems,
+    isFullyAllocated: netDiff === 0 && skuShortfallTotal === 0 && totalShipped > 0,
   };
 }
 
@@ -1365,6 +1985,28 @@ export function parseExcelPasteContainers(
     const rowNw = Number.isFinite(nw) && nw > 0 ? nw : 0;
     const rowCbm = Number.isFinite(cbm) && cbm > 0 ? cbm : 0;
 
+    // Detect & skip unlabeled Excel subtotal / grand-total rows (e.g. blank col A with 1218 | | 15888 | | 68 summing the rows above!)
+    const hasPriorData =
+      entry.packages > 0 || entry.grossWeightKg > 0 || (entry.skuItems || []).length > 0;
+    if (textCells.length === 0 && !skuLabel && hasPriorData) {
+      const ctnsMatchesSum =
+        rowCtns > 0 && entry.packages > 0 && Math.abs(rowCtns - entry.packages) <= 0.5;
+      const gwMatchesSum =
+        rowGw > 0 && entry.grossWeightKg > 0 && Math.abs(rowGw - entry.grossWeightKg) <= 1.5;
+      const cbmMatchesSum =
+        rowCbm > 0 && entry.cbm > 0 && Math.abs(rowCbm - entry.cbm) <= 0.5;
+      const looksLikeSubtotalOrGrandTotal =
+        ctnsMatchesSum ||
+        gwMatchesSum ||
+        cbmMatchesSum ||
+        ((entry.skuItems || []).length > 0 &&
+          ((rowCtns > 0 && rowCtns >= entry.packages) ||
+            (rowGw > 0 && rowGw >= entry.grossWeightKg)));
+      if (looksLikeSubtotalOrGrandTotal) {
+        continue;
+      }
+    }
+
     if (skuLabel && rowPcs > 0) {
       const existingSku = entry.skuItems.find((s) => s.sku === skuLabel);
       if (existingSku) {
@@ -1586,4 +2228,27 @@ export function classifyShippingDocumentSlot(fileName = '', mode = 'admin') {
 
   // Manufacturer portal fallback -> Certificate / Other
   return 'certificate';
+}
+
+// Per-shipment document isolation helpers (zero DB schema migration: encodes /sh_<shipmentId>/ inside storage_path)
+export function getDocShipmentId(doc = {}) {
+  const path = String(doc?.storage_path || doc?.storagePath || '');
+  const m = path.match(/\/sh_([A-Za-z0-9_-]+)\//);
+  return m ? m[1] : null;
+}
+
+export function filterDocsForShipment(docs = [], shipmentId = 'emb-1', isFirstShipment = true) {
+  const targetId = String(shipmentId || 'emb-1');
+  return (Array.isArray(docs) ? docs : []).filter((d) => {
+    const docShId = getDocShipmentId(d);
+    if (docShId) return docShId === targetId;
+    // Legacy documents uploaded before partial-shipment scoping belong exclusively to Shipment #1
+    return Boolean(isFirstShipment);
+  });
+}
+
+export function buildShipmentDocStoragePath(receptionId, shipmentId, slotType, ext = 'pdf') {
+  const safeSh = String(shipmentId || 'emb-1').replace(/[^A-Za-z0-9_-]/g, '');
+  const cleanExt = String(ext || 'pdf').replace(/[^A-Za-z0-9]/g, '') || 'pdf';
+  return `${receptionId}/sh_${safeSh}/${slotType}_${Date.now()}.${cleanExt}`;
 }

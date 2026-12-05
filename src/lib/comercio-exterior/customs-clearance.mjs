@@ -75,7 +75,7 @@ export const MARITIME_MILESTONES = [
   { id: 'cleared', label: 'Despachado / Salida' },
 ];
 
-// Editable port terminal tariffs (pre-seeded structure for Manzanillo: Contecon, TIMSA, SSA + Lázaro Cárdenas)
+// Editable port terminal tariffs calibrated to official 2026 SEMAR / Terminal schedules (40ft full container, MXN + IVA)
 // All rates are 100% editable in Tab 3 (Perfil del Importador) so 2026 -> 2027 updates take seconds.
 export const DEFAULT_TERMINAL_TARIFFS = [
   {
@@ -83,17 +83,16 @@ export const DEFAULT_TERMINAL_TARIFFS = [
     name: 'Contecon Manzanillo (CMSA)',
     portCode: '160',
     portLabel: 'Manzanillo (160)',
-    tariffYear: '2026',
+    tariffYear: '2026 (Of. 2890/2026)',
     currency: 'MXN',
     freeDays: 7,
     ivaRate: 0.16,
-    baseHandlingPerContainer: 6850, // Maniobra base carga a transporte / entrega lleno (editable)
-    previoPerContainer: 4200,
-    rojoInspectionPerContainer: 5800,
+    baseHandlingPerContainer: 9959.47, // 3.1 Muelle-Patio 4632.82 + 4.1 Entrega SPF 4052.38 + Muellaje 40ft 289.26 + 12.18 Ctrl Doc 858.01 + 12.21 Trazab 127.00
+    previoPerContainer: 3746.12, // 7.1 Previo ocular (7.2 Previo en ruta: 3405.39)
+    rojoInspectionPerContainer: 7730.78, // 7.5 Desconsolidación y consolidación
+    storageAdminControlFee: 5367.11, // 6.1 Servicio de Administración y Control (cargo único por contenedor al exceder 7 días libres)
     storageBrackets: [
-      { label: 'Días 8 a 15', fromDay: 8, toDay: 15, dailyRate: 1350 },
-      { label: 'Días 16 a 30', fromDay: 16, toDay: 30, dailyRate: 1950 },
-      { label: 'Día 31 en adelante', fromDay: 31, toDay: 999, dailyRate: 2650 },
+      { label: 'Día 8 en adelante (40ft)', fromDay: 8, toDay: 999, dailyRate: 3036.92 }, // 5.2 Contenedor lleno 40/45 pies
     ],
   },
   {
@@ -105,31 +104,33 @@ export const DEFAULT_TERMINAL_TARIFFS = [
     currency: 'MXN',
     freeDays: 7,
     ivaRate: 0.16,
-    baseHandlingPerContainer: 6200,
-    previoPerContainer: 3900,
-    rojoInspectionPerContainer: 5400,
+    baseHandlingPerContainer: 9800,
+    previoPerContainer: 3800,
+    rojoInspectionPerContainer: 7600,
+    storageAdminControlFee: 4800,
     storageBrackets: [
-      { label: 'Días 8 a 15', fromDay: 8, toDay: 15, dailyRate: 1220 },
-      { label: 'Días 16 a 30', fromDay: 16, toDay: 30, dailyRate: 1780 },
-      { label: 'Día 31 en adelante', fromDay: 31, toDay: 999, dailyRate: 2450 },
+      { label: 'Días 8 a 10', fromDay: 8, toDay: 10, dailyRate: 3050 },
+      { label: 'Días 11 a 15', fromDay: 11, toDay: 15, dailyRate: 3950 },
+      { label: 'Día 16 en adelante', fromDay: 16, toDay: 999, dailyRate: 4500 },
     ],
   },
   {
     id: 'ssa_mzo',
-    name: 'SSA México Manzanillo',
+    name: 'SSA Marine México (TEC I Manzanillo)',
     portCode: '160',
     portLabel: 'Manzanillo (160)',
-    tariffYear: '2026',
+    tariffYear: '2026 (14-Sep-2026)',
     currency: 'MXN',
     freeDays: 7,
     ivaRate: 0.16,
-    baseHandlingPerContainer: 14935.36, // Calibrado vs CFDI real SSA 2026 (Control Doc + Seg + Admón + Muellaje + Entrega + Muelle-Patio, sin IVA)
-    previoPerContainer: 4100,
-    rojoInspectionPerContainer: 5600,
+    baseHandlingPerContainer: 10007.43, // 1.2 Costado-Patio 4600.45 + 3.1 Entrega SPF 4010.97 + 31 Muellaje 40ft 340.23 + 32 Ctrl Doc 950.00 + 7.1 Monitoreo 105.78
+    previoPerContainer: 3896.6, // 4.5 Previo ocular (4.6 Previo en ruta: 3251.70)
+    rojoInspectionPerContainer: 7913.46, // 4.1 Desconsolidación y consolidación
+    storageAdminControlFee: 4869.92, // 6. Servicio de Administración y Control (cargo único por contenedor al exceder 7 días libres)
     storageBrackets: [
-      { label: 'Días 8 a 10 (1-3 almac.)', fromDay: 8, toDay: 10, dailyRate: 3127.75 },
-      { label: 'Días 11 a 15 (4-8 almac.)', fromDay: 11, toDay: 15, dailyRate: 4184.51 },
-      { label: 'Día 16 en adelante', fromDay: 16, toDay: 999, dailyRate: 5100 },
+      { label: 'Días 8 a 10 (1–3 almac.)', fromDay: 8, toDay: 10, dailyRate: 3127.75 }, // 5.1.2.1
+      { label: 'Días 11 a 15 (4–8 almac.)', fromDay: 11, toDay: 15, dailyRate: 4184.51 }, // 5.1.2.2
+      { label: 'Día 16 en adelante (9+)', fromDay: 16, toDay: 999, dailyRate: 4601.89 }, // 5.1.2.3
     ],
   },
   {
@@ -141,13 +142,14 @@ export const DEFAULT_TERMINAL_TARIFFS = [
     currency: 'MXN',
     freeDays: 7,
     ivaRate: 0.16,
-    baseHandlingPerContainer: 6400,
-    previoPerContainer: 4000,
-    rojoInspectionPerContainer: 5500,
+    baseHandlingPerContainer: 9600,
+    previoPerContainer: 3800,
+    rojoInspectionPerContainer: 7500,
+    storageAdminControlFee: 4600,
     storageBrackets: [
-      { label: 'Días 8 a 15', fromDay: 8, toDay: 15, dailyRate: 1250 },
-      { label: 'Días 16 a 30', fromDay: 16, toDay: 30, dailyRate: 1850 },
-      { label: 'Día 31 en adelante', fromDay: 31, toDay: 999, dailyRate: 2500 },
+      { label: 'Días 8 a 15', fromDay: 8, toDay: 15, dailyRate: 2800 },
+      { label: 'Días 16 a 30', fromDay: 16, toDay: 30, dailyRate: 3600 },
+      { label: 'Día 31 en adelante', fromDay: 31, toDay: 999, dailyRate: 4200 },
     ],
   },
 ];
@@ -250,6 +252,8 @@ export function calculateTerminalStorageStatus({
       containerCount: count,
       storagePerContainerSubtotal: 0,
       storageAllContainersSubtotal: 0,
+      adminControlPerContainer: 0,
+      adminControlAllContainers: 0,
       storageIva: 0,
       storageGrandTotal: 0,
       baseHandlingAllContainers: Math.round(Number(term?.baseHandlingPerContainer || 0) * count * 100) / 100,
@@ -295,7 +299,13 @@ export function calculateTerminalStorageStatus({
     }
   }
 
-  storagePerContainerSubtotal = Math.round(storagePerContainerSubtotal * 100) / 100;
+  // One-time "Servicio de Administración y Control" fee (Numeral 6 SSA / 6.1 Contecon) triggered ONLY when exceeding freeDays
+  const adminControlPerContainer =
+    chargeableDays > 0 ? Math.round((Number(term?.storageAdminControlFee) || 0) * 100) / 100 : 0;
+  const adminControlAllContainers = Math.round(adminControlPerContainer * count * 100) / 100;
+
+  storagePerContainerSubtotal =
+    Math.round((storagePerContainerSubtotal + adminControlPerContainer) * 100) / 100;
   const storageAllContainersSubtotal = Math.round(storagePerContainerSubtotal * count * 100) / 100;
   const storageIva = Math.round(storageAllContainersSubtotal * ivaRate * 100) / 100;
   const storageGrandTotal = Math.round((storageAllContainersSubtotal + storageIva) * 100) / 100;
@@ -331,6 +341,8 @@ export function calculateTerminalStorageStatus({
     containerCount: count,
     storagePerContainerSubtotal,
     storageAllContainersSubtotal,
+    adminControlPerContainer,
+    adminControlAllContainers,
     storageIva,
     storageGrandTotal,
     baseHandlingAllContainers: Math.round(Number(term?.baseHandlingPerContainer || 0) * count * 100) / 100,
