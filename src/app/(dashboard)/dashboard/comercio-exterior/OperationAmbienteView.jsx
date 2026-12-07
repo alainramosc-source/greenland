@@ -897,7 +897,17 @@ export default function OperationAmbienteView({
         const nextCl = { ...prevCl };
         let clChanged = false;
 
-        if (f.blNumber) {
+        // Only the Bill of Lading ('bl') slot is authoritative for blNumber; Debit Note / Invoice / Packing List
+        // NEVER overwrite an existing BL and NEVER copy a forwarderRef into blNumber!
+        const blIsForwarderRef =
+          f.blNumber &&
+          ((f.forwarderRef && f.blNumber === f.forwarderRef) ||
+            /^\d{3}[A-Z]{3}\d{7}$/.test(String(f.blNumber).trim().toUpperCase()));
+        if (
+          f.blNumber &&
+          !blIsForwarderRef &&
+          (slotType === 'bl' || (!next.blNumber && slotType !== 'debit_note'))
+        ) {
           next.blNumber = f.blNumber;
           filled.push(`BL ${f.blNumber}`);
         }
@@ -934,16 +944,47 @@ export default function OperationAmbienteView({
           clChanged = true;
           filled.push(`Ref. Fwd ${f.forwarderRef}`);
         }
+        // Check if this shipment is part of an already-split multi-dispatch group (same BL / Invoice across sibling tabs)
+        const allSiblings = (latestShipmentsRef.current || shipmentsList || []).filter(
+          (s) => s.shipmentId !== prev.shipmentId
+        );
+        const siblingContainerNums = new Set(
+          allSiblings.flatMap((s) =>
+            (s.containers || [])
+              .map((c) => String(c.containerNumber || '').trim().toUpperCase())
+              .filter(Boolean)
+          )
+        );
+        const sharedGroupSiblings = allSiblings.filter(
+          (s) =>
+            (prev.blNumber && s.blNumber && s.blNumber === prev.blNumber) ||
+            (prev.invoiceNumber && s.invoiceNumber && s.invoiceNumber === prev.invoiceNumber)
+        );
+        const curCntCount = (prev.containers || []).length;
+        const groupTotalCntCount =
+          curCntCount +
+          sharedGroupSiblings.reduce((sum, s) => sum + (s.containers || []).length, 0);
+        const freightRatio =
+          sharedGroupSiblings.length > 0 && curCntCount > 0 && groupTotalCntCount > curCntCount
+            ? curCntCount / groupTotalCntCount
+            : 1;
+
         if (f.oceanFreightPureUsd) {
-          next.oceanFreightPureUsd = String(f.oceanFreightPureUsd);
-          filled.push(`Flete USD $${f.oceanFreightPureUsd}`);
+          const val = Number(f.oceanFreightPureUsd) * freightRatio;
+          next.oceanFreightPureUsd = val.toFixed(2);
+          filled.push(
+            freightRatio < 1
+              ? `Flete prorrateado (${curCntCount}/${groupTotalCntCount} cnt) USD $${val.toFixed(2)}`
+              : `Flete USD $${val.toFixed(2)}`
+          );
         }
         if (f.oceanCarrierChargesUsd) {
-          next.oceanCarrierChargesUsd = String(f.oceanCarrierChargesUsd);
+          next.oceanCarrierChargesUsd = (Number(f.oceanCarrierChargesUsd) * freightRatio).toFixed(2);
         }
         if (f.insuranceUsd) {
-          next.insuranceUsd = String(f.insuranceUsd);
-          filled.push(`Seguro USD $${f.insuranceUsd}`);
+          const val = Number(f.insuranceUsd) * freightRatio;
+          next.insuranceUsd = val.toFixed(2);
+          filled.push(`Seguro USD $${val.toFixed(2)}`);
         }
         if (f.invoiceNumber && slotType !== 'pi_confirmation' && (slotType === 'invoice' || !next.invoiceNumber)) {
           next.invoiceNumber = f.invoiceNumber;
@@ -962,18 +1003,25 @@ export default function OperationAmbienteView({
           next.finalInvoiceTotalUsd = String(f.finalInvoiceTotalUsd);
         }
 
-        // Smart container merge: preserve existing SKU breakdown & dispatch assignments while filling missing seals/weights
+        // Smart container merge: preserve existing SKU breakdown & dispatch assignments while filling missing seals/weights,
+        // and NEVER re-import containers that already live inside another split shipment tab!
         if (Array.isArray(f.containers) && f.containers.length > 0) {
+          const allowedIncoming = f.containers.filter((fc) => {
+            const key = String(fc.containerNumber || '').trim().toUpperCase();
+            return !key || !siblingContainerNums.has(key);
+          });
           const existing = Array.isArray(next.containers) ? next.containers : [];
           if (existing.length === 0) {
-            next.containers = f.containers;
-            filled.push(`${f.containers.length} contenedor(es)`);
+            if (allowedIncoming.length > 0) {
+              next.containers = allowedIncoming;
+              filled.push(`${allowedIncoming.length} contenedor(es)`);
+            }
           } else {
             const byNum = new Map(
               existing.map((c) => [String(c.containerNumber || '').toUpperCase(), c])
             );
             const merged = existing.map((c) => {
-              const hit = f.containers.find(
+              const hit = allowedIncoming.find(
                 (fc) =>
                   String(fc.containerNumber || '').toUpperCase() ===
                   String(c.containerNumber || '').toUpperCase()
@@ -987,7 +1035,7 @@ export default function OperationAmbienteView({
                 type: c.type || hit.type || '40HQ',
               };
             });
-            for (const fc of f.containers) {
+            for (const fc of allowedIncoming) {
               const key = String(fc.containerNumber || '').toUpperCase();
               if (key && !byNum.has(key)) merged.push(fc);
             }
@@ -2021,7 +2069,7 @@ export default function OperationAmbienteView({
                 </div>
 
                 <div className="grid grid-cols-2 gap-2 text-xs">
-                  <div className="col-span-2">
+                  <div>
                     <label className="block text-[10px] font-bold text-slate-500">
                       Bill of Lading (No. BL / Guía) *
                     </label>
@@ -2030,6 +2078,30 @@ export default function OperationAmbienteView({
                       placeholder="Ej. 025G853060"
                       value={ambiente.blNumber || ''}
                       onChange={(e) => setAmbField('blNumber', e.target.value.toUpperCase())}
+                      className="w-full px-2.5 py-1 rounded-lg border border-slate-300 bg-white font-mono font-bold text-xs"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[10px] font-bold text-slate-500">
+                      Ref. Forwarder (Job / Booking)
+                    </label>
+                    <input
+                      type="text"
+                      placeholder="Ej. 002SZH2609090"
+                      value={ambiente.clearanceByScope?.ALL?.forwarderRef || ''}
+                      onChange={(e) => {
+                        const val = e.target.value.toUpperCase();
+                        updateAmbienteDirty((prev) => ({
+                          ...prev,
+                          clearanceByScope: {
+                            ...(prev.clearanceByScope || {}),
+                            ALL: {
+                              ...(prev.clearanceByScope?.ALL || {}),
+                              forwarderRef: val,
+                            },
+                          },
+                        }));
+                      }}
                       className="w-full px-2.5 py-1 rounded-lg border border-slate-300 bg-white font-mono font-bold text-xs"
                     />
                   </div>

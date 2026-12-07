@@ -614,7 +614,7 @@ export async function POST(request) {
         ? [
             'Extract freight & incrementable charges from this Forwarder Debit Note / Ocean Freight Invoice and return ONLY valid JSON with no markdown fences:',
             '{"blNumber":"","forwarderRef":"","oceanFreightPureUsd":"","oceanCarrierChargesUsd":"","insuranceUsd":""}',
-            'Rules: All USD fields must be plain numbers like "13616.00" with no $ or commas. oceanFreightPureUsd is Ocean Freight (O/F). oceanCarrierChargesUsd is sum of origin/destination carrier surcharges in USD (if itemized separately from O/F). insuranceUsd is cargo insurance in USD if present.',
+            'Rules: All USD fields must be plain numbers like "13616.00" with no $ or commas. oceanFreightPureUsd is Ocean Freight (O/F). oceanCarrierChargesUsd is sum of origin/destination carrier surcharges in USD (if itemized separately from O/F). insuranceUsd is cargo insurance in USD if present. forwarderRef is the Forwarder Job No., File No., Debit Note Ref, or Booking Ref (e.g. "002SZH2609090" or "036SZH2610008"). blNumber: ONLY return the carrier Master B/L (MBL) if explicitly distinct from forwarderRef; NEVER copy forwarderRef into blNumber.',
             !isPdf && extracted.extractedTextPreview
               ? `DOCUMENT TEXT:\n${extracted.extractedTextPreview}`
               : '',
@@ -743,6 +743,45 @@ export async function POST(request) {
     if (!extracted.invoiceNumber && (docType === 'invoice' || docType === 'pi_confirmation')) {
       const fromName = extractInvoiceNumberFromFilename(rawFileName);
       if (fromName && !isContainerNumberLike(fromName)) extracted.invoiceNumber = fromName;
+    }
+
+    // Deterministic fallback for Forwarder Ref (Job/Booking/DN Ref like 002SZH2609090 or 036SZH2610007) from text or filename
+    if (!extracted.forwarderRef) {
+      const refText = `${extracted.extractedTextPreview || ''}\n${rawFileName || ''}`;
+      const explicitRef =
+        refText.match(
+          /\b(?:JOB|FILE|OUR\s+REF|REF(?:ERENCE)?|DEBIT\s+NOTE|D\/N|BOOKING)\s*(?:NO\.?|#|:)\s*[:#]?\s*([0-9]{2,4}[A-Z]{2,5}[0-9]{6,10}|[A-Z0-9-]{7,18})\b/i
+        ) ||
+        refText.match(/\b(\d{3}[A-Z]{3}\d{7})\b/);
+      if (explicitRef && explicitRef[1]) {
+        const cand = explicitRef[1].trim().toUpperCase();
+        if (
+          !isContainerNumberLike(cand) &&
+          cand !== extracted.blNumber &&
+          cand !== extracted.invoiceNumber
+        ) {
+          extracted.forwarderRef = cand;
+        }
+      }
+    }
+
+    // Never allow a Forwarder Job/HBL ref (e.g. 036SZH2610008 / 002SZH2609090) to overwrite blNumber on Debit Notes
+    if (
+      extracted.blNumber &&
+      (isDebitDoc ||
+        (extracted.forwarderRef && extracted.blNumber === extracted.forwarderRef) ||
+        /^\d{3}[A-Z]{3}\d{7}$/.test(extracted.blNumber))
+    ) {
+      if (/^\d{3}[A-Z]{3}\d{7}$/.test(extracted.blNumber) && !extracted.forwarderRef) {
+        extracted.forwarderRef = extracted.blNumber;
+      }
+      if (
+        isDebitDoc &&
+        ((extracted.forwarderRef && extracted.blNumber === extracted.forwarderRef) ||
+          /^\d{3}[A-Z]{3}\d{7}$/.test(extracted.blNumber))
+      ) {
+        extracted.blNumber = '';
+      }
     }
 
     const { extractedTextPreview, ...cleanFields } = extracted;
