@@ -24,7 +24,7 @@ export const collaborators = [
     phone: '+52 (844) 105 8692',
     phoneHref: 'tel:+528441058692',
     email: 'alain.ramos@greenland-products.com.mx',
-    portrait: 'alain-ramos.jpg',
+    portrait: 'alain-ramos-redondeado.png',
     whatsapp: 'https://wa.me/528441058692',
   },
 ];
