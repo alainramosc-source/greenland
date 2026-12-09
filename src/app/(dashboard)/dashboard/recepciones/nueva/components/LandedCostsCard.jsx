@@ -1,6 +1,7 @@
 'use client';
 import { DollarSign, Truck, ShieldCheck } from 'lucide-react';
 import { stripVatToSubtotal } from '@/lib/comercio-exterior/inland-freight.mjs';
+import { countContainersFromLabel } from '@/lib/comercio-exterior/freight-analytics.mjs';
 
 const fmt = (n) =>
   Number(n || 0).toLocaleString('es-MX', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
@@ -19,10 +20,24 @@ export default function LandedCostsCard({
   const fields = [
     {
       key: 'freight_maritime',
-      label: 'Flete Marítimo + Seguro (USD)',
+      label: 'Flete Marítimo Puro (USD)',
       isUsd: true,
       canStripVat: false,
-      hint: 'Flete puro + cargos naviera + seguro mercancía en USD (a TC Flete)',
+      hint: 'Tarifa limpia de flete oceánico (Ocean Freight) a TC Flete — historial puro sin recargos',
+    },
+    {
+      key: 'shipping_line_charges',
+      label: 'Cargos de Naviera / Forwarder (USD)',
+      isUsd: true,
+      canStripVat: false,
+      hint: 'THC, BL fee, AMS, ENS, BAF, DTHC y recargos de origen/destino en USD (a TC Flete)',
+    },
+    {
+      key: 'cargo_insurance',
+      label: 'Seguro de Mercancía (USD)',
+      isUsd: true,
+      canStripVat: false,
+      hint: 'Prima de seguro internacional de carga en USD (a TC Flete · Incrementable Art. 65 LA)',
     },
     {
       key: 'freight_national',
@@ -86,6 +101,13 @@ export default function LandedCostsCard({
   };
 
   const freightSinIvaNum = Number(form.freight_national) || 0;
+  const totalMaritimeUsd =
+    (Number(form.freight_maritime) || 0) +
+    (Number(form.shipping_line_charges) || 0) +
+    (Number(form.cargo_insurance) || 0);
+  const tcFreightNum = Number(form.exchange_rate_freight) || 1;
+  const containerInfo = countContainersFromLabel(form.container_label);
+  const detectedContainerCount = containerInfo.count;
 
   return (
     <div className="bg-white/70 backdrop-blur-xl border border-white/60 shadow-xl rounded-3xl p-6 sm:p-7 mb-6">
@@ -183,6 +205,13 @@ export default function LandedCostsCard({
                 )}
               </div>
               {hint && <p className="text-[10px] text-slate-400 mt-1 m-0">{hint}</p>}
+              {key === 'freight_maritime' && valNum > 0 && detectedContainerCount > 0 && (
+                <p className="text-[10px] text-blue-700 font-mono font-bold mt-0.5 m-0">
+                  {detectedContainerCount}{' '}
+                  {detectedContainerCount === 1 ? 'contenedor detectado' : 'contenedores detectados'} · $
+                  {fmt(valNum / detectedContainerCount)} USD / ctr
+                </p>
+              )}
               {canStripVat && valNum > 0 && (
                 <p className="text-[10px] text-slate-500 font-mono mt-0.5 m-0">
                   Ref. c/16% IVA: ${fmt(valNum * 1.16)}
@@ -192,6 +221,27 @@ export default function LandedCostsCard({
           );
         })}
       </div>
+
+      {/* Subtotal USD breakdown bar (Ocean Freight + Carrier Charges + Cargo Insurance) */}
+      {totalMaritimeUsd > 0 && (
+        <div className="mt-4 px-4 py-2.5 rounded-2xl bg-blue-50/70 border border-blue-200/80 flex flex-wrap items-center justify-between gap-2 text-xs text-blue-900">
+          <span className="font-semibold">
+            Total Marítimo + Cargos + Seguro (USD):{' '}
+            <strong className="font-mono font-black">${fmt(totalMaritimeUsd)} USD</strong>
+            <span className="text-blue-700/80 ml-2 text-[11px]">
+              (Flete ${fmt(form.freight_maritime)} + Naviera ${fmt(form.shipping_line_charges)} + Seguro ${fmt(form.cargo_insurance)})
+            </span>
+            {detectedContainerCount > 1 && (
+              <span className="ml-2 px-2 py-0.5 rounded-md bg-white/80 border border-blue-200 font-mono font-bold text-[11px] text-blue-800">
+                ${fmt(totalMaritimeUsd / detectedContainerCount)} USD/ctr ({detectedContainerCount} ctrs)
+              </span>
+            )}
+          </span>
+          <span className="font-mono font-black text-blue-800">
+            ≈ ${fmt(totalMaritimeUsd * tcFreightNum)} MXN <span className="font-normal text-[11px]">(TC {tcFreightNum})</span>
+          </span>
+        </div>
+      )}
 
       {/* GLO Service Order Payable Amount vs SIN IVA Inventory Cost */}
       {!form.freight_external && freightSinIvaNum > 0 && (
@@ -208,13 +258,13 @@ export default function LandedCostsCard({
           <div className="flex flex-wrap items-center gap-2">
             <select
               aria-label="Cálculo de orden de servicio de flete"
-              value={form.freight_order_tax_mode || 'net_with_ret'}
+              value={form.freight_order_tax_mode || 'with_iva'}
               onChange={(e) => setForm((f) => ({ ...f, freight_order_tax_mode: e.target.value }))}
               disabled={isDisabled}
               className="px-3 py-2 rounded-xl border border-slate-300 bg-white text-xs font-bold text-slate-800 outline-none focus:ring-2 focus:ring-[#6a9a04]/30 disabled:opacity-60"
             >
-              <option value="net_with_ret">Neto a pagar (+16% IVA − 4% Ret.)</option>
-              <option value="with_iva">Total factura (+16% IVA sin ret.)</option>
+              <option value="with_iva">Total factura (+16% IVA — Servicio Logístico GLO)</option>
+              <option value="net_with_ret">Autotransporte c/Ret. (+16% IVA − 4% Ret.)</option>
               <option value="sin_iva">Mismo monto SIN IVA</option>
             </select>
             <div className="px-3 py-2 rounded-xl bg-emerald-50 border border-emerald-200 font-mono font-black text-emerald-900 text-xs">

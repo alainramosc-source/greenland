@@ -7,6 +7,7 @@ import {
   buildDynamicInlandTariffs,
   computeInlandFiscalSummary,
 } from '@/lib/comercio-exterior/inland-freight.mjs';
+import { extractShipmentsFromPO } from '@/lib/comercio-exterior/operation-ambiente.mjs';
 
 export const cleanOperationNumber = (rawOp) => {
   if (!rawOp) return '';
@@ -94,8 +95,10 @@ export function useReceptionForm() {
     operation_number: '',
     customs_broker_ref: '',
     freight_maritime: '',
+    shipping_line_charges: '',
+    cargo_insurance: '',
     freight_national: '',
-    freight_order_tax_mode: editId ? 'sin_iva' : 'net_with_ret', // 'net_with_ret' (+16% -4% = 1.12) | 'with_iva' (+16% = 1.16) | 'sin_iva' (1.00)
+    freight_order_tax_mode: editId ? 'sin_iva' : 'with_iva', // 'with_iva' (+16% = 1.16, GLO Servicio Logístico) | 'net_with_ret' (+16% -4% = 1.12) | 'sin_iva' (1.00)
     freight_external: false, // true = transportista externo/no frecuente: no se genera orden de flete
     freight_external_carrier: '',
     import_taxes: '',
@@ -112,6 +115,8 @@ export function useReceptionForm() {
   // Multi-PO State: [{ id, po_number, supplier_id, supplier_name, destination_warehouse_id, is_final }]
   const [linkedPOs, setLinkedPOs] = useState([]);
   const [items, setItems] = useState([]); // [{ id, product_id, name, sku, quantity, warehouse_id, purchase_order_id, po_number, unit_origin_cost, unit_pro_price }]
+  const [loadingPoItems, setLoadingPoItems] = useState(false);
+  const [poLoadFeedback, setPoLoadFeedback] = useState(null);
   const [isFinalReception, setIsFinalReception] = useState(false);
   const [productSearch, setProductSearch] = useState('');
   const [searchResults, setSearchResults] = useState([]);
@@ -208,13 +213,14 @@ export function useReceptionForm() {
         .single();
 
       if (reception) {
+        const resolvedLinkedPOs = [];
         if (reception.purchase_order_id) {
           let matchedPo = posList.find(p => p.id === reception.purchase_order_id);
           if (!matchedPo) {
             // PO ya cerrada: no viene en la lista de POs activas
             const { data: singlePo } = await supabase
               .from('purchase_orders')
-              .select('id, po_number, status, supplier_id, destination_code')
+              .select('id, po_number, status, supplier_id, destination_code, notes')
               .eq('id', reception.purchase_order_id)
               .single();
             if (singlePo) {
@@ -222,21 +228,25 @@ export function useReceptionForm() {
               posList.push(matchedPo);
             }
           }
-          if (matchedPo) setLinkedPOs([toLinkedPO(matchedPo)]);
+          if (matchedPo) resolvedLinkedPOs.push(toLinkedPO(matchedPo));
         }
 
         if (reception.linked_purchase_orders?.length) {
           const { data: savedPOs, error: savedPOError } = await supabase.from('purchase_orders')
-            .select('id, po_number, status, supplier_id, destination_code')
+            .select('id, po_number, status, supplier_id, destination_code, notes')
             .in('id', reception.linked_purchase_orders.map(po => po.id));
           if (savedPOError) throw savedPOError;
           const enriched = (savedPOs || []).map(enrichPO);
           enriched.forEach(po => { if (!posList.some(p => p.id === po.id)) posList.push(po); });
-          setLinkedPOs(reception.linked_purchase_orders.map(link => ({
-            ...toLinkedPO(enriched.find(po => po.id === link.id) || link),
-            is_final: !!link.is_final,
-          })));
+          resolvedLinkedPOs.length = 0;
+          reception.linked_purchase_orders.forEach(link => {
+            resolvedLinkedPOs.push({
+              ...toLinkedPO(enriched.find(po => po.id === link.id) || link),
+              is_final: !!link.is_final,
+            });
+          });
         }
+        if (resolvedLinkedPOs.length > 0) setLinkedPOs(resolvedLinkedPOs);
 
         setForm({
           supplier_id: reception.supplier_id || '',
@@ -250,8 +260,10 @@ export function useReceptionForm() {
           operation_number: reception.operation_number || '',
           customs_broker_ref: reception.customs_broker_ref || '',
           freight_maritime: reception.freight_maritime || '',
+          shipping_line_charges: reception.shipping_line_charges || '',
+          cargo_insurance: reception.cargo_insurance || '',
           freight_national: reception.freight_national || '',
-          freight_order_tax_mode: reception.status === 'completed' ? 'sin_iva' : 'net_with_ret',
+          freight_order_tax_mode: reception.status === 'completed' ? 'sin_iva' : 'with_iva',
           freight_external: !!reception.freight_external,
           freight_external_carrier: reception.freight_external_carrier || '',
           import_taxes: reception.import_taxes || '',
@@ -270,18 +282,121 @@ export function useReceptionForm() {
           supabase.from('reception_documents').select('*').eq('reception_id', editId).order('created_at'),
         ]);
 
-        setItems((existingItems || []).map(i => ({
-          id: i.id,
-          product_id: i.product_id,
-          name: i.product?.name,
-          sku: i.product?.sku,
-          quantity: i.quantity,
-          warehouse_id: i.warehouse_id || reception.warehouse_id || '',
-          purchase_order_id: i.purchase_order_id || reception.purchase_order_id || null,
-          unit_origin_cost: i.unit_origin_cost || '',
-          unit_pro_price: i.unit_pro_price || '',
-        })));
-        setDocuments(existingDocs || []);
+        if ((existingItems || []).length > 0) {
+          // NEVER overwrite or touch already-captured items!
+          setItems((existingItems || []).map(i => ({
+            id: i.id,
+            product_id: i.product_id,
+            name: i.product?.name,
+            sku: i.product?.sku,
+            quantity: i.quantity,
+            warehouse_id: i.warehouse_id || reception.warehouse_id || '',
+            purchase_order_id: i.purchase_order_id || reception.purchase_order_id || null,
+            unit_origin_cost: i.unit_origin_cost || '',
+            unit_pro_price: i.unit_pro_price || '',
+          })));
+        } else if (reception.status === 'draft' && resolvedLinkedPOs.length > 0) {
+          // Draft pre-reception created from Foreign Trade with 0 saved items:
+          // Auto-preload items from linked PO(s) (+ any Multi-PO consolidated linkedPoIds) WITHOUT touching any header/cost/doc field!
+          const poIdsToLoad = resolvedLinkedPOs.map(p => p.id);
+          // Also check if primary PO has consolidated Multi-PO secondary IDs in FT_AMBIENTE
+          try {
+            const { data: hostPoRow } = await supabase
+              .from('purchase_orders')
+              .select('id, notes')
+              .eq('id', resolvedLinkedPOs[0].id)
+              .maybeSingle();
+            if (hostPoRow?.notes && String(hostPoRow.notes).includes('FT_AMBIENTE:')) {
+              const ftShipments = extractShipmentsFromPO(hostPoRow);
+              const extraConsolidatedIds = Array.from(
+                new Set(
+                  ftShipments
+                    .flatMap(sh => Array.isArray(sh.linkedPoIds) ? sh.linkedPoIds : [])
+                    .map(String)
+                    .filter(id => id && !poIdsToLoad.map(String).includes(id))
+                )
+              );
+              if (extraConsolidatedIds.length > 0) {
+                const { data: extraPoRows } = await supabase
+                  .from('purchase_orders')
+                  .select('id, po_number, status, supplier_id, destination_code')
+                  .in('id', extraConsolidatedIds);
+                for (const epo of (extraPoRows || []).map(enrichPO)) {
+                  if (!posList.some(p => p.id === epo.id)) posList.push(epo);
+                  resolvedLinkedPOs.push(toLinkedPO(epo));
+                  poIdsToLoad.push(epo.id);
+                }
+                setLinkedPOs([...resolvedLinkedPOs]);
+              }
+            }
+          } catch {
+            // Best-effort Multi-PO detection
+          }
+
+          const preloadedItems = [];
+          const fallbackAllItems = [];
+          for (const pid of poIdsToLoad) {
+            try {
+              const { items: fetchedPoItems, allItems: fetchedAllItems } = await fetchPOItems(
+                pid,
+                reception.warehouse_id || '',
+                allWarehouses,
+                { productsCatalog: productsRes.data || [] }
+              );
+              preloadedItems.push(...fetchedPoItems);
+              fallbackAllItems.push(...fetchedAllItems);
+            } catch (preloadErr) {
+              console.warn('Auto-preload PO items failed for', pid, preloadErr);
+            }
+          }
+          setItems(preloadedItems);
+          if (preloadedItems.length > 0) {
+            setPoLoadFeedback({
+              type: 'success',
+              text: `Se precargaron ${preloadedItems.length} partidas desde la(s) PO(s) vinculadas sin modificar tus datos capturados.`,
+            });
+          } else if (fallbackAllItems.length > 0) {
+            setPoLoadFeedback({
+              type: 'warning',
+              text: 'La PO vinculada figura con saldo pendiente en 0 (por recepciones previas). Usa "Cargar productos de PO" si deseas jalar sus partidas originales y ajustar cantidades.',
+            });
+          }
+        } else {
+          setItems([]);
+        }
+        // Silently auto-clean historical duplicate rows created by prior dispatch splits
+        // (root cause already fixed in OperationAmbienteView; keep earliest canonical copy of each doc)
+        const rawDocs = existingDocs || [];
+        const seenDocKeys = new Set();
+        const canonicalDocs = [];
+        const legacyDuplicateDocs = [];
+        for (const doc of rawDocs) {
+          const k = `${String(doc.file_type || 'other').toLowerCase()}::${String(doc.file_name || '').trim().toLowerCase()}`;
+          if (seenDocKeys.has(k)) {
+            legacyDuplicateDocs.push(doc);
+          } else {
+            seenDocKeys.add(k);
+            canonicalDocs.push(doc);
+          }
+        }
+        setDocuments(canonicalDocs);
+        if (legacyDuplicateDocs.length > 0 && reception.status === 'draft') {
+          const dupIds = legacyDuplicateDocs.map(d => d.id).filter(Boolean);
+          const dupPaths = legacyDuplicateDocs.map(d => d.storage_path).filter(Boolean);
+          // Fire-and-forget background cleanup so historical drafts self-heal cleanly
+          (async () => {
+            try {
+              if (dupPaths.length > 0) {
+                await supabase.storage.from('reception-docs').remove(dupPaths);
+              }
+              if (dupIds.length > 0) {
+                await supabase.from('reception_documents').delete().in('id', dupIds);
+              }
+            } catch {
+              // Non-fatal cleanup
+            }
+          })();
+        }
       }
     }
 
@@ -296,59 +411,263 @@ export function useReceptionForm() {
     setLoading(false);
   };
 
-  // Helper to fetch PO items with pending quantities
-  const fetchPOItems = async (poId, defaultWarehouseFallback = '') => {
-    const { data: po } = await supabase
+  // Helper to fetch PO items with pending quantities (resilient + direct fallback)
+  const fetchPOItems = async (poId, defaultWarehouseFallback = '', whList = warehouses, options = {}) => {
+    const { includeAlreadyReceived = false, productsCatalog = products } = options;
+    const { data: po, error: poError } = await supabase
       .from('purchase_orders')
-      .select('*, items:purchase_order_items(product_id, quantity, unit_price_usd, products(name, sku))')
+      .select('*, items:purchase_order_items(id, product_id, quantity, unit_price_usd, products(name, sku))')
       .eq('id', poId)
       .single();
-    if (!po) return { po: null, items: [] };
 
-    const receivedMap = {};
-    if (po.status === 'partially_received') {
-      // Explicit line links include secondary POs in Full receptions.
-      const { data: linkedItems, error: linkedError } = await supabase
-        .from('container_reception_items')
-        .select('product_id, quantity, reception:container_receptions!inner(status)')
-        .eq('purchase_order_id', poId)
-        .eq('reception.status', 'completed');
-      if (linkedError) throw linkedError;
-      for (const ri of linkedItems || []) {
-        receivedMap[ri.product_id] = (receivedMap[ri.product_id] || 0) + Number(ri.quantity);
+    if (poError) {
+      console.error('fetchPOItems purchase_orders error:', poError);
+    }
+
+    let resolvedPo = po;
+    let rawItems = Array.isArray(po?.items) ? po.items : [];
+
+    // Fallback: query purchase_order_items directly if nested select returned empty or errored
+    if (!resolvedPo || rawItems.length === 0) {
+      if (!resolvedPo) {
+        const { data: plainPo } = await supabase
+          .from('purchase_orders')
+          .select('id, po_number, status, supplier_id, destination_code, notes')
+          .eq('id', poId)
+          .maybeSingle();
+        resolvedPo = plainPo || null;
       }
-      // Older receptions have only the header link.
-      const { data: pastReceptions, error: pastError } = await supabase
-        .from('container_receptions').select('id')
-        .eq('purchase_order_id', poId).eq('status', 'completed');
-      if (pastError) throw pastError;
-      if (pastReceptions?.length) {
-        const { data: legacyItems, error: legacyError } = await supabase
-          .from('container_reception_items').select('product_id, quantity')
-          .in('reception_id', pastReceptions.map(rec => rec.id)).is('purchase_order_id', null);
-        if (legacyError) throw legacyError;
-        for (const ri of legacyItems || []) {
-          receivedMap[ri.product_id] = (receivedMap[ri.product_id] || 0) + Number(ri.quantity);
+      if (resolvedPo) {
+        const { data: directItems, error: directErr } = await supabase
+          .from('purchase_order_items')
+          .select('id, product_id, quantity, unit_price_usd, products(name, sku)')
+          .eq('purchase_order_id', poId);
+        if (directErr) {
+          console.error('fetchPOItems direct purchase_order_items error:', directErr);
+        } else if (Array.isArray(directItems) && directItems.length > 0) {
+          rawItems = directItems;
         }
       }
     }
 
-    const assignedWarehouse = getWarehouseFromCode(po.destination_code, warehouses) || defaultWarehouseFallback || '';
-    const remaining = (po.items || [])
+    if (!resolvedPo) {
+      return { po: null, items: [], allItems: [], remainingItems: [], error: poError?.message || 'PO no encontrada' };
+    }
+
+    const receivedMap = {};
+    if (resolvedPo.status === 'partially_received') {
+      try {
+        // Explicit line links include secondary POs in Full receptions.
+        const { data: linkedItems, error: linkedError } = await supabase
+          .from('container_reception_items')
+          .select('product_id, quantity, reception:container_receptions!inner(status)')
+          .eq('purchase_order_id', poId)
+          .eq('reception.status', 'completed');
+        if (linkedError) {
+          console.warn('fetchPOItems linkedItems query warning:', linkedError);
+        } else {
+          for (const ri of linkedItems || []) {
+            receivedMap[ri.product_id] = (receivedMap[ri.product_id] || 0) + Number(ri.quantity || 0);
+          }
+        }
+        // Older receptions have only the header link.
+        const { data: pastReceptions, error: pastError } = await supabase
+          .from('container_receptions')
+          .select('id')
+          .eq('purchase_order_id', poId)
+          .eq('status', 'completed');
+        if (pastError) {
+          console.warn('fetchPOItems pastReceptions query warning:', pastError);
+        } else if (pastReceptions?.length) {
+          const { data: legacyItems, error: legacyError } = await supabase
+            .from('container_reception_items')
+            .select('product_id, quantity')
+            .in('reception_id', pastReceptions.map(rec => rec.id))
+            .is('purchase_order_id', null);
+          if (legacyError) {
+            console.warn('fetchPOItems legacyItems query warning:', legacyError);
+          } else {
+            for (const ri of legacyItems || []) {
+              receivedMap[ri.product_id] = (receivedMap[ri.product_id] || 0) + Number(ri.quantity || 0);
+            }
+          }
+        }
+      } catch (receivedErr) {
+        console.warn('fetchPOItems receivedMap calculation failed, using full quantities:', receivedErr);
+      }
+    }
+
+    const catalogById = Object.fromEntries((productsCatalog || []).map(p => [p.id, p]));
+    const assignedWarehouse = getWarehouseFromCode(resolvedPo.destination_code, whList) || defaultWarehouseFallback || '';
+
+    const allItems = rawItems
+      .map(i => {
+        const catProd = catalogById[i.product_id];
+        const orderedQty = Number(i.quantity) || 0;
+        return {
+          product_id: i.product_id,
+          name: i.products?.name || catProd?.name || '',
+          sku: i.products?.sku || catProd?.sku || '',
+          quantity: orderedQty,
+          warehouse_id: assignedWarehouse,
+          purchase_order_id: resolvedPo.id,
+          po_number: resolvedPo.po_number,
+          unit_origin_cost: i.unit_price_usd ?? '',
+          unit_pro_price: '',
+        };
+      })
+      .filter(i => i.product_id && i.quantity > 0);
+
+    const remainingItems = allItems
       .map(i => ({
-        product_id: i.product_id,
-        name: i.products?.name || '',
-        sku: i.products?.sku || '',
+        ...i,
         quantity: i.quantity - (receivedMap[i.product_id] || 0),
-        warehouse_id: assignedWarehouse,
-        purchase_order_id: po.id,
-        po_number: po.po_number,
-        unit_origin_cost: i.unit_price_usd || '',
-        unit_pro_price: '',
       }))
       .filter(i => i.quantity > 0);
 
-    return { po, items: remaining };
+    return {
+      po: resolvedPo,
+      items: includeAlreadyReceived ? allItems : remainingItems,
+      allItems,
+      remainingItems,
+      error: null,
+    };
+  };
+
+  // Non-destructive manual/on-demand loader: NEVER modifies form, documents, or existing items.
+  const loadItemsFromLinkedPOs = async () => {
+    const targetPoIds = Array.from(
+      new Set(
+        [
+          ...linkedPOs.map(p => p.id),
+          ...(form.purchase_order_id ? [form.purchase_order_id] : []),
+        ].filter(Boolean)
+      )
+    );
+    if (targetPoIds.length === 0) {
+      setPoLoadFeedback({
+        type: 'warning',
+        text: 'Primero vincula una Orden de Compra (PO) en la parte superior.',
+      });
+      return;
+    }
+
+    setLoadingPoItems(true);
+    setPoLoadFeedback(null);
+    try {
+      // Best-effort: detect Multi-PO consolidated IDs from primary PO FT_AMBIENTE without touching form
+      const expandedPoIds = [...targetPoIds];
+      try {
+        const { data: hostPoRow } = await supabase
+          .from('purchase_orders')
+          .select('id, notes')
+          .eq('id', targetPoIds[0])
+          .maybeSingle();
+        if (hostPoRow?.notes && String(hostPoRow.notes).includes('FT_AMBIENTE:')) {
+          const ftShipments = extractShipmentsFromPO(hostPoRow);
+          const extraIds = Array.from(
+            new Set(
+              ftShipments
+                .flatMap(sh => Array.isArray(sh.linkedPoIds) ? sh.linkedPoIds : [])
+                .map(String)
+                .filter(id => id && !expandedPoIds.map(String).includes(id))
+            )
+          );
+          if (extraIds.length > 0) {
+            const { data: extraPoRows } = await supabase
+              .from('purchase_orders')
+              .select('id, po_number, status, supplier_id, destination_code')
+              .in('id', extraIds);
+            const extraLinked = [];
+            for (const epo of extraPoRows || []) {
+              expandedPoIds.push(epo.id);
+              extraLinked.push(toLinkedPO(epo, getWarehouseFromCode(epo.destination_code, warehouses)));
+            }
+            if (extraLinked.length > 0) {
+              setLinkedPOs(prev => {
+                const existingIds = new Set(prev.map(p => p.id));
+                return [...prev, ...extraLinked.filter(p => !existingIds.has(p.id))];
+              });
+            }
+          }
+        }
+      } catch {
+        // Ignore Multi-PO lookup error
+      }
+
+      const existingKeys = new Set(
+        items.map(i => `${i.purchase_order_id || form.purchase_order_id || ''}::${i.product_id}`)
+      );
+
+      const newRemaining = [];
+      const newAllFallback = [];
+      let totalFoundInDb = 0;
+
+      for (const pid of expandedPoIds) {
+        const res = await fetchPOItems(pid, form.warehouse_id || '', warehouses, {
+          productsCatalog: products,
+        });
+        totalFoundInDb += res.allItems.length;
+        for (const row of res.remainingItems) {
+          const key = `${row.purchase_order_id || ''}::${row.product_id}`;
+          if (!existingKeys.has(key)) newRemaining.push(row);
+        }
+        for (const row of res.allItems) {
+          const key = `${row.purchase_order_id || ''}::${row.product_id}`;
+          if (!existingKeys.has(key)) newAllFallback.push(row);
+        }
+      }
+
+      if (newRemaining.length > 0) {
+        setItems(prev => [...prev, ...newRemaining]);
+        setPoLoadFeedback({
+          type: 'success',
+          text: `✅ Se cargaron ${newRemaining.length} partidas desde la(s) PO(s) vinculadas. Ningún campo capturado fue modificado.`,
+        });
+        return;
+      }
+
+      if (newAllFallback.length > 0) {
+        const ok = window.confirm(
+          `Las partidas de la(s) PO(s) vinculadas ya figuran como recibidas en otra recepción (saldo pendiente = 0).\n\n` +
+          `¿Deseas cargar de todos modos las ${newAllFallback.length} partidas originales de la PO para ajustar las cantidades manualmente?\n` +
+          `(No se borrará ningún dato que ya tengas capturado.)`
+        );
+        if (ok) {
+          setItems(prev => [...prev, ...newAllFallback]);
+          setPoLoadFeedback({
+            type: 'success',
+            text: `✅ Se cargaron ${newAllFallback.length} partidas originales de la PO. Ajusta las cantidades si corresponde.`,
+          });
+        } else {
+          setPoLoadFeedback({
+            type: 'warning',
+            text: 'No se agregaron partidas porque el saldo pendiente de la PO es 0.',
+          });
+        }
+        return;
+      }
+
+      if (totalFoundInDb > 0) {
+        setPoLoadFeedback({
+          type: 'info',
+          text: 'Todas las partidas de la(s) PO(s) vinculadas ya están presentes en la tabla.',
+        });
+      } else {
+        setPoLoadFeedback({
+          type: 'warning',
+          text: 'La Orden de Compra vinculada no tiene partidas registradas en purchase_order_items.',
+        });
+      }
+    } catch (err) {
+      console.error('loadItemsFromLinkedPOs error:', err);
+      setPoLoadFeedback({
+        type: 'warning',
+        text: `No se pudieron cargar las partidas de la PO: ${err?.message || 'Error inesperado'}`,
+      });
+    } finally {
+      setLoadingPoItems(false);
+    }
   };
 
   // Handle Primary PO selection change
@@ -551,7 +870,7 @@ export function useReceptionForm() {
   }, [items]);
   const totalOriginCostMXN = totalOriginCostUSD * tcGoods;
   const totalAdditionalCosts =
-    toNum(form.freight_maritime) * tcFreight +
+    (toNum(form.freight_maritime) + toNum(form.shipping_line_charges) + toNum(form.cargo_insurance)) * tcFreight +
     toNum(form.freight_national) +
     toNum(form.import_taxes) +
     toNum(form.port_handling) +
@@ -567,12 +886,13 @@ export function useReceptionForm() {
   );
 
   // Separate GLO Service Order payable amount from NIF C-4 SIN IVA inventory cost
+  // GLO Shipping & Services invoices under Servicio Logístico (81141601): +16% IVA, 0% retention (default 'with_iva')
   const freightServiceOrderAmount = useMemo(() => {
     const baseSinIva = toNum(form.freight_national);
     if (baseSinIva <= 0) return 0;
-    const mode = form.freight_order_tax_mode || 'net_with_ret';
+    const mode = form.freight_order_tax_mode || 'with_iva';
     if (mode === 'sin_iva') return Math.round(baseSinIva * 100) / 100;
-    const retention = mode === 'with_iva' ? 0 : 0.04;
+    const retention = mode === 'net_with_ret' ? 0.04 : 0;
     return computeInlandFiscalSummary(baseSinIva, 0.16, retention).netPayableToCarrierMxn;
   }, [form.freight_national, form.freight_order_tax_mode]);
 
@@ -701,6 +1021,8 @@ export function useReceptionForm() {
     customs_broker_ref: form.customs_broker_ref || null,
     reception_date: form.reception_date,
     freight_maritime: toNum(form.freight_maritime),
+    shipping_line_charges: toNum(form.shipping_line_charges),
+    cargo_insurance: toNum(form.cargo_insurance),
     freight_national: toNum(form.freight_national),
     freight_external: !!form.freight_external,
     freight_external_carrier: form.freight_external ? (form.freight_external_carrier?.trim() || null) : null,
@@ -1029,6 +1351,9 @@ export function useReceptionForm() {
     addSecondaryPO,
     removeLinkedPO,
     togglePOFinal,
+    loadingPoItems,
+    poLoadFeedback,
+    loadItemsFromLinkedPOs,
     isFinalReception,
     setIsFinalReception,
     productSearch,

@@ -26,6 +26,9 @@ export default function NuevaRecepcionPage() {
     addSecondaryPO,
     removeLinkedPO,
     togglePOFinal,
+    loadingPoItems,
+    poLoadFeedback,
+    loadItemsFromLinkedPOs,
     isFinalReception,
     setIsFinalReception,
     productSearch,
@@ -154,6 +157,9 @@ export default function NuevaRecepcionPage() {
         warehouses={warehouses}
         defaultWarehouseId={form.warehouse_id}
         linkedPOs={linkedPOs}
+        loadingPoItems={loadingPoItems}
+        poLoadFeedback={poLoadFeedback}
+        onLoadFromLinkedPOs={loadItemsFromLinkedPOs}
         isDistributorPro={!!form.distributor_id}
         isCompleted={isCompleted}
         isAuthorized={isAuthorized}

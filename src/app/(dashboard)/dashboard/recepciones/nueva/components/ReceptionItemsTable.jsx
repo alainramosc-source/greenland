@@ -1,12 +1,15 @@
 'use client';
 import { useState } from 'react';
-import { Package, Search, Plus, Trash2, Camera, QrCode, Warehouse, CheckSquare, Square, FileText } from 'lucide-react';
+import { Package, Search, Plus, Trash2, Camera, QrCode, Warehouse, CheckSquare, Square, FileText, Download, Loader2 } from 'lucide-react';
 
 export default function ReceptionItemsTable({
   items,
   warehouses,
   defaultWarehouseId,
   linkedPOs = [],
+  loadingPoItems = false,
+  poLoadFeedback = null,
+  onLoadFromLinkedPOs,
   isDistributorPro,
   isCompleted,
   isAuthorized,
@@ -118,29 +121,52 @@ export default function ReceptionItemsTable({
       {/* Entry Mode Toggle */}
       {!isCompleted && (
         <div className="flex items-center justify-between flex-wrap gap-3 mb-4">
-          <div className="flex gap-1 bg-white/80 rounded-xl p-1 border border-slate-200 shadow-sm">
-            <button
-              type="button"
-              onClick={() => setEntryMode('manual')}
-              className={`flex items-center gap-2 px-4 py-2 rounded-lg text-xs font-bold transition-all border-none cursor-pointer ${
-                entryMode === 'manual'
-                  ? 'bg-[#6a9a04] text-white shadow-sm'
-                  : 'bg-transparent text-slate-600 hover:text-slate-900'
-              }`}
-            >
-              Manual
-            </button>
-            <button
-              type="button"
-              onClick={() => setEntryMode('scan')}
-              className={`flex items-center gap-2 px-4 py-2 rounded-lg text-xs font-bold transition-all border-none cursor-pointer ${
-                entryMode === 'scan'
-                  ? 'bg-[#6a9a04] text-white shadow-sm'
-                  : 'bg-transparent text-slate-600 hover:text-slate-900'
-              }`}
-            >
-              <QrCode size={14} /> Escaneo de Código
-            </button>
+          <div className="flex items-center gap-2 flex-wrap">
+            <div className="flex gap-1 bg-white/80 rounded-xl p-1 border border-slate-200 shadow-sm">
+              <button
+                type="button"
+                onClick={() => setEntryMode('manual')}
+                className={`flex items-center gap-2 px-4 py-2 rounded-lg text-xs font-bold transition-all border-none cursor-pointer ${
+                  entryMode === 'manual'
+                    ? 'bg-[#6a9a04] text-white shadow-sm'
+                    : 'bg-transparent text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                Manual
+              </button>
+              <button
+                type="button"
+                onClick={() => setEntryMode('scan')}
+                className={`flex items-center gap-2 px-4 py-2 rounded-lg text-xs font-bold transition-all border-none cursor-pointer ${
+                  entryMode === 'scan'
+                    ? 'bg-[#6a9a04] text-white shadow-sm'
+                    : 'bg-transparent text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                <QrCode size={14} /> Escaneo de Código
+              </button>
+            </div>
+
+            {linkedPOs.length > 0 && typeof onLoadFromLinkedPOs === 'function' && (
+              <button
+                type="button"
+                onClick={onLoadFromLinkedPOs}
+                disabled={loadingPoItems}
+                title="Jala las partidas y costos FOB de la(s) PO(s) vinculadas sin borrar ni modificar tus datos capturados"
+                className="flex items-center gap-1.5 px-3.5 py-2.5 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-300 rounded-xl text-xs font-bold cursor-pointer transition-all shadow-sm disabled:opacity-60"
+              >
+                {loadingPoItems ? (
+                  <Loader2 size={14} className="animate-spin shrink-0" />
+                ) : (
+                  <Download size={14} className="shrink-0" />
+                )}
+                <span>
+                  {loadingPoItems
+                    ? 'Cargando partidas...'
+                    : `Cargar productos de ${linkedPOs.length === 1 ? linkedPOs[0].po_number : `${linkedPOs.length} POs vinculadas`}`}
+                </span>
+              </button>
+            )}
           </div>
 
           {/* Batch warehouse assignment toolbar */}
@@ -171,6 +197,44 @@ export default function ReceptionItemsTable({
               </button>
             </div>
           )}
+        </div>
+      )}
+
+      {/* Feedback from PO items loader */}
+      {poLoadFeedback?.text && (
+        <div
+          className={`mb-4 px-4 py-2.5 rounded-xl text-xs font-semibold border ${
+            poLoadFeedback.type === 'success'
+              ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+              : poLoadFeedback.type === 'warning'
+              ? 'bg-amber-50 border-amber-200 text-amber-800'
+              : 'bg-blue-50 border-blue-200 text-blue-800'
+          }`}
+        >
+          {poLoadFeedback.text}
+        </div>
+      )}
+
+      {/* Non-destructive empty-state helper when PO is linked but items are still empty */}
+      {!isCompleted && items.length === 0 && linkedPOs.length > 0 && typeof onLoadFromLinkedPOs === 'function' && (
+        <div className="mb-4 p-4 rounded-2xl bg-amber-50/80 border border-amber-200 flex items-center justify-between flex-wrap gap-3">
+          <div className="text-xs text-amber-900">
+            <strong className="block font-bold">
+              {linkedPOs.map((p) => p.po_number).join(', ')} vinculada(s) sin partidas en la lista
+            </strong>
+            <span className="text-amber-800/90">
+              Haz clic para cargar sus SKUs y precios FOB automáticamente. No borrará contenedores, pedimentos, costos ni documentos ya capturados.
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={onLoadFromLinkedPOs}
+            disabled={loadingPoItems}
+            className="flex items-center gap-1.5 px-4 py-2 bg-[#6a9a04] hover:bg-[#5a8403] text-white rounded-xl text-xs font-bold border-none cursor-pointer transition-all shadow-sm disabled:opacity-60"
+          >
+            {loadingPoItems ? <Loader2 size={14} className="animate-spin" /> : <Download size={14} />}
+            <span>{loadingPoItems ? 'Cargando...' : 'Cargar partidas de PO ahora'}</span>
+          </button>
         </div>
       )}
 

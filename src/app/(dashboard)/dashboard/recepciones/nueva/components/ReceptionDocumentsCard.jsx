@@ -12,14 +12,29 @@ export default function ReceptionDocumentsCard({
 }) {
   const typeLabels = {
     po: 'Orden de Compra',
+    pi_confirmation: 'Acuse OC / Proforma Invoice (PI)',
     invoice: 'Invoice / Factura',
     bl: 'Bill of Lading (BL)',
     debit_note: 'Debit Note (Forwarder)',
-    pedimento: 'Pedimento',
+    carta_318: 'Carta 3.1.8 / No Previo / Aclaratoria',
+    swift_payment: 'Comprobante Bancario (SWIFT)',
+    mve_acuse: 'Acuse MVE Electrónica (Formato E2)',
+    pedimento: 'Pedimento / Proforma',
     packing_list: 'Packing List',
     certificate: 'Certificado de Origen / Calidad',
     other: 'Documento Adicional',
   };
+
+  // Safety deduplication in display by (file_type, normalized file_name)
+  const seenKeys = new Set();
+  const uniqueDocuments = [];
+  for (const doc of documents || []) {
+    const key = `${String(doc.file_type || 'other').toLowerCase()}::${String(doc.file_name || '').trim().toLowerCase()}`;
+    if (!seenKeys.has(key)) {
+      seenKeys.add(key);
+      uniqueDocuments.push(doc);
+    }
+  }
 
   return (
     <div className="bg-white/70 backdrop-blur-xl border border-white/60 shadow-xl rounded-3xl p-6 sm:p-7 mb-6">
@@ -31,7 +46,7 @@ export default function ReceptionDocumentsCard({
           <span>Documentos y Expediente de la Operación</span>
         </h3>
         <span className="text-xs text-slate-500 font-medium bg-slate-100 px-3 py-1 rounded-full">
-          Expediente digitalizado (BL, Pedimento, Factura, Fotos)
+          {uniqueDocuments.length} {uniqueDocuments.length === 1 ? 'archivo' : 'archivos'} • Expediente digitalizado
         </span>
       </div>
 
@@ -74,14 +89,14 @@ export default function ReceptionDocumentsCard({
       </div>
 
       {/* Document list */}
-      {documents.length === 0 ? (
+      {uniqueDocuments.length === 0 ? (
         <div className="text-center py-8 text-slate-400">
           <Paperclip size={32} className="mx-auto mb-2 opacity-30" />
           <p className="text-sm m-0">No hay documentos adjuntos aún en esta recepción</p>
         </div>
       ) : (
         <div className="space-y-2">
-          {documents.map((doc) => (
+          {uniqueDocuments.map((doc) => (
             <div
               key={doc.id}
               className="flex items-center justify-between px-4 py-3 bg-white border border-slate-200 rounded-xl shadow-sm"

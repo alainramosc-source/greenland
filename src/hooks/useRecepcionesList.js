@@ -4,6 +4,11 @@ import { useState, useEffect, useMemo } from 'react';
 import { useRouter } from 'next/navigation';
 import { createClient } from '@/utils/supabase/client';
 import * as XLSX from 'xlsx';
+import {
+  extractShipmentsFromPO,
+  OPERATION_STAGES,
+} from '@/lib/comercio-exterior/operation-ambiente.mjs';
+import { computeReceptionFreightMetrics } from '@/lib/comercio-exterior/freight-analytics.mjs';
 
 export function normalizeSearchText(str) {
   return (str || '')
@@ -86,7 +91,7 @@ export function useRecepcionesList() {
             *,
             warehouse:warehouses(id, name),
             distributor:profiles!container_receptions_distributor_id_fkey(full_name, client_number),
-            po:purchase_orders(po_number),
+            po:purchase_orders(po_number, notes, items:purchase_order_items(quantity)),
             items:container_reception_items(id, quantity, product_id, unit_origin_cost, unit_landed_cost, unit_pro_price, warehouse_id, product:products(name, sku))
           `)
           .order('created_at', { ascending: false }),
@@ -109,13 +114,74 @@ export function useRecepcionesList() {
     fetchData();
   }, []);
 
-  // Enriched list with warehouse info
+  // Enriched list with warehouse info + live Foreign Trade pre-reception sync for draft PO vaults
   const enrichedReceptions = useMemo(() => {
-    return receptions.map(r => ({
-      ...r,
-      _whInfo: getReceptionWarehousesInfo(r, warehouses),
-      _totalUnits: (r.items || []).reduce((s, i) => s + (Number(i.quantity) || 0), 0),
-    }));
+    return receptions.map(r => {
+      const totalUnits = (r.items || []).reduce((s, i) => s + (Number(i.quantity) || 0), 0);
+      let next = {
+        ...r,
+        _whInfo: getReceptionWarehousesInfo(r, warehouses),
+        _totalUnits: totalUnits,
+        _ftMeta: null,
+      };
+
+      if (r.status === 'draft' && r.po?.notes && String(r.po.notes).includes('FT_AMBIENTE:')) {
+        try {
+          const shipments = extractShipmentsFromPO(r.po);
+          const uniqueOps = Array.from(
+            new Set(shipments.map(s => String(s.operationNumber || '').trim()).filter(Boolean))
+          );
+          const uniqueContainers = Array.from(
+            new Set(
+              shipments
+                .flatMap(s => (s.containers || []).map(c => String(c.containerNumber || '').trim()))
+                .filter(Boolean)
+            )
+          );
+          const uniqueBls = Array.from(
+            new Set(shipments.map(s => String(s.blNumber || '').trim()).filter(Boolean))
+          );
+          const uniqueInvoices = Array.from(
+            new Set(shipments.map(s => String(s.invoiceNumber || '').trim()).filter(Boolean))
+          );
+          const uniquePedimentos = Array.from(
+            new Set(shipments.map(s => String(s.mve?.pedimentoNumber || '').trim()).filter(Boolean))
+          );
+          const primarySh = shipments[0] || {};
+          const stageObj = OPERATION_STAGES.find(st => st.id === primarySh.stage);
+          const containerPkgs = shipments.reduce(
+            (sum, s) => sum + (s.containers || []).reduce((cs, c) => cs + (Number(c.packages) || 0), 0),
+            0
+          );
+          const poOrderedUnits = (r.po.items || []).reduce((sum, it) => sum + (Number(it.quantity) || 0), 0);
+
+          const fallbackLabel =
+            uniqueContainers.join(' / ') ||
+            (uniqueBls.length > 0 ? `BL ${uniqueBls[0]}` : '') ||
+            (uniqueInvoices.length > 0 ? `Fact. ${uniqueInvoices[0]}` : '') ||
+            `Expediente ${r.po.po_number || ''}`.trim();
+
+          next = {
+            ...next,
+            operation_number: r.operation_number || uniqueOps.join(' / ') || null,
+            container_label: r.container_label || fallbackLabel || null,
+            bl_number: r.bl_number || uniqueBls.join(' / ') || null,
+            pedimento_number: r.pedimento_number || uniquePedimentos.join(' / ') || null,
+            _ftMeta: {
+              isPreReception: (r.items || []).length === 0,
+              stageLabel: stageObj?.label || 'En Comercio Exterior',
+              containerCount: uniqueContainers.length,
+              expectedUnits: containerPkgs > 0 ? containerPkgs : poOrderedUnits,
+              invoiceNumbers: uniqueInvoices,
+            },
+          };
+        } catch {
+          // Keep raw draft row if PO notes cannot be parsed
+        }
+      }
+
+      return next;
+    });
   }, [receptions, warehouses]);
 
   // Overall statistics
@@ -189,27 +255,39 @@ export function useRecepcionesList() {
   // Excel export
   const exportToExcel = () => {
     try {
-      const rows = filtered.map(r => ({
-        'Operación': r.operation_number || 'S/N',
-        'Contenedor / Contenedores': r.container_label || 'Sin etiqueta',
-        'PO Principal': r.po?.po_number || '',
-        'Bodega de Destino': r._whInfo.fullName,
-        'Tipo Destino': r._whInfo.isMulti ? 'MULTIBODEGA' : 'Unitaria',
-        'Distribuidor PRO': r.distributor
-          ? `${r.distributor.full_name} (${r.distributor.client_number || ''})`
-          : 'Stock Propio (Saltillo)',
-        'Fecha Recepción': r.reception_date || '',
-        'Pedimento': r.pedimento_number || '',
-        'BL / Guía': r.bl_number || '',
-        'Ref. Aduanal': r.customs_broker_ref || '',
-        'Partidas (SKUs)': (r.items || []).length,
-        'Total Piezas': r._totalUnits,
-        'Costo Origen (MXN)': Number(r.total_origin_cost || 0),
-        'Costos Adicionales Landed (MXN)': Number(r.total_additional_costs || 0),
-        'Costo Landed Total (MXN)': Number(r.total_landed_cost || 0),
-        'Cargo Generado PRO (MXN)': Number(r.charge_amount || 0),
-        'Estatus': STATUS_LABELS[r.status] || 'Cancelada',
-      }));
+      const rows = filtered.map(r => {
+        const fm = computeReceptionFreightMetrics(r);
+        return {
+          'Operación': r.operation_number || 'S/N',
+          'Contenedor / Contenedores': r.container_label || 'Sin etiqueta',
+          '# Contenedores': fm.containerCount,
+          'PO Principal': r.po?.po_number || '',
+          'Bodega de Destino': r._whInfo.fullName,
+          'Tipo Destino': r._whInfo.isMulti ? 'MULTIBODEGA' : 'Unitaria',
+          'Distribuidor PRO': r.distributor
+            ? `${r.distributor.full_name} (${r.distributor.client_number || ''})`
+            : 'Stock Propio (Saltillo)',
+          'Fecha Recepción': r.reception_date || '',
+          'Pedimento': r.pedimento_number || '',
+          'BL / Guía': r.bl_number || '',
+          'Ref. Aduanal': r.customs_broker_ref || '',
+          'Partidas (SKUs)': (r.items || []).length,
+          'Total Piezas': r._totalUnits,
+          'Flete Marítimo Puro (USD)': fm.freightMaritimeUsd,
+          'Flete Marítimo / Contenedor (USD)': fm.freightPerContainerUsd,
+          'Cargos Naviera / Forwarder (USD)': fm.shippingLineChargesUsd,
+          'Seguro de Mercancía (USD)': fm.cargoInsuranceUsd,
+          'Total Marítimo / Contenedor (USD)': fm.totalMaritimePerContainerUsd,
+          'TC Flete': fm.exchangeRateFreight,
+          'Flete Nacional SIN IVA (MXN)': fm.freightNationalMxn,
+          'Flete Nacional / Contenedor (MXN)': fm.freightNationalPerContainerMxn,
+          'Costo Origen (MXN)': Number(r.total_origin_cost || 0),
+          'Costos Adicionales Landed (MXN)': Number(r.total_additional_costs || 0),
+          'Costo Landed Total (MXN)': Number(r.total_landed_cost || 0),
+          'Cargo Generado PRO (MXN)': Number(r.charge_amount || 0),
+          'Estatus': STATUS_LABELS[r.status] || 'Cancelada',
+        };
+      });
 
       const ws = XLSX.utils.json_to_sheet(rows);
       const wb = XLSX.utils.book_new();

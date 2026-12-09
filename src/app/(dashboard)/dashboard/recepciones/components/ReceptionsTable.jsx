@@ -162,12 +162,29 @@ export default function ReceptionsTable({
 
                   {/* SKUs & Pieces */}
                   <td className="px-4 py-4 whitespace-nowrap">
-                    <span className="text-xs font-black text-slate-800">
-                      {(r.items || []).length}
-                    </span>
-                    <span className="text-[11px] text-slate-400 font-medium ml-1">
-                      ({r._totalUnits?.toLocaleString('es-MX')} pzas)
-                    </span>
+                    {(r.items || []).length === 0 && r._ftMeta?.isPreReception ? (
+                      <div className="flex flex-col">
+                        <span className="text-xs font-black text-indigo-800">
+                          {r._ftMeta.containerCount > 0
+                            ? `${r._ftMeta.containerCount} CNT`
+                            : 'Pre-recepción'}
+                        </span>
+                        {r._ftMeta.expectedUnits > 0 && (
+                          <span className="text-[10.5px] text-slate-500 font-medium">
+                            ({r._ftMeta.expectedUnits.toLocaleString('es-MX')} pzas esp.)
+                          </span>
+                        )}
+                      </div>
+                    ) : (
+                      <>
+                        <span className="text-xs font-black text-slate-800">
+                          {(r.items || []).length}
+                        </span>
+                        <span className="text-[11px] text-slate-400 font-medium ml-1">
+                          ({r._totalUnits?.toLocaleString('es-MX')} pzas)
+                        </span>
+                      </>
+                    )}
                   </td>
 
                   {/* PRO Charge */}
@@ -183,11 +200,22 @@ export default function ReceptionsTable({
 
                   {/* Status */}
                   <td className="px-4 py-4 text-center whitespace-nowrap">
-                    <span
-                      className={`text-[11px] font-extrabold px-2.5 py-1 rounded-full border ${st.color} ${st.bg} ${st.border} shadow-xs inline-block`}
-                    >
-                      {st.label}
-                    </span>
+                    {r._ftMeta?.isPreReception ? (
+                      <div className="flex flex-col items-center gap-0.5">
+                        <span className="text-[10.5px] font-extrabold px-2.5 py-0.5 rounded-full border text-indigo-800 bg-indigo-50 border-indigo-200 shadow-xs inline-block">
+                          Pre-recepción (CE)
+                        </span>
+                        <span className="text-[9.5px] font-semibold text-slate-500 max-w-[140px] truncate">
+                          {r._ftMeta.stageLabel}
+                        </span>
+                      </div>
+                    ) : (
+                      <span
+                        className={`text-[11px] font-extrabold px-2.5 py-1 rounded-full border ${st.color} ${st.bg} ${st.border} shadow-xs inline-block`}
+                      >
+                        {st.label}
+                      </span>
+                    )}
                   </td>
 
                   {/* Actions */}

@@ -5,13 +5,19 @@ import {
   computeInlandFiscalSummary,
   embedInlandRoutesInNotes,
 } from '@/lib/comercio-exterior/inland-freight.mjs';
+import {
+  countContainersFromLabel,
+  buildMonthlyOceanFreightHistory,
+} from '@/lib/comercio-exterior/freight-analytics.mjs';
 
 describe('Recepciones LandedCostsCard (NIF C-4 SIN IVA + GLO Order Separation)', () => {
   test('strips 16% VAT via ÷1.16 buttons and loads dynamic SIN IVA GLO routes while displaying payable GLO order total', () => {
     let formState = {
-      freight_maritime: '14161',
+      freight_maritime: '12500',
+      shipping_line_charges: '1460',
+      cargo_insurance: '201',
       freight_national: '107500',
-      freight_order_tax_mode: 'net_with_ret',
+      freight_order_tax_mode: 'with_iva',
       freight_external: false,
       import_taxes: '246127',
       port_handling: '36709',
@@ -31,15 +37,15 @@ describe('Recepciones LandedCostsCard (NIF C-4 SIN IVA + GLO Order Separation)',
         originShort: 'MZN',
         destination: 'Saltillo',
         mode: 'FULL',
-        amountSinIva: 92000,
-        retentionRate: 0.04,
+        amountSinIva: 92672.41,
+        retentionRate: 0,
         tariffYear: '2026',
       },
     ]);
     const { groups } = buildDynamicInlandTariffs([
       {
         id: 'sup-glo',
-        company_name: 'GLO Logística',
+        company_name: 'GLO Shipping & Services',
         short_name: 'GLO',
         service_types: ['flete'],
         notes: gloNotes,
@@ -47,8 +53,9 @@ describe('Recepciones LandedCostsCard (NIF C-4 SIN IVA + GLO Order Separation)',
       },
     ]);
 
-    const freightOrderAmt = computeInlandFiscalSummary(92000, 0.16, 0.04).netPayableToCarrierMxn;
-    expect(freightOrderAmt).toBe(103040);
+    // GLO invoices under Servicio Logístico (81141601): +16% IVA, 0% retention -> 92,672.41 * 1.16 = 107,500.00
+    const freightOrderAmt = computeInlandFiscalSummary(92672.41, 0.16, 0).netPayableToCarrierMxn;
+    expect(freightOrderAmt).toBe(107500);
 
     const { rerender } = render(
       <LandedCostsCard
@@ -61,6 +68,12 @@ describe('Recepciones LandedCostsCard (NIF C-4 SIN IVA + GLO Order Separation)',
         isAuthorized={true}
       />
     );
+
+    // Verify all 3 separate USD fields render cleanly without mixing Ocean Freight with carrier charges or insurance
+    expect(screen.getByText('Flete Marítimo Puro (USD)')).toBeInTheDocument();
+    expect(screen.getByText('Cargos de Naviera / Forwarder (USD)')).toBeInTheDocument();
+    expect(screen.getByText('Seguro de Mercancía (USD)')).toBeInTheDocument();
+    expect(screen.getByText(/\$14,161\.00 USD/i)).toBeInTheDocument();
 
     // Click ÷1.16 buttons (order: Flete Nacional, Maniobras, Despacho)
     const stripButtons = screen.getAllByRole('button', { name: '÷1.16' });
@@ -75,11 +88,11 @@ describe('Recepciones LandedCostsCard (NIF C-4 SIN IVA + GLO Order Separation)',
     fireEvent.click(stripButtons[2]); // 17392 / 1.16 = 14993.1
     expect(formState.customs_broker).toBe('14993.1');
 
-    // Select GLO SIN IVA route -> populates exact 92000 SIN IVA for inventory + net_with_ret for GLO order
+    // Select GLO SIN IVA route -> populates exact 92672.41 SIN IVA for inventory + with_iva (0% ret) for GLO order
     const routeSelect = screen.getByLabelText('Seleccionar tarifa de flete nacional SIN IVA');
     fireEvent.change(routeSelect, { target: { value: 'sup-glo::glo-slw-full' } });
-    expect(formState.freight_national).toBe('92000');
-    expect(formState.freight_order_tax_mode).toBe('net_with_ret');
+    expect(formState.freight_national).toBe('92672.41');
+    expect(formState.freight_order_tax_mode).toBe('with_iva');
 
     rerender(
       <LandedCostsCard
@@ -92,6 +105,76 @@ describe('Recepciones LandedCostsCard (NIF C-4 SIN IVA + GLO Order Separation)',
         isAuthorized={true}
       />
     );
-    expect(screen.getByText(/Orden GLO: \$103,040\.00/i)).toBeInTheDocument();
+    expect(screen.getByText(/Orden GLO: \$107,500\.00/i)).toBeInTheDocument();
+  });
+
+  test('auto-detects ISO container count from container_label and computes weighted monthly USD/container freight history', () => {
+    const detected = countContainersFromLabel('ONEU4822727 / TCNU6894371 / GCXU5508548 / ONEU4822218');
+    expect(detected.count).toBe(4);
+    expect(detected.isIso).toBe(true);
+    expect(detected.codes).toEqual(['ONEU4822727', 'TCNU6894371', 'GCXU5508548', 'ONEU4822218']);
+
+    const { rerender } = render(
+      <LandedCostsCard
+        form={{
+          container_label: 'ONEU4822727 / TCNU6894371 / GCXU5508548 / ONEU4822218',
+          freight_maritime: '20400',
+          shipping_line_charges: '395',
+          cargo_insurance: '220',
+          freight_national: '185344.83',
+          freight_order_tax_mode: 'with_iva',
+          freight_external: false,
+          exchange_rate_freight: '20',
+        }}
+        setForm={jest.fn()}
+        totalAdditionalCosts={0}
+        inlandTariffGroups={[]}
+        freightServiceOrderAmount={215000}
+        isCompleted={false}
+        isAuthorized={true}
+      />
+    );
+    expect(screen.getByText(/4 contenedores detectados · \$5,100\.00 USD \/ ctr/i)).toBeInTheDocument();
+    expect(screen.getByText(/\$5,253\.75 USD\/ctr \(4 ctrs\)/i)).toBeInTheDocument();
+
+    const history = buildMonthlyOceanFreightHistory([
+      {
+        id: 'r1',
+        status: 'completed',
+        reception_date: '2026-12-03',
+        operation_number: 'Op47',
+        container_label: 'ONEU4822727 / TCNU6894371 / GCXU5508548 / ONEU4822218',
+        freight_maritime: 20400,
+        shipping_line_charges: 395,
+        cargo_insurance: 220,
+      },
+      {
+        id: 'r2',
+        status: 'completed',
+        reception_date: '2026-12-15',
+        operation_number: 'Op51',
+        container_label: 'WHSU5777319',
+        freight_maritime: 4600,
+        shipping_line_charges: 105,
+        cargo_insurance: 80,
+      },
+      {
+        id: 'r3',
+        status: 'draft',
+        reception_date: '2026-12-20',
+        operation_number: 'Op52',
+        container_label: 'WHSU6822794',
+        freight_maritime: 9999,
+      },
+    ]);
+
+    expect(history.years).toEqual(['2026']);
+    expect(history.months).toHaveLength(1);
+    // Weighted avg = (20400 + 4600) / (4 + 1) = 25000 / 5 = 5000.00 USD/ctr (draft ignored)
+    expect(history.months[0].containersCount).toBe(5);
+    expect(history.months[0].weightedAvgFreightPerCtrUsd).toBe(5000);
+    expect(history.months[0].weightedAvgChargesPerCtrUsd).toBe(100);
+    expect(history.totals.weightedAvgFreightPerCtrUsd).toBe(5000);
+    rerender(<div />);
   });
 });

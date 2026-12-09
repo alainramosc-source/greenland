@@ -45,7 +45,7 @@ export default function InlandRoutesTab({ supplier, onUpdated }) {
           mode: 'FULL',
           amountSinIva: 0,
           ivaRate: 0.16,
-          retentionRate: 0.04,
+          retentionRate: 0,
           tariffYear: '2026',
           active: true,
         },
@@ -259,7 +259,7 @@ export default function InlandRoutesTab({ supplier, onUpdated }) {
                   const fiscal = computeInlandFiscalSummary(
                     route.amountSinIva,
                     route.ivaRate ?? 0.16,
-                    route.retentionRate ?? 0.04
+                    route.retentionRate ?? 0
                   );
                   return (
                     <tr
@@ -335,12 +335,12 @@ export default function InlandRoutesTab({ supplier, onUpdated }) {
                       </td>
                       <td className="py-2.5 px-3">
                         <select
-                          value={String(route.retentionRate ?? 0.04)}
+                          value={String(route.retentionRate ?? 0)}
                           onChange={(e) => updateRoute(idx, { retentionRate: Number(e.target.value) })}
                           className="px-2 py-1.5 rounded-lg border border-slate-300 bg-white text-[11px] font-semibold text-slate-700"
                         >
-                          <option value="0.04">4% Autotransp.</option>
-                          <option value="0">0% Sin ret.</option>
+                          <option value="0">0% Servicio logístico (GLO)</option>
+                          <option value="0.04">4% Autotransp. federal</option>
                         </select>
                       </td>
                       <td className="py-2.5 px-3 font-mono text-[11px] text-slate-600 whitespace-nowrap">

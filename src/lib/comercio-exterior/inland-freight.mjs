@@ -22,15 +22,16 @@ export const INLAND_MODALITY_OPTIONS = [
 
 // Optional 1-click starter template (explicitly SIN IVA — historical quotes converted by ÷ 1.16)
 // Never injected automatically into the quoter; only loaded if user explicitly clicks "Precargar rutas base SIN IVA" inside a carrier.
+// GLO Shipping & Services invoices under ClaveProdServ 81141601 (Servicio Logístico): +16% IVA, 0% retention.
 export const SUGGESTED_STARTER_ROUTES_SIN_IVA = [
-  { originPort: 'Manzanillo (160)', originShort: 'MZN', destination: 'Saltillo', mode: 'FULL', amountSinIva: 92000, retentionRate: 0.04, tariffYear: '2026' },
-  { originPort: 'Manzanillo (160)', originShort: 'MZN', destination: 'Saltillo', mode: 'SENCILLO', amountSinIva: 59000, retentionRate: 0.04, tariffYear: '2026' },
-  { originPort: 'Manzanillo (160)', originShort: 'MZN', destination: 'Tlalnepantla', mode: 'FULL', amountSinIva: 79000, retentionRate: 0.04, tariffYear: '2026' },
-  { originPort: 'Manzanillo (160)', originShort: 'MZN', destination: 'Tlalnepantla', mode: 'SENCILLO', amountSinIva: 54000, retentionRate: 0.04, tariffYear: '2026' },
-  { originPort: 'Manzanillo (160)', originShort: 'MZN', destination: 'Morelia', mode: 'FULL', amountSinIva: 67000, retentionRate: 0.04, tariffYear: '2026' },
-  { originPort: 'Manzanillo (160)', originShort: 'MZN', destination: 'Morelia', mode: 'SENCILLO', amountSinIva: 45000, retentionRate: 0.04, tariffYear: '2026' },
-  { originPort: 'Lázaro Cárdenas (510)', originShort: 'LZC', destination: 'Morelia', mode: 'SENCILLO', amountSinIva: 39600, retentionRate: 0.04, tariffYear: '2026' },
-  { originPort: 'Lázaro Cárdenas (510)', originShort: 'LZC', destination: 'Tlalnepantla', mode: 'SENCILLO', amountSinIva: 56000, retentionRate: 0.04, tariffYear: '2026' },
+  { originPort: 'Manzanillo (160)', originShort: 'MZN', destination: 'Saltillo', mode: 'FULL', amountSinIva: 92672.41, retentionRate: 0, tariffYear: '2026' },
+  { originPort: 'Manzanillo (160)', originShort: 'MZN', destination: 'Saltillo', mode: 'SENCILLO', amountSinIva: 59000, retentionRate: 0, tariffYear: '2026' },
+  { originPort: 'Manzanillo (160)', originShort: 'MZN', destination: 'Tlalnepantla', mode: 'FULL', amountSinIva: 79000, retentionRate: 0, tariffYear: '2026' },
+  { originPort: 'Manzanillo (160)', originShort: 'MZN', destination: 'Tlalnepantla', mode: 'SENCILLO', amountSinIva: 54000, retentionRate: 0, tariffYear: '2026' },
+  { originPort: 'Manzanillo (160)', originShort: 'MZN', destination: 'Morelia', mode: 'FULL', amountSinIva: 67000, retentionRate: 0, tariffYear: '2026' },
+  { originPort: 'Manzanillo (160)', originShort: 'MZN', destination: 'Morelia', mode: 'SENCILLO', amountSinIva: 45000, retentionRate: 0, tariffYear: '2026' },
+  { originPort: 'Lázaro Cárdenas (510)', originShort: 'LZC', destination: 'Morelia', mode: 'SENCILLO', amountSinIva: 39600, retentionRate: 0, tariffYear: '2026' },
+  { originPort: 'Lázaro Cárdenas (510)', originShort: 'LZC', destination: 'Tlalnepantla', mode: 'SENCILLO', amountSinIva: 56000, retentionRate: 0, tariffYear: '2026' },
 ];
 
 export function stripVatToSubtotal(amountWithVat, ivaRate = 0.16) {
@@ -39,7 +40,7 @@ export function stripVatToSubtotal(amountWithVat, ivaRate = 0.16) {
   return Math.round((num / (1 + ivaRate)) * 100) / 100;
 }
 
-export function computeInlandFiscalSummary(subtotalSinIva, ivaRate = 0.16, retentionRate = 0.04) {
+export function computeInlandFiscalSummary(subtotalSinIva, ivaRate = 0.16, retentionRate = 0) {
   const subtotal = Math.max(0, Number(subtotalSinIva) || 0);
   const iva = Math.round(subtotal * ivaRate * 100) / 100;
   const retention = Math.round(subtotal * retentionRate * 100) / 100;
@@ -68,7 +69,7 @@ export function normalizeInlandRoute(raw = {}, index = 0) {
 
   const amountSinIva = Math.max(0, Number(raw.amountSinIva ?? raw.amount ?? 0) || 0);
   const ivaRate = raw.ivaRate != null ? Number(raw.ivaRate) : 0.16;
-  const retentionRate = raw.retentionRate != null ? Number(raw.retentionRate) : 0.04;
+  const retentionRate = raw.retentionRate != null ? Number(raw.retentionRate) : 0;
 
   return {
     id: String(raw.id || `route_${Date.now()}_${index}`),
@@ -78,7 +79,7 @@ export function normalizeInlandRoute(raw = {}, index = 0) {
     mode: String(raw.mode || 'FULL').trim().toUpperCase(),
     amountSinIva: Math.round(amountSinIva * 100) / 100,
     ivaRate: Number.isFinite(ivaRate) ? ivaRate : 0.16,
-    retentionRate: Number.isFinite(retentionRate) ? retentionRate : 0.04,
+    retentionRate: Number.isFinite(retentionRate) ? retentionRate : 0,
     tariffYear: String(raw.tariffYear || '2026').trim(),
     notes: String(raw.notes || '').trim(),
     active: raw.active !== false,

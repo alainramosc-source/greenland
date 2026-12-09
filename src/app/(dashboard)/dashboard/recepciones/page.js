@@ -6,9 +6,11 @@ import ReceptionsStats from './components/ReceptionsStats';
 import ReceptionsFilters from './components/ReceptionsFilters';
 import ReceptionsTable from './components/ReceptionsTable';
 import ReceptionQuickViewModal from './components/ReceptionQuickViewModal';
+import OceanFreightHistoryPanel from './components/OceanFreightHistoryPanel';
 
 export default function RecepcionesPage() {
   const {
+    receptions,
     filtered,
     warehouses,
     loading,
@@ -63,6 +65,9 @@ export default function RecepcionesPage() {
 
       {/* 2. Overview Stats Cards */}
       <ReceptionsStats stats={stats} />
+
+      {/* 2.5 Monthly Ocean Freight History (USD / Container) */}
+      <OceanFreightHistoryPanel receptions={receptions} />
 
       {/* 3. Search and Filters Toolbar */}
       <ReceptionsFilters
