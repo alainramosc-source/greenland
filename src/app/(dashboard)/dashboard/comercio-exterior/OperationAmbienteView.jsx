@@ -38,6 +38,8 @@ import {
   createNewPartialShipment,
   splitShipmentByDispatches,
   augmentPoItemsWithContainerExtras,
+  buildConsolidatedPoItems,
+  computeCrossPoOutboundShipments,
   getEffectiveItemsForShipment,
   getShipmentItemQtyMap,
   computePoFulfillmentSummary,
@@ -59,6 +61,7 @@ import { calculateTerminalStorageStatus } from '@/lib/comercio-exterior/customs-
 import CustomsClearanceTracker from './CustomsClearanceTracker';
 import ShipmentControlTower from './ShipmentControlTower';
 import SendBrokerPackageModal from './SendBrokerPackageModal';
+import MvePanel from './MvePanel';
 
 export default function OperationAmbienteView({
   purchaseOrders = [],
@@ -232,7 +235,7 @@ export default function OperationAmbienteView({
       try {
         const { data, error } = await supabase
           .from('purchase_orders')
-          .select('id, notes, updated_at, status');
+          .select('id, notes, updated_at, status, items:purchase_order_items(id, product_id, quantity, unit_price_usd, products(name, sku))');
         if (!active || error || !Array.isArray(data) || data.length === 0) return;
         const freshById = new Map(data.map((r) => [r.id, r]));
         let nextMerged = null;
@@ -242,9 +245,10 @@ export default function OperationAmbienteView({
             if (!fresh) return o;
             const localTs = Date.parse(o.updated_at || '') || 0;
             const freshTs = Date.parse(fresh.updated_at || '') || 0;
+            const freshItems = Array.isArray(fresh.items) ? fresh.items : o.items;
             return freshTs >= localTs
-              ? { ...o, notes: fresh.notes, updated_at: fresh.updated_at, status: fresh.status }
-              : o;
+              ? { ...o, notes: fresh.notes, updated_at: fresh.updated_at, status: fresh.status, items: freshItems }
+              : { ...o, items: freshItems };
           });
           latestOrdersRef.current = nextMerged;
           return nextMerged;
@@ -335,8 +339,10 @@ export default function OperationAmbienteView({
       supplier: selectedSupplier,
       importerProfile: normalizedImporter,
       existingShipments: curList,
-      poItems,
+      poItems: ownPoItems,
       supplierSkuMappings,
+      externalShippedByItemId: crossPoOutbound.externalShippedByItemId,
+      getItemsForShipment: getConsolidatedItemsForShipment,
     });
     const nextList = [...curList, newSh];
     latestShipmentsRef.current = nextList;
@@ -399,11 +405,20 @@ export default function OperationAmbienteView({
 
     setSplittingDispatches(true);
     try {
-      const updatedNotes = embedShipmentsInNotes(po.notes || '', splitRes.shipments);
-      latestShipmentsRef.current = splitRes.shipments;
+      // Tag newly split child tabs with sharedDocsFromShipmentId so they inherit shared general docs
+      // (PO, PI, Invoice, Packing List, BL, Debit Note, SWIFT, Cartas, Certs) WITHOUT duplicating files
+      // in Supabase Storage or creating duplicate rows inside reception_documents!
+      const createdIdsSet = new Set((splitRes.createdShipments || []).map((s) => s.shipmentId));
+      const enrichedShipments = (splitRes.shipments || []).map((sh) =>
+        createdIdsSet.has(sh.shipmentId)
+          ? { ...sh, sharedDocsFromShipmentId: splitRes.primaryShipment.shipmentId }
+          : sh
+      );
+      const updatedNotes = embedShipmentsInNotes(po.notes || '', enrichedShipments);
+      latestShipmentsRef.current = enrichedShipments;
       latestAmbienteRef.current = splitRes.primaryShipment;
       selectedShipmentIdRef.current = splitRes.primaryShipment.shipmentId;
-      setShipmentsList(splitRes.shipments);
+      setShipmentsList(enrichedShipments);
       setSelectedShipmentId(splitRes.primaryShipment.shipmentId);
       setAmbiente(splitRes.primaryShipment);
       await handlePersistOrderAmbiente(
@@ -413,68 +428,8 @@ export default function OperationAmbienteView({
         splitRes.primaryShipment.shipmentId
       );
 
-      // Copy ALL general shipment documents (PO, PI, Commercial Invoice, Packing List, BL, Debit Note, Cartas, Certs)
-      // to each new tab — ONLY Proforma & Pedimento Pagado ('pedimento') stay individual per dispatch!
-      const sharedDocTypes = new Set([
-        'po',
-        'pi_confirmation',
-        'invoice',
-        'packing_list',
-        'bl',
-        'debit_note',
-        'carta_318',
-        'certificate',
-      ]);
-      const sourceSharedDocs = (currentPoDocs || []).filter(
-        (d) => sharedDocTypes.has(d.file_type) && d.storage_path && d.reception_id
-      );
-      if (sourceSharedDocs.length > 0 && splitRes.createdShipments.length > 0) {
-        const {
-          data: { user },
-        } = await supabase.auth.getUser();
-        const newlyInsertedDocs = [];
-        for (const newSh of splitRes.createdShipments) {
-          for (let docIdx = 0; docIdx < sourceSharedDocs.length; docIdx++) {
-            const srcDoc = sourceSharedDocs[docIdx];
-            try {
-              const ext = String(srcDoc.file_name || 'pdf').split('.').pop() || 'pdf';
-              const targetPath = buildShipmentDocStoragePath(
-                srcDoc.reception_id,
-                newSh.shipmentId,
-                `${srcDoc.file_type}_${docIdx + 1}`,
-                ext
-              );
-              const { error: copyErr } = await supabase.storage
-                .from('reception-docs')
-                .copy(srcDoc.storage_path, targetPath);
-              if (copyErr) continue;
-              const { data: inserted } = await supabase
-                .from('reception_documents')
-                .insert({
-                  reception_id: srcDoc.reception_id,
-                  file_name: srcDoc.file_name,
-                  file_type: srcDoc.file_type,
-                  storage_path: targetPath,
-                  uploaded_by: user?.id || null,
-                })
-                .select('*')
-                .single();
-              if (inserted) newlyInsertedDocs.push(inserted);
-            } catch {
-              // Skip individual copy failure without blocking the split
-            }
-          }
-        }
-        if (newlyInsertedDocs.length > 0) {
-          setPoDocsMap((prev) => ({
-            ...prev,
-            [po.id]: [...(prev[po.id] || []), ...newlyInsertedDocs],
-          }));
-        }
-      }
-
       showToast(
-        `¡Listo! Separado en ${splitRes.dispatchCodes.length} pestañas independientes (${codesLabel}) con BL, Flete, Seguro y documentos prorrateados.`
+        `¡Listo! Separado en ${splitRes.dispatchCodes.length} pestañas independientes (${codesLabel}) con BL, Flete, Seguro y documentos compartidos sin duplicar archivos.`
       );
     } finally {
       setSplittingDispatches(false);
@@ -514,9 +469,9 @@ export default function OperationAmbienteView({
     updateAmbienteDirty((prev) => ({ ...prev, [field]: val }));
   };
 
-  const poItems = useMemo(() => {
+  const ownPoItems = useMemo(() => {
     if (!selectedPO || !Array.isArray(selectedPO.items)) return [];
-    const base = selectedPO.items.map((it) => {
+    return selectedPO.items.map((it) => {
       const catProd = products.find((p) => p.id === it.product_id);
       return {
         ...it,
@@ -525,15 +480,53 @@ export default function OperationAmbienteView({
         tariff_fraction: catProd?.tariff_fraction || '',
         igi_rate: catProd?.igi_rate || '',
         unit_cbm: catProd?.unit_cbm || '',
+        sourcePoId: selectedPO.id,
+        sourcePoNumber: selectedPO.po_number || '',
+        isLinkedPoItem: false,
       };
     });
+  }, [selectedPO, products]);
+
+  const getConsolidatedItemsForShipment = useMemo(() => {
+    return (sh) =>
+      buildConsolidatedPoItems({
+        primaryPo: selectedPO,
+        primaryItems: ownPoItems,
+        linkedPoIds: sh?.linkedPoIds || [],
+        allOrders: orders,
+        products,
+      });
+  }, [selectedPO, ownPoItems, orders, products]);
+
+  const poItems = useMemo(() => {
+    if (!selectedPO) return [];
+    const consolidated = buildConsolidatedPoItems({
+      primaryPo: selectedPO,
+      primaryItems: ownPoItems,
+      linkedPoIds: ambiente?.linkedPoIds || [],
+      allOrders: orders,
+      products,
+    });
     return augmentPoItemsWithContainerExtras({
-      poItems: base,
-      shipments: shipmentsList.length > 0 ? shipmentsList : ambiente ? [ambiente] : [],
+      poItems: consolidated,
+      shipments: ambiente ? [ambiente] : shipmentsList,
       supplierSkuMappings,
       products,
     });
-  }, [selectedPO, products, shipmentsList, ambiente, supplierSkuMappings]);
+  }, [selectedPO, ownPoItems, ambiente, orders, products, shipmentsList, supplierSkuMappings]);
+
+  const crossPoOutbound = useMemo(
+    () =>
+      computeCrossPoOutboundShipments({
+        targetPo: selectedPO,
+        allOrders: orders,
+        manufacturers,
+        importerProfile: normalizedImporter,
+        products,
+        supplierSkuMappings,
+      }),
+    [selectedPO, orders, manufacturers, normalizedImporter, products, supplierSkuMappings]
+  );
 
   const effectiveShipmentItems = useMemo(
     () => getEffectiveItemsForShipment(poItems, ambiente, supplierSkuMappings),
@@ -541,29 +534,102 @@ export default function OperationAmbienteView({
   );
 
   const poFulfillment = useMemo(
-    () => computePoFulfillmentSummary(poItems, shipmentsList, supplierSkuMappings),
-    [poItems, shipmentsList, supplierSkuMappings]
+    () =>
+      computePoFulfillmentSummary(
+        ownPoItems,
+        shipmentsList,
+        supplierSkuMappings,
+        crossPoOutbound.externalShippedByItemId,
+        getConsolidatedItemsForShipment
+      ),
+    [
+      ownPoItems,
+      shipmentsList,
+      supplierSkuMappings,
+      crossPoOutbound.externalShippedByItemId,
+      getConsolidatedItemsForShipment,
+    ]
   );
+
+  const linkedPoOrders = useMemo(() => {
+    const ids = new Set((ambiente?.linkedPoIds || []).map(String));
+    return orders.filter((o) => ids.has(String(o.id)));
+  }, [orders, ambiente?.linkedPoIds]);
+
+  const candidateLinkableOrders = useMemo(() => {
+    if (!selectedPO) return { sameSupplier: [], otherSuppliers: [] };
+    const excluded = new Set([
+      String(selectedPO.id),
+      ...(ambiente?.linkedPoIds || []).map(String),
+    ]);
+    const sameSupplier = [];
+    const otherSuppliers = [];
+    for (const o of orders) {
+      if (excluded.has(String(o.id))) continue;
+      if (selectedPO.supplier_id && String(o.supplier_id) === String(selectedPO.supplier_id)) {
+        sameSupplier.push(o);
+      } else {
+        otherSuppliers.push(o);
+      }
+    }
+    return { sameSupplier, otherSuppliers };
+  }, [orders, selectedPO, ambiente?.linkedPoIds]);
+
+  const handleLinkSecondaryPo = (secondaryPoId) => {
+    if (!secondaryPoId || !selectedPO) return;
+    const target = orders.find((o) => String(o.id) === String(secondaryPoId));
+    if (!target) return;
+    updateAmbienteDirty((prev) => {
+      const curr = Array.isArray(prev.linkedPoIds) ? prev.linkedPoIds.map(String) : [];
+      if (curr.includes(String(secondaryPoId))) return prev;
+      return {
+        ...prev,
+        linkedPoIds: [...curr, String(secondaryPoId)],
+      };
+    });
+    showToast(
+      `OC ${target.po_number} consolidada en ${ambiente.shipmentLabel || 'Emb. 1'} — sus SKUs ya están listos para surtir y glosar.`
+    );
+  };
+
+  const handleUnlinkSecondaryPo = (secondaryPoId) => {
+    const target = orders.find((o) => String(o.id) === String(secondaryPoId));
+    const targetItemIds = new Set((target?.items || []).map((it) => String(it.id)));
+    updateAmbienteDirty((prev) => {
+      const nextLinked = (prev.linkedPoIds || []).filter(
+        (id) => String(id) !== String(secondaryPoId)
+      );
+      const nextQtyMap = { ...(prev.shippedQtyByItemId || {}) };
+      for (const k of Object.keys(nextQtyMap)) {
+        if (targetItemIds.has(String(k))) delete nextQtyMap[k];
+      }
+      return {
+        ...prev,
+        linkedPoIds: nextLinked,
+        shippedQtyByItemId: nextQtyMap,
+      };
+    });
+    if (target) {
+      showToast(`OC ${target.po_number} desvinculada de este embarque.`);
+    }
+  };
 
   const totalPoUsd = useMemo(
     () =>
-      poItems.reduce(
+      ownPoItems.reduce(
         (sum, it) => sum + (Number(it.quantity) || 0) * (Number(it.unit_price_usd) || 0),
         0
       ),
-    [poItems]
+    [ownPoItems]
   );
 
-  const totalShipmentUsd = useMemo(
-    () =>
-      Number(ambiente.finalInvoiceTotalUsd) > 0
-        ? Number(ambiente.finalInvoiceTotalUsd)
-        : effectiveShipmentItems.reduce(
-            (sum, it) => sum + (Number(it.quantity) || 0) * (Number(it.unit_price_usd) || 0),
-            0
-          ),
-    [ambiente.finalInvoiceTotalUsd, effectiveShipmentItems]
-  );
+  const totalShipmentUsd = useMemo(() => {
+    const liveItemsSum = effectiveShipmentItems.reduce(
+      (sum, it) => sum + (Number(it.quantity) || 0) * (Number(it.unit_price_usd) || 0),
+      0
+    );
+    return liveItemsSum > 0 ? liveItemsSum : Number(ambiente.finalInvoiceTotalUsd) || 0;
+  }, [ambiente.finalInvoiceTotalUsd, effectiveShipmentItems]);
 
   const compliance = useMemo(
     () =>
@@ -666,6 +732,45 @@ export default function OperationAmbienteView({
     showToast(`Importados ${parsed.length} contenedor(es) desde Excel`);
   };
 
+  const syncDraftReceptionHeader = async (poId, shipmentsArr = []) => {
+    if (!poId || !Array.isArray(shipmentsArr) || shipmentsArr.length === 0) return;
+    try {
+      const uniqueOps = Array.from(
+        new Set(shipmentsArr.map((s) => String(s.operationNumber || '').trim()).filter(Boolean))
+      );
+      const uniqueContainers = Array.from(
+        new Set(
+          shipmentsArr
+            .flatMap((s) => (s.containers || []).map((c) => String(c.containerNumber || '').trim()))
+            .filter(Boolean)
+        )
+      );
+      const uniqueBls = Array.from(
+        new Set(shipmentsArr.map((s) => String(s.blNumber || '').trim()).filter(Boolean))
+      );
+      const uniqueBrokerRefs = Array.from(
+        new Set(shipmentsArr.map((s) => String(s.customsBrokerRef || '').trim()).filter(Boolean))
+      );
+      const uniquePedimentos = Array.from(
+        new Set(shipmentsArr.map((s) => String(s.mve?.pedimentoNumber || '').trim()).filter(Boolean))
+      );
+      const patch = {};
+      if (uniqueOps.length > 0) patch.operation_number = uniqueOps.join(' / ');
+      if (uniqueContainers.length > 0) patch.container_label = uniqueContainers.join(' / ');
+      if (uniqueBls.length > 0) patch.bl_number = uniqueBls.join(' / ');
+      if (uniqueBrokerRefs.length > 0) patch.customs_broker_ref = uniqueBrokerRefs.join(' / ');
+      if (uniquePedimentos.length > 0) patch.pedimento_number = uniquePedimentos.join(' / ');
+      if (Object.keys(patch).length === 0) return;
+      await supabase
+        .from('container_receptions')
+        .update(patch)
+        .eq('purchase_order_id', poId)
+        .eq('status', 'draft');
+    } catch {
+      // Non-blocking best-effort sync to draft pre-reception
+    }
+  };
+
   const handleSaveAmbiente = async (silent = false) => {
     const po = selectedPoRef.current || selectedPO;
     const currentAmb = latestAmbienteRef.current || ambiente;
@@ -703,6 +808,8 @@ export default function OperationAmbienteView({
       if (error || !updatedRow) {
         throw error || new Error('Supabase no confirmó la actualización de la orden (verifica permisos/sesión)');
       }
+
+      syncDraftReceptionHeader(po.id, updatedShipments);
 
       const persistedUpdatedAt = updatedRow.updated_at || nowIso;
       latestShipmentsRef.current = updatedShipments;
@@ -805,6 +912,10 @@ export default function OperationAmbienteView({
         const defaultWhId = whs?.[0]?.id;
         if (!defaultWhId) throw new Error('No se encontró bodega activa para crear expediente');
 
+        const containerLabelStr = (ambiente.containers || [])
+          .map((c) => String(c.containerNumber || '').trim())
+          .filter(Boolean)
+          .join(' / ');
         const { data: newRec, error: recErr } = await supabase
           .from('container_receptions')
           .insert({
@@ -812,6 +923,7 @@ export default function OperationAmbienteView({
             supplier_id: selectedPO.supplier_id || null,
             warehouse_id: defaultWhId,
             operation_number: ambiente.operationNumber || null,
+            container_label: containerLabelStr || null,
             customs_broker_ref: ambiente.customsBrokerRef || null,
             bl_number: ambiente.blNumber || null,
             status: 'draft',
@@ -824,6 +936,23 @@ export default function OperationAmbienteView({
       }
 
       const activeShId = ambiente?.shipmentId || selectedShipmentId || 'emb-1';
+      // Replace any previous identical (file_type, file_name) in this same shipment so re-uploads never create duplicates
+      const existingSameFile = (currentPoDocs || []).filter(
+        (d) =>
+          d.file_type === slotType &&
+          String(d.file_name || '').trim().toLowerCase() === String(file.name || '').trim().toLowerCase()
+      );
+      if (existingSameFile.length > 0) {
+        const oldPaths = existingSameFile.map((d) => d.storage_path).filter(Boolean);
+        const oldIds = existingSameFile.map((d) => d.id).filter(Boolean);
+        if (oldPaths.length > 0) {
+          await supabase.storage.from('reception-docs').remove(oldPaths);
+        }
+        if (oldIds.length > 0) {
+          await supabase.from('reception_documents').delete().in('id', oldIds);
+        }
+      }
+
       const ext = file.name.split('.').pop();
       const path = buildShipmentDocStoragePath(receptionId, activeShId, slotType, ext);
       const { error: upErr } = await supabase.storage
@@ -844,9 +973,10 @@ export default function OperationAmbienteView({
         .single();
       if (dbErr) throw dbErr;
 
+      const replacedIdSet = new Set(existingSameFile.map((d) => d.id));
       setPoDocsMap((prev) => ({
         ...prev,
-        [selectedPO.id]: [...(prev[selectedPO.id] || []), docRow],
+        [selectedPO.id]: [...(prev[selectedPO.id] || []).filter((d) => !replacedIdSet.has(d.id)), docRow],
       }));
 
       // Auto-llenar campos del Ambiente si es BL, Debit Note, Factura Comercial o Packing List
@@ -1131,6 +1261,36 @@ export default function OperationAmbienteView({
     }
   };
 
+  // Map secondary PO IDs -> host shipment info so consolidated PO cards never appear "Pendiente"
+  const consolidatedHostByPoId = useMemo(() => {
+    const map = new Map();
+    for (const o of orders) {
+      const sup = manufacturers.find((m) => String(m.id) === String(o.supplier_id)) || null;
+      const shList =
+        o.id === selectedPO?.id && shipmentsList.length > 0
+          ? shipmentsList
+          : extractShipmentsFromPO(o, sup, normalizedImporter);
+      for (const sh of shList) {
+        for (const lid of sh.linkedPoIds || []) {
+          const key = String(lid);
+          if (!key || key === String(o.id)) continue;
+          if (!map.has(key)) {
+            map.set(key, {
+              hostPoId: o.id,
+              hostPoNumber: o.po_number || '',
+              shipmentId: sh.shipmentId || 'emb-1',
+              operationNumber: sh.operationNumber || '',
+              invoiceNumber: sh.invoiceNumber || '',
+              blNumber: sh.blNumber || '',
+              stage: sh.stage || 'po_issued',
+            });
+          }
+        }
+      }
+    }
+    return map;
+  }, [orders, manufacturers, selectedPO?.id, shipmentsList, normalizedImporter]);
+
   const filteredOrders = useMemo(() => {
     const q = traySearch.trim().toLowerCase();
     return orders.filter((o) => {
@@ -1194,6 +1354,7 @@ export default function OperationAmbienteView({
         const nextList = (latestShipmentsRef.current || shipmentsList).map((s) =>
           s.shipmentId === (targetShipmentId || nextAmb.shipmentId) ? nextAmb : s
         );
+        syncDraftReceptionHeader(poId, nextList);
         latestShipmentsRef.current = nextList;
         setShipmentsList(nextList);
         if (!targetShipmentId || targetShipmentId === selectedShipmentIdRef.current) {
@@ -1210,13 +1371,45 @@ export default function OperationAmbienteView({
     }
   };
 
-  const currentPoDocs = selectedPO
-    ? filterDocsForShipment(
-        poDocsMap[selectedPO.id] || [],
-        ambiente?.shipmentId || selectedShipmentId || 'emb-1',
-        (ambiente?.shipmentIndex || 1) === 1
-      )
-    : [];
+  const currentPoDocs = (() => {
+    if (!selectedPO) return [];
+    const allPoDocs = poDocsMap[selectedPO.id] || [];
+    const ownDocs = filterDocsForShipment(
+      allPoDocs,
+      ambiente?.shipmentId || selectedShipmentId || 'emb-1',
+      (ambiente?.shipmentIndex || 1) === 1
+    );
+    const sharedSourceId = ambiente?.sharedDocsFromShipmentId;
+    if (!sharedSourceId || sharedSourceId === (ambiente?.shipmentId || selectedShipmentId)) {
+      return ownDocs;
+    }
+    const SHARED_DOC_TYPES = new Set([
+      'po',
+      'pi_confirmation',
+      'invoice',
+      'packing_list',
+      'bl',
+      'debit_note',
+      'swift_payment',
+      'carta_318',
+      'certificate',
+    ]);
+    const inheritedDocs = filterDocsForShipment(allPoDocs, sharedSourceId, true).filter((d) =>
+      SHARED_DOC_TYPES.has(d.file_type)
+    );
+    const seen = new Set(
+      ownDocs.map((d) => `${String(d.file_type || '').toLowerCase()}::${String(d.file_name || '').trim().toLowerCase()}`)
+    );
+    const merged = [...ownDocs];
+    for (const doc of inheritedDocs) {
+      const k = `${String(doc.file_type || '').toLowerCase()}::${String(doc.file_name || '').trim().toLowerCase()}`;
+      if (!seen.has(k)) {
+        seen.add(k);
+        merged.push(doc);
+      }
+    }
+    return merged;
+  })();
 
   return (
     <div className="space-y-4">
@@ -1387,6 +1580,22 @@ export default function OperationAmbienteView({
                 uniqueOpNumbers.length > 0 ? `${uniqueOpNumbers.join(' / ')} · ` : '';
               const hasDuplicateOp =
                 rawOpNumbers.length > uniqueOpNumbers.length;
+              const hostedIn = consolidatedHostByPoId.get(String(po.id)) || null;
+              const isBlankConsolidatedChild =
+                Boolean(hostedIn) &&
+                poShipments.length === 1 &&
+                !primaryAmb.invoiceNumber &&
+                !primaryAmb.blNumber &&
+                (primaryAmb.containers || []).length === 0;
+              const linkedChildPoNumbers = Array.from(
+                new Set(
+                  poShipments.flatMap((sh) =>
+                    (sh.linkedPoIds || [])
+                      .map((lid) => orders.find((o) => String(o.id) === String(lid))?.po_number)
+                      .filter(Boolean)
+                  )
+                )
+              );
 
               return (
                 <div
@@ -1403,6 +1612,8 @@ export default function OperationAmbienteView({
                   className={`text-left p-3 rounded-xl border transition-all cursor-pointer ${
                     isSelected
                       ? 'bg-[#6a9a04]/5 border-[#6a9a04] ring-2 ring-[#6a9a04]/20 shadow-sm'
+                      : isBlankConsolidatedChild
+                      ? 'bg-indigo-50/45 border-indigo-200 hover:bg-indigo-50/80'
                       : 'bg-slate-50/70 border-slate-200 hover:bg-white hover:border-slate-300'
                   }`}
                 >
@@ -1411,12 +1622,28 @@ export default function OperationAmbienteView({
                       {opHeaderLabel}
                       {po.po_number}
                     </span>
-                    <span className="text-[10px] font-extrabold px-2 py-0.5 rounded-full bg-white border border-slate-200 text-slate-700 shrink-0">
-                      {poShipments.length > 1 ? `${poShipments.length} Emb.` : stObj.label}
-                    </span>
+                    {isBlankConsolidatedChild ? (
+                      <span className="text-[10px] font-extrabold px-2 py-0.5 rounded-full bg-indigo-100 border border-indigo-300 text-indigo-900 shrink-0">
+                        Consolidada en {hostedIn.operationNumber || hostedIn.hostPoNumber}
+                      </span>
+                    ) : (
+                      <span className="text-[10px] font-extrabold px-2 py-0.5 rounded-full bg-white border border-slate-200 text-slate-700 shrink-0">
+                        {poShipments.length > 1 ? `${poShipments.length} Emb.` : stObj.label}
+                      </span>
+                    )}
                   </div>
-                  <div className="text-xs font-bold text-[#6a9a04] mt-1 truncate">
-                    {sup?.shortName || sup?.name || 'Fabricante por asignar'}
+                  <div className="flex items-center justify-between gap-1 mt-1">
+                    <span className="text-xs font-bold text-[#6a9a04] truncate">
+                      {sup?.shortName || sup?.name || 'Fabricante por asignar'}
+                    </span>
+                    {linkedChildPoNumbers.length > 0 && (
+                      <span
+                        title={`Consolidada con: ${linkedChildPoNumbers.join(', ')}`}
+                        className="text-[9.5px] font-mono font-extrabold px-1.5 py-0.5 rounded bg-indigo-100 text-indigo-900 border border-indigo-200 shrink-0"
+                      >
+                        + {linkedChildPoNumbers.join(', ')}
+                      </span>
+                    )}
                   </div>
 
                   {poShipments.length > 1 ? (
@@ -1457,6 +1684,27 @@ export default function OperationAmbienteView({
                           </button>
                         );
                       })}
+                    </div>
+                  ) : isBlankConsolidatedChild ? (
+                    <div className="mt-1.5 space-y-1">
+                      <div className="flex items-center justify-between text-[10px] text-indigo-800 font-mono font-semibold">
+                        <span>Fact: {hostedIn.invoiceNumber || 'Pendiente'}</span>
+                        <span>BL: {hostedIn.blNumber || 'Pendiente'}</span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          handleSwitchPo(hostedIn.hostPoId, hostedIn.shipmentId);
+                        }}
+                        className="w-full text-left px-2 py-0.5 rounded-md bg-white/90 hover:bg-indigo-100 border border-indigo-200 text-[10px] font-bold text-indigo-900 cursor-pointer flex items-center justify-between"
+                      >
+                        <span>
+                          Integrada en {hostedIn.operationNumber ? `${hostedIn.operationNumber} · ` : ''}
+                          {hostedIn.hostPoNumber}
+                        </span>
+                        <ArrowRight className="w-3 h-3 shrink-0" />
+                      </button>
                     </div>
                   ) : (
                     <div className="flex items-center justify-between text-[10px] text-slate-500 mt-1.5 font-mono">
@@ -1670,7 +1918,11 @@ export default function OperationAmbienteView({
                 <div className="text-[11px] font-mono font-bold text-violet-950 flex flex-wrap items-center gap-1.5">
                   <span>
                     Saldo OC: Ordenado {poFulfillment.totalOrdered.toLocaleString('es-MX')} · Embarcado{' '}
-                    {poFulfillment.totalShipped.toLocaleString('es-MX')} ·
+                    {poFulfillment.totalShipped.toLocaleString('es-MX')}
+                    {poFulfillment.totalExternalShipped > 0
+                      ? ` (${poFulfillment.totalExternalShipped.toLocaleString('es-MX')} en otra PO)`
+                      : ''}{' '}
+                    ·
                   </span>
                   {poFulfillment.totalShipped === 0 ? (
                     <span className="text-slate-600 font-black">
@@ -1695,6 +1947,139 @@ export default function OperationAmbienteView({
                   )}
                 </div>
               </div>
+
+              {/* CONSOLIDACIÓN MULTI-PO: Vincular 2+ Órdenes de Compra en este mismo embarque / BL / Factura */}
+              <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-xl bg-white/90 border border-indigo-200/80">
+                <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                  <span className="text-[10px] font-black uppercase tracking-wider text-indigo-800">
+                    Consolidación Multi-PO:
+                  </span>
+                  <span className="px-2 py-0.5 rounded-full bg-slate-900 text-white font-mono text-[10px] font-bold">
+                    {selectedPO.po_number} (Principal)
+                  </span>
+                  {linkedPoOrders.map((lpo) => (
+                    <span
+                      key={lpo.id}
+                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-indigo-100 text-indigo-900 border border-indigo-300 font-mono text-[10px] font-extrabold"
+                    >
+                      <span>+ {lpo.po_number}</span>
+                      <button
+                        type="button"
+                        onClick={() => handleUnlinkSecondaryPo(lpo.id)}
+                        title={`Quitar ${lpo.po_number} de este embarque`}
+                        className="text-indigo-500 hover:text-rose-600 bg-transparent border-none cursor-pointer p-0 leading-none"
+                      >
+                        <X className="w-3 h-3" />
+                      </button>
+                    </span>
+                  ))}
+                  {linkedPoOrders.length === 0 && (
+                    <span className="text-[10.5px] text-slate-500">
+                      ¿Esta factura/BL incluye mercancía de otra OC? Vincúlala aquí para descontar su saldo automáticamente.
+                    </span>
+                  )}
+                </div>
+                {(candidateLinkableOrders.sameSupplier.length > 0 ||
+                  candidateLinkableOrders.otherSuppliers.length > 0) && (
+                  <select
+                    value=""
+                    onChange={(e) => {
+                      if (e.target.value) handleLinkSecondaryPo(e.target.value);
+                    }}
+                    className="px-2.5 py-1 rounded-lg border border-indigo-300 bg-indigo-50 text-indigo-950 text-[11px] font-extrabold cursor-pointer"
+                  >
+                    <option value="">+ Consolidar otra PO en este embarque...</option>
+                    {candidateLinkableOrders.sameSupplier.length > 0 && (
+                      <optgroup label={`Mismo fabricante (${selectedSupplier?.shortName || 'Proveedor'})`}>
+                        {candidateLinkableOrders.sameSupplier.map((o) => {
+                          const totalU = (o.items || []).reduce(
+                            (s, i) => s + (Number(i.quantity) || 0),
+                            0
+                          );
+                          return (
+                            <option key={o.id} value={o.id}>
+                              {o.po_number} · {(o.items || []).length} SKUs ({totalU.toLocaleString('es-MX')} PZA)
+                            </option>
+                          );
+                        })}
+                      </optgroup>
+                    )}
+                    {candidateLinkableOrders.otherSuppliers.length > 0 && (
+                      <optgroup label="Otras Órdenes de Compra">
+                        {candidateLinkableOrders.otherSuppliers.map((o) => {
+                          const sup = manufacturers.find(
+                            (m) => String(m.id) === String(o.supplier_id)
+                          );
+                          return (
+                            <option key={o.id} value={o.id}>
+                              {o.po_number} · {sup?.shortName || 'Proveedor'}
+                            </option>
+                          );
+                        })}
+                      </optgroup>
+                    )}
+                  </select>
+                )}
+              </div>
+
+              {/* BANNER EN PO SECUNDARIA / PARCIAL: muestra parciales ya enviados consolidados en otra PO */}
+              {crossPoOutbound.externalShipments.length > 0 && (
+                <div className="p-2.5 rounded-xl bg-indigo-50/90 border border-indigo-300 text-xs flex flex-wrap items-center justify-between gap-2">
+                  <div className="space-y-0.5">
+                    <div className="font-black text-indigo-950 text-[11px]">
+                      Parciales de esta OC ya embarcados en otra PO ({crossPoOutbound.totalExternalUnits.toLocaleString('es-MX')} PZA · USD $
+                      {crossPoOutbound.totalExternalUsd.toLocaleString('en-US', {
+                        minimumFractionDigits: 2,
+                      })})
+                    </div>
+                    <div className="text-[10.5px] text-indigo-800">
+                      Descontados automáticamente del saldo pendiente de {selectedPO.po_number}. Al crear un nuevo embarque parcial, solo se precargará el remanente real.
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap gap-1.5 items-center">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const remMap = {};
+                        let remUsd = 0;
+                        for (const it of ownPoItems) {
+                          const ext = Number(crossPoOutbound.externalShippedByItemId?.[it.id] || 0);
+                          const rem = Math.max(0, (Number(it.quantity) || 0) - ext);
+                          remMap[it.id] = String(rem);
+                          remUsd += rem * (Number(it.unit_price_usd) || 0);
+                        }
+                        updateAmbienteDirty((prev) => ({
+                          ...prev,
+                          shippedQtyByItemId: { ...(prev.shippedQtyByItemId || {}), ...remMap },
+                          shippedQtyManualOverride: true,
+                          finalInvoiceTotalUsd: remUsd > 0 ? remUsd.toFixed(2) : prev.finalInvoiceTotalUsd,
+                        }));
+                        showToast(
+                          `Saldo restante precargado en ${ambiente.shipmentLabel || 'Emb. 1'} (descontando parciales consolidados).`
+                        );
+                      }}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-indigo-700 hover:bg-indigo-800 text-white text-[10.5px] font-extrabold border-none cursor-pointer"
+                    >
+                      <span>Precargar saldo restante en {ambiente.shipmentLabel || 'Emb. 1'}</span>
+                    </button>
+                    {crossPoOutbound.externalShipments.map((ext) => (
+                      <button
+                        key={`${ext.hostPoId}-${ext.shipmentId}`}
+                        type="button"
+                        onClick={() => handleSelectOrder(ext.hostPoId, ext.shipmentId)}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-white hover:bg-indigo-100 border border-indigo-300 text-indigo-950 font-mono text-[10.5px] font-extrabold cursor-pointer"
+                      >
+                        <span>
+                          {ext.operationNumber ? `${ext.operationNumber} · ` : ''}
+                          {ext.hostPoNumber} ({ext.shipmentLabel})
+                          {ext.blNumber ? ` · BL ${ext.blNumber}` : ''} · {ext.totalUnits.toLocaleString('es-MX')} PZA
+                        </span>
+                        <ArrowRight className="w-3 h-3" />
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
 
               {/* Desglose auto-llenado (desde Packing List) y editable de qué SKUs y piezas vienen en ESTE embarque parcial */}
               {poItems.length > 0 && (() => {
@@ -1740,6 +2125,8 @@ export default function OperationAmbienteView({
                             className={
                               it.isExtraNotInPo
                                 ? 'bg-amber-50/60'
+                                : it.isLinkedPoItem
+                                ? 'bg-indigo-50/40'
                                 : hasResolved && effQty === 0
                                 ? 'opacity-45 bg-slate-50'
                                 : ''
@@ -1751,6 +2138,11 @@ export default function OperationAmbienteView({
                             <td className="py-1.5 px-2.5 font-bold text-[#6a9a04]">{it.sku}</td>
                             <td className="py-1.5 px-2.5 font-sans font-semibold text-slate-800">
                               <span>{it.name}</span>
+                              {it.isLinkedPoItem && (
+                                <span className="ml-2 inline-flex items-center px-1.5 py-0.5 rounded bg-indigo-100 border border-indigo-300 text-indigo-900 font-mono text-[9px] font-black">
+                                  {it.sourcePoNumber || 'Otra OC'}
+                                </span>
+                              )}
                               {it.isExtraNotInPo && (
                                 <span className="ml-2 inline-flex items-center px-1.5 py-0.5 rounded bg-amber-100 border border-amber-300 text-amber-900 text-[9px] font-black uppercase">
                                   + Extra fuera de OC
@@ -1758,7 +2150,13 @@ export default function OperationAmbienteView({
                               )}
                             </td>
                             <td className="py-1.5 px-2.5 text-right text-slate-600">
-                              {Number(it.quantity || 0).toLocaleString('es-MX')}
+                              <div>{Number(it.quantity || 0).toLocaleString('es-MX')}</div>
+                              {!it.isLinkedPoItem &&
+                                Number(crossPoOutbound.externalShippedByItemId?.[it.id] || 0) > 0 && (
+                                  <div className="text-[9px] font-sans font-bold text-indigo-700">
+                                    -{Number(crossPoOutbound.externalShippedByItemId[it.id]).toLocaleString('es-MX')} en otra PO
+                                  </div>
+                                )}
                             </td>
                             <td className="py-1.5 px-2.5 text-right">
                               <input
@@ -1774,12 +2172,19 @@ export default function OperationAmbienteView({
                                       )
                                     : { ...qtyMap };
                                   const nextMap = { ...baseMap, [it.id]: rawVal };
+                                  const priceMap = ambiente.invoiceUnitPriceByItemId || {};
                                   const nextTotal = poItems.reduce((sum, row) => {
                                     const q =
                                       nextMap[row.id] !== undefined && nextMap[row.id] !== ''
                                         ? Number(nextMap[row.id]) || 0
                                         : Number(row.quantity) || 0;
-                                    return sum + q * (Number(row.unit_price_usd) || 0);
+                                    const p =
+                                      priceMap[row.id] !== undefined &&
+                                      priceMap[row.id] !== '' &&
+                                      Number(priceMap[row.id]) > 0
+                                        ? Number(priceMap[row.id])
+                                        : Number(row.unit_price_usd) || 0;
+                                    return sum + q * p;
                                   }, 0);
                                   updateAmbienteDirty((prev) => ({
                                     ...prev,
@@ -1796,14 +2201,72 @@ export default function OperationAmbienteView({
                               />
                             </td>
                             <td className="py-1.5 px-2.5 text-right">
-                              ${Number(it.unit_price_usd || 0).toFixed(2)}
+                              {(() => {
+                                const priceMap = ambiente.invoiceUnitPriceByItemId || {};
+                                const hasOverride =
+                                  priceMap[it.id] !== undefined &&
+                                  priceMap[it.id] !== '' &&
+                                  Number(priceMap[it.id]) > 0;
+                                const effPrice = hasOverride
+                                  ? Number(priceMap[it.id])
+                                  : Number(it.unit_price_usd || 0);
+                                const priceDiffers =
+                                  hasOverride &&
+                                  Math.abs(effPrice - Number(it.unit_price_usd || 0)) > 0.001;
+                                return (
+                                  <input
+                                    type="number"
+                                    step="0.01"
+                                    min="0"
+                                    title={
+                                      priceDiffers
+                                        ? `Precio facturado modificado (Precio OC: $${Number(it.unit_price_usd || 0).toFixed(2)})`
+                                        : 'Precio unitario de factura USD (editable si difiere de la OC)'
+                                    }
+                                    value={hasOverride ? priceMap[it.id] : Number(it.unit_price_usd || 0).toFixed(2)}
+                                    onChange={(e) => {
+                                      const rawP = e.target.value;
+                                      const nextPriceMap = { ...priceMap, [it.id]: rawP };
+                                      const nextTotal = poItems.reduce((sum, row) => {
+                                        const q = hasResolved
+                                          ? Number(resolvedQty.map[row.id] || 0)
+                                          : Number(row.quantity) || 0;
+                                        const pVal =
+                                          nextPriceMap[row.id] !== undefined &&
+                                          nextPriceMap[row.id] !== '' &&
+                                          Number(nextPriceMap[row.id]) > 0
+                                            ? Number(nextPriceMap[row.id])
+                                            : Number(row.unit_price_usd) || 0;
+                                        return sum + q * pVal;
+                                      }, 0);
+                                      updateAmbienteDirty((prev) => ({
+                                        ...prev,
+                                        invoiceUnitPriceByItemId: nextPriceMap,
+                                        finalInvoiceTotalUsd: nextTotal.toFixed(2),
+                                      }));
+                                    }}
+                                    className={`w-20 px-1.5 py-0.5 text-right rounded border font-mono font-bold text-xs ${
+                                      priceDiffers
+                                        ? 'border-indigo-400 bg-indigo-50 text-indigo-950'
+                                        : 'border-slate-200 bg-white text-slate-800'
+                                    }`}
+                                  />
+                                );
+                              })()}
                             </td>
                             <td className="py-1.5 px-2.5 text-right font-black text-slate-900">
                               $
-                              {(effQty * Number(it.unit_price_usd || 0)).toLocaleString('en-US', {
-                                minimumFractionDigits: 2,
-                                maximumFractionDigits: 2,
-                              })}
+                              {(() => {
+                                const ov = ambiente.invoiceUnitPriceByItemId?.[it.id];
+                                const unitP =
+                                  ov !== undefined && ov !== '' && Number(ov) > 0
+                                    ? Number(ov)
+                                    : Number(it.unit_price_usd || 0);
+                                return (effQty * unitP).toLocaleString('en-US', {
+                                  minimumFractionDigits: 2,
+                                  maximumFractionDigits: 2,
+                                });
+                              })()}
                             </td>
                           </tr>
                         );
@@ -2512,7 +2975,22 @@ export default function OperationAmbienteView({
             onChangeAmbiente={updateAmbienteDirty}
             dispatches={dispatches}
             terminalTariffs={normalizedImporter.terminalTariffs}
+            customsOffices={normalizedImporter.customsOffices}
+            customsBrokers={normalizedImporter.customsBrokers}
             onOpenImporterSettings={onOpenImporterSettings}
+          />
+
+          {/* 4C. MANIFESTACIÓN DE VALOR ELECTRÓNICA (MVE · FORMATO E2 · RGCE 1.5.1 · ART. 81 RLA) */}
+          <MvePanel
+            po={selectedPO}
+            ambiente={ambiente}
+            supplier={selectedSupplier}
+            importerProfile={normalizedImporter}
+            shipmentDocs={currentPoDocs}
+            supplierContract={supplierContract2027}
+            fallbackInvoiceUsd={totalShipmentUsd}
+            onChangeAmbiente={updateAmbienteDirty}
+            onNotify={showToast}
           />
 
           {/* 5. BÓVEDA DOCUMENTAL POR ACTOR Y GENERADOR DE LAS 3 CARTAS ADUANALES */}
@@ -2733,17 +3211,50 @@ export default function OperationAmbienteView({
                     Aduana y Titular
                   </label>
                   <select
-                    value={ambiente.customsOfficeCode || letterModel.customsOffice.code}
+                    value={letterModel.customsOffice.code}
                     onChange={(e) => {
                       const code = e.target.value;
                       const found = (normalizedImporter.customsOffices || []).find(
                         (o) => o.code === code
                       );
-                      updateAmbienteDirty((prev) => ({
-                        ...prev,
-                        customsOfficeCode: code,
-                        customsOffice: found?.label || prev.customsOffice,
-                      }));
+                      const matchedBroker = (normalizedImporter.customsBrokers || []).find((b) => {
+                        const ag = String(b.agency || '').toLowerCase();
+                        if (code === '510') {
+                          return ag.includes('lazaro') || ag.includes('lázaro') || String(b.patent) === '3772';
+                        }
+                        if (code === '160') {
+                          return ag.includes('manzanillo') || String(b.patent) === '3904';
+                        }
+                        return false;
+                      });
+                      updateAmbienteDirty((prev) => {
+                        const prevClAll = prev.clearanceByScope?.ALL || {};
+                        const nextTerminalId =
+                          code === '510' && !String(prevClAll.terminalId || '').includes('lzc')
+                            ? 'apm_lzc'
+                            : code === '160' && String(prevClAll.terminalId || '').includes('lzc')
+                            ? 'contecon_mzo'
+                            : prevClAll.terminalId;
+                        return {
+                          ...prev,
+                          customsOfficeCode: code,
+                          customsOffice: found?.label || prev.customsOffice,
+                          ...(matchedBroker
+                            ? {
+                                brokerPatent: matchedBroker.patent,
+                                brokerName: matchedBroker.name,
+                              }
+                            : {}),
+                          ...(nextTerminalId !== prevClAll.terminalId
+                            ? {
+                                clearanceByScope: {
+                                  ...(prev.clearanceByScope || {}),
+                                  ALL: { ...prevClAll, terminalId: nextTerminalId },
+                                },
+                              }
+                            : {}),
+                        };
+                      });
                     }}
                     className="w-full px-2 py-1 rounded-lg border border-slate-300 bg-white font-bold text-[11px]"
                   >
@@ -2760,7 +3271,7 @@ export default function OperationAmbienteView({
                     Agente Aduanal (No Previo)
                   </label>
                   <select
-                    value={ambiente.brokerPatent || letterModel.broker.patent}
+                    value={letterModel.broker.patent}
                     onChange={(e) => {
                       const pat = e.target.value;
                       const found = (normalizedImporter.customsBrokers || []).find(
@@ -2887,7 +3398,8 @@ export default function OperationAmbienteView({
                         backgroundSize: '100% auto',
                         backgroundRepeat: 'no-repeat',
                         backgroundPosition: 'top center',
-                        paddingTop: '115px',
+                        backgroundAttachment: 'local',
+                        paddingTop: '118px',
                         paddingBottom: '64px',
                         paddingLeft: '36px',
                         paddingRight: '36px',
@@ -2921,25 +3433,151 @@ export default function OperationAmbienteView({
                   </div>
                 )}
 
-                {/* Cuerpo de la carta */}
-                <div className="whitespace-pre-wrap font-sans text-[11.5px] text-slate-900">
-                  {generatedLetter}
-                </div>
+                {/* Cuerpo de la carta (sin bloque de firma al final, el cual se renderiza centrado abajo) */}
+                {(() => {
+                  const repName = String(letterModel.importer.legalRepName || '').trim();
+                  const lines = String(generatedLetter || '').split('\n');
+                  let cutIdx = lines.length;
+                  for (let i = lines.length - 1; i >= Math.max(0, lines.length - 10); i--) {
+                    const t = lines[i].trim();
+                    if (
+                      t === '' ||
+                      t === 'ATENTAMENTE' ||
+                      t === repName ||
+                      t === String(letterModel.importer.legalRepRfc || '').trim() ||
+                      t.startsWith('Representante Legal de ') ||
+                      /^_{4,}$/.test(t)
+                    ) {
+                      cutIdx = i;
+                    } else {
+                      break;
+                    }
+                  }
+                  const bodyLines = lines.slice(0, cutIdx);
+                  const showAtentamente = activeLetterType === 'no_previo' || activeLetterType === 'aclaratoria';
+                  const showLine = activeLetterType === 'no_previo';
+                  const showRepRfc = activeLetterType === 'no_previo' && Boolean(letterModel.importer.legalRepRfc);
 
-                {/* Firma Digitalizada en Vista Previa */}
-                {normalizedImporter.signatureDataUrl && (
-                  <div className="mt-4 flex flex-col items-center">
-                    <img
-                      src={normalizedImporter.signatureDataUrl}
-                      alt="Firma digitalizada"
-                      className="h-14 object-contain"
-                      style={{ mixBlendMode: 'multiply' }}
-                    />
-                    <span className="text-[10px] font-bold text-slate-500">
-                      Firma digitalizada lista para PDF oficial
-                    </span>
-                  </div>
-                )}
+                  // For Carta de No Previo, replace the pipe-delimited text rows with a real crisp HTML table matching the official PDF
+                  const tableStartIdx =
+                    activeLetterType === 'no_previo'
+                      ? bodyLines.findIndex((l) => l.trim().startsWith('| FACTURA |'))
+                      : -1;
+                  let tableEndIdx = -1;
+                  if (tableStartIdx >= 0) {
+                    tableEndIdx = tableStartIdx;
+                    while (
+                      tableEndIdx + 1 < bodyLines.length &&
+                      bodyLines[tableEndIdx + 1].trim().startsWith('|')
+                    ) {
+                      tableEndIdx++;
+                    }
+                  }
+
+                  const beforeTable =
+                    tableStartIdx >= 0
+                      ? bodyLines.slice(0, tableStartIdx).join('\n').trimEnd()
+                      : bodyLines.join('\n').trimEnd();
+                  const afterTable =
+                    tableStartIdx >= 0
+                      ? bodyLines.slice(tableEndIdx + 1).join('\n').trimStart()
+                      : '';
+
+                  return (
+                    <>
+                      <div className="whitespace-pre-wrap font-sans text-[11.5px] text-slate-900">
+                        {beforeTable}
+                      </div>
+
+                      {activeLetterType === 'no_previo' && letterModel.noPrevioRows.length > 0 && (
+                        <div className="my-3 overflow-x-auto">
+                          <table className="w-full border-collapse text-[11px] font-sans">
+                            <thead>
+                              <tr>
+                                <th className="border border-slate-700 px-2.5 py-1.5 text-center font-bold bg-slate-50/70">
+                                  FACTURA
+                                </th>
+                                <th className="border border-slate-700 px-2.5 py-1.5 text-center font-bold bg-slate-50/70">
+                                  DESCRIPCION
+                                </th>
+                                <th className="border border-slate-700 px-2.5 py-1.5 text-center font-bold bg-slate-50/70">
+                                  VALOR USD
+                                </th>
+                              </tr>
+                            </thead>
+                            <tbody>
+                              {letterModel.noPrevioRows.map((row, rIdx) => (
+                                <tr key={rIdx}>
+                                  <td className="border border-slate-700 px-2.5 py-1.5 text-center font-mono text-[10.5px]">
+                                    {row.factura}
+                                  </td>
+                                  <td className="border border-slate-700 px-2.5 py-1.5 text-left">
+                                    {row.descripcion}
+                                  </td>
+                                  <td className="border border-slate-700 px-2.5 py-1.5 text-center font-mono">
+                                    $
+                                    {Number(row.valorUsd || 0).toLocaleString('en-US', {
+                                      minimumFractionDigits: 2,
+                                      maximumFractionDigits: 2,
+                                    })}
+                                  </td>
+                                </tr>
+                              ))}
+                              <tr>
+                                <td colSpan={2} className="border-none" />
+                                <td className="border border-slate-700 px-2.5 py-1.5 text-center font-bold whitespace-nowrap">
+                                  TOTAL: $
+                                  {Number(letterModel.noPrevioTotalUsd || 0).toLocaleString('en-US', {
+                                    minimumFractionDigits: 2,
+                                    maximumFractionDigits: 2,
+                                  })}{' '}
+                                  USD
+                                </td>
+                              </tr>
+                            </tbody>
+                          </table>
+                        </div>
+                      )}
+
+                      {afterTable && (
+                        <div className="whitespace-pre-wrap font-sans text-[11.5px] text-slate-900">
+                          {afterTable}
+                        </div>
+                      )}
+
+                      {/* Bloque de Firma Centrado (idéntico al PDF oficial en las 3 cartas) */}
+                      <div className="mt-5 flex flex-col items-center text-center">
+                        {showAtentamente && (
+                          <div className="font-bold text-[11px] text-slate-900 mb-1">
+                            ATENTAMENTE
+                          </div>
+                        )}
+                        {normalizedImporter.signatureDataUrl ? (
+                          <img
+                            src={normalizedImporter.signatureDataUrl}
+                            alt="Firma digitalizada"
+                            className="h-14 object-contain"
+                            style={{ mixBlendMode: 'multiply' }}
+                          />
+                        ) : (
+                          <div className="h-10" />
+                        )}
+                        {showLine && <div className="w-48 border-b border-slate-500 mt-1 mb-1.5" />}
+                        <div className="font-bold text-[11.5px] text-slate-900 leading-tight">
+                          {letterModel.importer.legalRepName}
+                        </div>
+                        {showRepRfc && (
+                          <div className="text-[11px] text-slate-700 leading-tight">
+                            {letterModel.importer.legalRepRfc}
+                          </div>
+                        )}
+                        <div className="text-[11px] text-slate-700 leading-tight">
+                          Representante Legal de {letterModel.importer.name}
+                        </div>
+                      </div>
+                    </>
+                  );
+                })()}
               </div>
             </section>
           </div>

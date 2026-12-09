@@ -63,20 +63,29 @@ export default function SendBrokerPackageModal({
     : [];
 
   const initialBrokerPatent =
-    ambiente?.customsBrokerPatent || brokers[0]?.patent || '';
+    ambiente?.brokerPatent || ambiente?.customsBrokerPatent || brokers[0]?.patent || '';
   const [selectedPatent, setSelectedPatent] = useState(initialBrokerPatent);
 
   const selectedBroker = useMemo(
     () => brokers.find((b) => String(b.patent) === String(selectedPatent)) || brokers[0] || null,
     [brokers, selectedPatent]
   );
-  const selectedOffice = useMemo(
-    () => offices.find((o) => String(o.code) === String(ambiente?.customsOfficeCode || '160')) || offices[0] || null,
-    [offices, ambiente?.customsOfficeCode]
-  );
+  const effectiveTerminalId =
+    ambiente?.clearanceByScope?.ALL?.terminalId || ambiente?.clearance?.terminalId || '';
   const selectedTerminal = useMemo(
-    () => terminals.find((t) => t.id === ambiente?.clearance?.terminalId) || terminals[0] || null,
-    [terminals, ambiente?.clearance?.terminalId]
+    () => terminals.find((t) => t.id === effectiveTerminalId) || terminals[0] || null,
+    [terminals, effectiveTerminalId]
+  );
+  const effectiveOfficeCode = useMemo(() => {
+    const rawCode = String(ambiente?.customsOfficeCode || '').trim();
+    if (String(effectiveTerminalId).toLowerCase().includes('lzc') && (!rawCode || rawCode === '160')) {
+      return '510';
+    }
+    return rawCode || '160';
+  }, [ambiente?.customsOfficeCode, effectiveTerminalId]);
+  const selectedOffice = useMemo(
+    () => offices.find((o) => String(o.code) === effectiveOfficeCode) || offices[0] || null,
+    [offices, effectiveOfficeCode]
   );
 
   const [toEmails, setToEmails] = useState(() => selectedBroker?.emails || '');
@@ -134,7 +143,7 @@ export default function SendBrokerPackageModal({
     setCcEmails([selectedBroker.ccEmails, importerProfile?.email].filter(Boolean).join(', '));
   }, [selectedBroker?.patent]);
 
-  // Keep vault selections fresh when modal opens
+  // Keep vault selections, broker patent, and multi-dispatch scope fresh every time the modal opens
   useEffect(() => {
     if (!isOpen) return;
     setSelectedVaultIds(
@@ -147,7 +156,28 @@ export default function SendBrokerPackageModal({
       no_previo: true,
       aclaratoria: !!needsClarificationLetter,
     });
-  }, [isOpen, needsClarificationLetter, vaultDocs.length]);
+    const rawPat = String(ambiente?.brokerPatent || ambiente?.customsBrokerPatent || '').trim();
+    const lzcBrokerPat = brokers.find(
+      (b) =>
+        String(b.patent) === '3772' ||
+        String(b.agency || '').toLowerCase().includes('lazaro') ||
+        String(b.agency || '').toLowerCase().includes('lázaro')
+    )?.patent;
+    const nextPat =
+      effectiveOfficeCode === '510' && (!rawPat || rawPat === '3904') && lzcBrokerPat
+        ? lzcBrokerPat
+        : rawPat || brokers[0]?.patent || '';
+    if (nextPat) setSelectedPatent(nextPat);
+    setIncludeAllDispatches(Array.isArray(allDispatches) && allDispatches.length > 1);
+  }, [
+    isOpen,
+    needsClarificationLetter,
+    vaultDocs.length,
+    ambiente?.brokerPatent,
+    ambiente?.customsBrokerPatent,
+    effectiveOfficeCode,
+    allDispatches?.length,
+  ]);
 
   const [busyMode, setBusyMode] = useState(null); // 'eml' | 'resend' | null
   const [feedback, setFeedback] = useState(null); // { type: 'success'|'error', text }
@@ -237,17 +267,23 @@ export default function SendBrokerPackageModal({
     const baseLetterParams = {
       ambiente: {
         ...ambiente,
-        customsBrokerPatent: selectedBroker?.patent || ambiente?.customsBrokerPatent || '3904',
+        customsOfficeCode: selectedOffice?.code || ambiente?.customsOfficeCode || '160',
+        customsOffice: selectedOffice?.label || ambiente?.customsOffice || '',
+        brokerPatent: selectedBroker?.patent || ambiente?.brokerPatent || '3904',
+        brokerName: selectedBroker?.name || ambiente?.brokerName || '',
+        customsBrokerPatent: selectedBroker?.patent || ambiente?.brokerPatent || '3904',
       },
       po,
       supplier: {
+        company_name: supplier?.company_name || supplier?.name,
         name: supplier?.name || supplier?.company_name,
-        taxId: supplier?.taxId || supplier?.tax_id,
+        tax_id: supplier?.taxId || supplier?.tax_id || '',
+        taxId: supplier?.taxId || supplier?.tax_id || '',
         address: supplier?.address,
       },
       importerProfile,
       poItems,
-      dispatchCode: dispatch?.dispatchCode || 'ALL',
+      dispatchCode: includeAllDispatches ? 'ALL' : dispatch?.dispatchCode || 'ALL',
     };
 
     for (const letterType of chosenLetterIds) {

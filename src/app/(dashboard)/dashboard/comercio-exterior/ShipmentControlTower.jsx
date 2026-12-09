@@ -68,14 +68,38 @@ export default function ShipmentControlTower({
   );
 
   // Build normalized rows: 1 PO -> 1..N independent partial shipment rows
+  // Automatically hides blank placeholder rows of secondary POs that are already consolidated into a host Multi-PO shipment!
   const rows = useMemo(() => {
-    const out = [];
+    const shipmentsByPoId = new Map();
+    const consolidatedSecondaryPoIds = new Set();
     for (const po of orders || []) {
       const sup = manufacturers.find((m) => String(m.id) === String(po.supplier_id)) || null;
       const shipments = extractShipmentsFromPO(po, sup, importerProfile);
+      shipmentsByPoId.set(String(po.id), { sup, shipments });
+      for (const amb of shipments) {
+        for (const lid of amb.linkedPoIds || []) {
+          if (String(lid) !== String(po.id)) consolidatedSecondaryPoIds.add(String(lid));
+        }
+      }
+    }
+
+    const out = [];
+    for (const po of orders || []) {
+      const entry = shipmentsByPoId.get(String(po.id));
+      const sup = entry?.sup || null;
+      const shipments = entry?.shipments || [];
       const totalShipmentsForPo = shipments.length;
+      const isConsolidatedChildPo = consolidatedSecondaryPoIds.has(String(po.id));
 
       for (const amb of shipments) {
+        const isBlankPlaceholder =
+          !String(amb.invoiceNumber || '').trim() &&
+          !String(amb.blNumber || '').trim() &&
+          !String(amb.operationNumber || '').trim() &&
+          (amb.containers || []).length === 0;
+        if (isConsolidatedChildPo && isBlankPlaceholder) {
+          continue; // Already represented inside its host Multi-PO shipment row (+1 PO badge)
+        }
         const rowKey = `${po.id}::${amb.shipmentId}`;
         const effItems = getEffectiveItemsForShipment(po.items || [], amb);
         const baseClearance = createDefaultClearanceEntry({
@@ -106,12 +130,19 @@ export default function ShipmentControlTower({
           containerCount,
         });
 
+        const linkedPoNumbers = Array.isArray(mergedAmb.linkedPoIds)
+          ? mergedAmb.linkedPoIds
+              .map((lid) => orders.find((o) => String(o.id) === String(lid))?.po_number)
+              .filter(Boolean)
+          : [];
+
         out.push({
           rowKey,
           shipmentId: amb.shipmentId,
           shipmentIndex: amb.shipmentIndex || 1,
           totalShipmentsForPo,
           allPoShipments: shipments,
+          linkedPoNumbers,
           po,
           supplier: sup,
           ambiente: mergedAmb,
@@ -153,6 +184,7 @@ export default function ShipmentControlTower({
         const hay = [
           r.ambiente.operationNumber,
           r.po.po_number,
+          ...(r.linkedPoNumbers || []),
           r.ambiente.invoiceNumber,
           ...(r.ambiente.containers || []).map((c) => c.containerNumber),
           r.supplier?.shortName,
@@ -502,6 +534,14 @@ export default function ShipmentControlTower({
                             {r.totalShipmentsForPo > 1 && (
                               <span className="px-1.5 py-0.2 rounded bg-violet-100 text-violet-800 border border-violet-200 text-[9px] font-black">
                                 Emb {r.shipmentIndex}/{r.totalShipmentsForPo}
+                              </span>
+                            )}
+                            {(r.linkedPoNumbers || []).length > 0 && (
+                              <span
+                                title={`Consolidada con: ${r.linkedPoNumbers.join(', ')}`}
+                                className="px-1.5 py-0.2 rounded bg-indigo-100 text-indigo-800 border border-indigo-200 text-[9px] font-black"
+                              >
+                                +{r.linkedPoNumbers.length} PO
                               </span>
                             )}
                             {isSaving && <Loader2 className="w-3 h-3 animate-spin text-[#6a9a04]" />}

@@ -1,0 +1,1259 @@
+'use client';
+
+import React, { useMemo, useState } from 'react';
+import {
+  ShieldCheck,
+  ChevronDown,
+  ChevronUp,
+  Plus,
+  Trash2,
+  Copy,
+  CheckCircle2,
+  AlertTriangle,
+  Download,
+  FileCheck,
+  Sparkles,
+  FileText,
+  Scale,
+} from 'lucide-react';
+import {
+  MVE_VALUATION_METHODS,
+  MVE_PAYMENT_FORMS,
+  MVE_DECREMENTABLE_TYPES,
+  MVE_COMPENSATION_SUBTYPES,
+  VUCEM_MAX_FILE_BYTES,
+  createDefaultMveData,
+  computeMveSummary,
+  evaluateMveArt81Readiness,
+  buildVucemE2CaptureText,
+  downloadMveFormatoE2Pdf,
+} from '@/lib/comercio-exterior/mve.mjs';
+
+const fmtMxn = (v) =>
+  `$${Number(v || 0).toLocaleString('es-MX', {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  })} MXN`;
+
+const fmtUsd = (v) =>
+  `USD $${Number(v || 0).toLocaleString('en-US', {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  })}`;
+
+async function convertImagesToVucemGrayscalePdf(files = []) {
+  const { jsPDF } = await import('jspdf');
+  const doc = new jsPDF({ unit: 'pt', format: 'letter', compress: true });
+  const pageW = doc.internal.pageSize.getWidth();
+  const pageH = doc.internal.pageSize.getHeight();
+  const margin = 24;
+
+  for (let i = 0; i < files.length; i++) {
+    const file = files[i];
+    const dataUrl = await new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(reader.result);
+      reader.onerror = reject;
+      reader.readAsDataURL(file);
+    });
+    const img = await new Promise((resolve, reject) => {
+      const im = new Image();
+      im.onload = () => resolve(im);
+      im.onerror = reject;
+      im.src = dataUrl;
+    });
+
+    // Convert to 8-bit grayscale at capped high-legibility resolution (max 2100px long side -> crisp & well under 3MB)
+    const maxDim = 2100;
+    const scale = Math.min(1, maxDim / Math.max(img.width || 1, img.height || 1));
+    const w = Math.max(1, Math.round(img.width * scale));
+    const h = Math.max(1, Math.round(img.height * scale));
+    const canvas = document.createElement('canvas');
+    canvas.width = w;
+    canvas.height = h;
+    const ctx = canvas.getContext('2d');
+    ctx.drawImage(img, 0, 0, w, h);
+    const imgData = ctx.getImageData(0, 0, w, h);
+    const px = imgData.data;
+    for (let p = 0; p < px.length; p += 4) {
+      const gray = Math.round(0.299 * px[p] + 0.587 * px[p + 1] + 0.114 * px[p + 2]);
+      px[p] = gray;
+      px[p + 1] = gray;
+      px[p + 2] = gray;
+    }
+    ctx.putImageData(imgData, 0, 0);
+    const grayJpeg = canvas.toDataURL('image/jpeg', 0.72);
+
+    if (i > 0) doc.addPage();
+    const fitScale = Math.min((pageW - margin * 2) / w, (pageH - margin * 2) / h);
+    const drawW = w * fitScale;
+    const drawH = h * fitScale;
+    doc.addImage(grayJpeg, 'JPEG', (pageW - drawW) / 2, (pageH - drawH) / 2, drawW, drawH);
+  }
+
+  const blob = doc.output('blob');
+  return { blob, sizeBytes: blob.size };
+}
+
+export default function MvePanel({
+  po = {},
+  ambiente = {},
+  supplier = null,
+  importerProfile = {},
+  shipmentDocs = [],
+  supplierContract = null,
+  fallbackInvoiceUsd = 0,
+  onChangeAmbiente,
+  onNotify,
+}) {
+  const [expanded, setExpanded] = useState(false);
+  const [copiedVucem, setCopiedVucem] = useState(false);
+  const [exportingPdf, setExportingPdf] = useState(false);
+  const [convertingVucem, setConvertingVucem] = useState(false);
+  const [vucemAuditResult, setVucemAuditResult] = useState(null);
+
+  const mve = useMemo(() => createDefaultMveData(ambiente.mve || {}), [ambiente.mve]);
+
+  const brokerObj = useMemo(() => {
+    const list = importerProfile?.customsBrokers || [];
+    return (
+      list.find((b) => String(b.patent) === String(ambiente.brokerPatent)) ||
+      list[0] ||
+      null
+    );
+  }, [importerProfile, ambiente.brokerPatent]);
+
+  const summary = useMemo(
+    () =>
+      computeMveSummary({
+        ambiente,
+        mve,
+        fallbackInvoiceUsd,
+        importerProfile,
+        broker: brokerObj,
+      }),
+    [ambiente, mve, fallbackInvoiceUsd, importerProfile, brokerObj]
+  );
+
+  const readiness = useMemo(
+    () =>
+      evaluateMveArt81Readiness({
+        ambiente,
+        mveSummary: summary,
+        shipmentDocs,
+        supplierContract,
+      }),
+    [ambiente, summary, shipmentDocs, supplierContract]
+  );
+
+  const patchMve = (updater) => {
+    onChangeAmbiente?.((prev) => {
+      const curr = createDefaultMveData(prev?.mve || {});
+      const nextMve =
+        typeof updater === 'function' ? updater(curr) : { ...curr, ...(updater || {}) };
+      return {
+        ...prev,
+        mve: nextMve,
+      };
+    });
+  };
+
+  const handleAutoSplit3070 = () => {
+    const total = Number(summary.invoiceValueUsd) || 0;
+    if (total <= 0) {
+      onNotify?.('Captura primero el valor comercial de la factura en USD para generar el 30% / 70%.');
+      return;
+    }
+    const adv = Math.round(total * 0.3 * 100) / 100;
+    const bal = Math.round((total - adv) * 100) / 100;
+    const nowId = Date.now();
+    patchMve((curr) => ({
+      ...curr,
+      paidEntries: [
+        {
+          id: `paid-${nowId}-1`,
+          date: '',
+          amount: adv.toFixed(2),
+          currency: 'USD',
+          exchangeRate: curr.exchangeRate || '',
+          paymentForm: 'TE',
+          specify: '',
+          swiftRef: 'Anticipo 30% T/T',
+        },
+      ],
+      payableEntries: [
+        {
+          id: `pay-${nowId}-2`,
+          expectedDate: ambiente.etaDate || '',
+          amount: bal.toFixed(2),
+          currency: 'USD',
+          exchangeRate: curr.exchangeRate || '',
+          paymentForm: 'TE',
+          specify: '',
+          paymentMoment: '70% contra copia de Bill of Lading (T/T)',
+        },
+      ],
+    }));
+    onNotify?.(`Generado esquema 30% anticipo ($${adv.toFixed(2)}) + 70% saldo ($${bal.toFixed(2)}) USD`);
+  };
+
+  const handleCopyVucemGuide = async () => {
+    const text = buildVucemE2CaptureText({
+      po,
+      ambiente,
+      supplier,
+      mveSummary: summary,
+    });
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedVucem(true);
+      setTimeout(() => setCopiedVucem(false), 2500);
+      onNotify?.('Guía Formato E2 copiada — lista para capturar en VUCEM o enviar a BSL');
+    } catch {
+      onNotify?.('No se pudo copiar al portapapeles');
+    }
+  };
+
+  const handleExportPdf = async () => {
+    setExportingPdf(true);
+    try {
+      const fname = await downloadMveFormatoE2Pdf({
+        po,
+        ambiente,
+        supplier,
+        importerProfile,
+        mveSummary: summary,
+      });
+      onNotify?.(`Borrador Formato E2 generado: ${fname}`);
+    } catch (err) {
+      onNotify?.('Error al generar PDF E2: ' + (err?.message || 'Error'));
+    } finally {
+      setExportingPdf(false);
+    }
+  };
+
+  const handleVucemFileInspectOrConvert = async (fileList) => {
+    const files = Array.from(fileList || []).filter(Boolean);
+    if (files.length === 0) return;
+    setConvertingVucem(true);
+    setVucemAuditResult(null);
+    try {
+      const imageFiles = files.filter((f) => /^image\//i.test(f.type));
+      const pdfFiles = files.filter((f) => /pdf$/i.test(f.type) || /\.pdf$/i.test(f.name));
+
+      if (imageFiles.length > 0) {
+        const { blob, sizeBytes } = await convertImagesToVucemGrayscalePdf(imageFiles);
+        const underLimit = sizeBytes <= VUCEM_MAX_FILE_BYTES;
+        const outName = `VUCEM_8bit_Grises_${imageFiles[0].name.replace(/\.[^.]+$/, '')}.pdf`;
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = outName;
+        a.click();
+        setTimeout(() => URL.revokeObjectURL(url), 4000);
+        setVucemAuditResult({
+          ok: underLimit,
+          message: `PDF en escala de grises 8-bit descargado: ${outName} (${(sizeBytes / 1048576).toFixed(2)} MB — ${
+            underLimit ? 'CUMPLE límite ≤ 3.0 MB VUCEM' : 'Excede 3.0 MB, divide en 2 archivos'
+          })`,
+        });
+      } else if (pdfFiles.length > 0) {
+        const report = pdfFiles.map((f) => {
+          const mb = (f.size / 1048576).toFixed(2);
+          const ok = f.size <= VUCEM_MAX_FILE_BYTES;
+          return `${f.name}: ${mb} MB (${ok ? '✓ ≤ 3.0 MB' : '⚠ Excede 3.0 MB — comprimir antes de subir a VUCEM'})`;
+        });
+        setVucemAuditResult({
+          ok: pdfFiles.every((f) => f.size <= VUCEM_MAX_FILE_BYTES),
+          message: report.join(' | '),
+        });
+      }
+    } catch (err) {
+      setVucemAuditResult({
+        ok: false,
+        message: 'No se pudo procesar el archivo: ' + (err?.message || 'Error'),
+      });
+    } finally {
+      setConvertingVucem(false);
+    }
+  };
+
+  const statusPill = mve.mnvaFolio
+    ? {
+        cls: 'bg-emerald-100 text-emerald-900 border-emerald-300',
+        text: `✓ Transmitida · ${mve.mnvaFolio}`,
+      }
+    : readiness.isReadyToTransmit
+    ? {
+        cls: 'bg-blue-100 text-blue-900 border-blue-300',
+        text: 'Lista para VUCEM (E2 completo)',
+      }
+    : {
+        cls: 'bg-amber-100 text-amber-900 border-amber-300',
+        text: `En preparación · Art. 81: ${readiness.mandatoryOkCount}/${readiness.mandatoryTotal}`,
+      };
+
+  return (
+    <section className="bg-white border border-slate-200/90 rounded-2xl shadow-sm overflow-hidden">
+      {/* Compact Collapsible Header — keeps the main screen clean & uncluttered */}
+      <button
+        type="button"
+        onClick={() => setExpanded((v) => !v)}
+        className="w-full p-4 sm:p-5 flex flex-wrap items-center justify-between gap-3 text-left bg-gradient-to-r from-indigo-50/70 via-white to-white hover:from-indigo-50 border-none cursor-pointer transition-colors"
+      >
+        <div className="space-y-0.5">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="text-[10px] font-extrabold uppercase tracking-wider text-indigo-700">
+              MVE Electrónica 2027 · RGCE 1.5.1 · Formato E2 · Art. 81 RLA · Circular BSL048/2025
+            </span>
+            <span className={`px-2 py-0.5 rounded-full border text-[10px] font-black ${statusPill.cls}`}>
+              {statusPill.text}
+            </span>
+          </div>
+          <h3 className="text-sm sm:text-base font-black text-slate-900 m-0 flex items-center gap-1.5">
+            <Scale className="w-4 h-4 text-indigo-700" />
+            <span>Manifestación de Valor Electrónica (MVE · Formato E2) y Expediente Art. 81</span>
+          </h3>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-3">
+          <div className="text-right font-mono text-xs">
+            <div className="text-[10px] font-sans font-bold text-slate-500 uppercase">
+              Valor en Aduana E2
+            </div>
+            <div className="font-black text-slate-900">
+              {summary.totalValorAduanaMxn > 0
+                ? fmtMxn(summary.totalValorAduanaMxn)
+                : fmtUsd(summary.totalValorAduanaUsd)}
+            </div>
+          </div>
+          <span className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl bg-indigo-700 text-white text-xs font-extrabold">
+            {expanded ? (
+              <>
+                <ChevronUp className="w-3.5 h-3.5" /> Ocultar MVE
+              </>
+            ) : (
+              <>
+                <ChevronDown className="w-3.5 h-3.5" /> Abrir MVE E2
+              </>
+            )}
+          </span>
+        </div>
+      </button>
+
+      {expanded && (
+        <div className="p-4 sm:p-5 border-t border-slate-200 space-y-5">
+          {/* Top Action Bar */}
+          <div className="flex flex-wrap items-center justify-between gap-2 p-3 rounded-xl bg-indigo-50/60 border border-indigo-200">
+            <div className="text-xs text-indigo-950">
+              <strong className="font-black">Obligatoria en Importación Definitiva a partir del 15 Ene 2027:</strong>{' '}
+              se firma con la <strong>e.firma del importador</strong>. Valida aquí tu Formato E2 contra el pedimento antes de pagar para evitar multas de 130%–150%.
+            </div>
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={handleCopyVucemGuide}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white hover:bg-indigo-100 text-indigo-900 border border-indigo-300 text-xs font-extrabold cursor-pointer"
+              >
+                <Copy className="w-3.5 h-3.5" />
+                {copiedVucem ? '✓ Copiado para VUCEM' : 'Copiar Guía E2 (VUCEM)'}
+              </button>
+              <button
+                type="button"
+                onClick={handleExportPdf}
+                disabled={exportingPdf}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-indigo-700 hover:bg-indigo-800 text-white text-xs font-extrabold border-none cursor-pointer"
+              >
+                <Download className="w-3.5 h-3.5" />
+                {exportingPdf ? 'Generando...' : 'Descargar Borrador E2 (PDF)'}
+              </button>
+            </div>
+          </div>
+
+          {/* 1. Datos de Control VUCEM (COVE, MNVA, Método, TC, Pedimento, RFCs Consulta) */}
+          <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
+            <div className="lg:col-span-2 p-3.5 rounded-xl bg-slate-50 border border-slate-200 space-y-3">
+              <span className="text-[10px] font-black uppercase tracking-wider text-slate-700 block">
+                1. Identificadores VUCEM, Método de Valoración y Folios (Formato E2)
+              </span>
+              <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5 text-xs">
+                <div>
+                  <label className="block text-[10px] font-bold text-slate-600">
+                    Acuse de Valor (COVE) *
+                  </label>
+                  <input
+                    type="text"
+                    placeholder="Ej. COVE267X89K12"
+                    value={mve.coveNumber || ''}
+                    onChange={(e) => patchMve({ coveNumber: e.target.value.toUpperCase() })}
+                    className="w-full px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white font-mono font-bold text-xs"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[10px] font-bold text-slate-600">
+                    Folio MVE VUCEM (MNVA · 13 car.)
+                  </label>
+                  <input
+                    type="text"
+                    placeholder="Ej. MNVA260123456"
+                    value={mve.mnvaFolio || ''}
+                    onChange={(e) =>
+                      patchMve({
+                        mnvaFolio: e.target.value.toUpperCase(),
+                        status: e.target.value.trim() ? 'transmitted' : 'draft',
+                      })
+                    }
+                    className="w-full px-2.5 py-1.5 rounded-lg border border-emerald-300 bg-white font-mono font-black text-xs text-emerald-900"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[10px] font-bold text-slate-600">
+                    Tipo de Cambio Pedimento (MXN/USD) *
+                  </label>
+                  <input
+                    type="number"
+                    step="0.0001"
+                    placeholder="Ej. 19.8000"
+                    value={mve.exchangeRate || ''}
+                    onChange={(e) => patchMve({ exchangeRate: e.target.value })}
+                    className="w-full px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white font-mono font-bold text-xs"
+                  />
+                </div>
+                <div className="col-span-2">
+                  <label className="block text-[10px] font-bold text-slate-600">
+                    Método de Valoración Aduanera *
+                  </label>
+                  <select
+                    value={mve.valuationMethod || '1'}
+                    onChange={(e) => patchMve({ valuationMethod: e.target.value })}
+                    className="w-full px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white font-bold text-xs"
+                  >
+                    {MVE_VALUATION_METHODS.map((met) => (
+                      <option key={met.code} value={met.code}>
+                        {met.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-[10px] font-bold text-slate-600">
+                    No. Pedimento (Opcional)
+                  </label>
+                  <input
+                    type="text"
+                    placeholder="Ej. 26 16 3904 6013490"
+                    value={mve.pedimentoNumber || ''}
+                    onChange={(e) => patchMve({ pedimentoNumber: e.target.value })}
+                    className="w-full px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white font-mono text-xs"
+                  />
+                </div>
+              </div>
+
+              {/* RFCs de Consulta (Agencia / Agente Aduanal autorizados en VUCEM) */}
+              <div className="pt-2 border-t border-slate-200 space-y-1.5">
+                <div className="flex items-center justify-between">
+                  <span className="text-[10px] font-extrabold uppercase text-slate-600">
+                    RFCs de Consulta en VUCEM (RGCE 1.5.1 Fracc. II — AA / Agencia Aduanal)
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      patchMve((curr) => ({
+                        ...curr,
+                        consultRfcs: [
+                          ...(curr.consultRfcs || []),
+                          {
+                            rfc: brokerObj?.rfc || '',
+                            name: brokerObj?.agency || brokerObj?.name || '',
+                            figureType: 'AA',
+                          },
+                        ],
+                      }))
+                    }
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-slate-200 hover:bg-slate-300 text-slate-800 text-[10px] font-bold border-none cursor-pointer"
+                  >
+                    <Plus className="w-3 h-3" /> Agregar RFC
+                  </button>
+                </div>
+                {summary.consultRfcs.length === 0 ? (
+                  <p className="text-[11px] text-slate-500 m-0">
+                    Configura el RFC de tu Agencia Aduanal en Pestaña 3 (Perfil del Importador) o agrégalo aquí para autorizar consulta en VUCEM.
+                  </p>
+                ) : (
+                  <div className="space-y-1.5">
+                    {(mve.consultRfcs?.length > 0 ? mve.consultRfcs : summary.consultRfcs).map(
+                      (rf, idx) => (
+                        <div key={idx} className="grid grid-cols-12 gap-1.5 items-center text-xs">
+                          <input
+                            type="text"
+                            placeholder="RFC (ej. BNL980101XXX)"
+                            value={rf.rfc || ''}
+                            onChange={(e) => {
+                              const base = mve.consultRfcs?.length ? mve.consultRfcs : summary.consultRfcs;
+                              patchMve({
+                                consultRfcs: base.map((item, i) =>
+                                  i === idx ? { ...item, rfc: e.target.value.toUpperCase() } : item
+                                ),
+                              });
+                            }}
+                            className="col-span-4 px-2 py-1 rounded border border-slate-300 bg-white font-mono font-bold text-xs"
+                          />
+                          <input
+                            type="text"
+                            placeholder="Nombre / Razón Social"
+                            value={rf.name || ''}
+                            onChange={(e) => {
+                              const base = mve.consultRfcs?.length ? mve.consultRfcs : summary.consultRfcs;
+                              patchMve({
+                                consultRfcs: base.map((item, i) =>
+                                  i === idx ? { ...item, name: e.target.value } : item
+                                ),
+                              });
+                            }}
+                            className="col-span-5 px-2 py-1 rounded border border-slate-300 bg-white text-xs"
+                          />
+                          <select
+                            value={rf.figureType || 'AA'}
+                            onChange={(e) => {
+                              const base = mve.consultRfcs?.length ? mve.consultRfcs : summary.consultRfcs;
+                              patchMve({
+                                consultRfcs: base.map((item, i) =>
+                                  i === idx ? { ...item, figureType: e.target.value } : item
+                                ),
+                              });
+                            }}
+                            className="col-span-2 px-1.5 py-1 rounded border border-slate-300 bg-white text-[11px] font-bold"
+                          >
+                            <option value="AA">AA</option>
+                            <option value="AGENCIA">Agencia</option>
+                            <option value="REP_LEGAL">Rep. Legal</option>
+                          </select>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const base = mve.consultRfcs?.length ? mve.consultRfcs : summary.consultRfcs;
+                              patchMve({ consultRfcs: base.filter((_, i) => i !== idx) });
+                            }}
+                            className="col-span-1 text-slate-400 hover:text-rose-600 bg-transparent border-none cursor-pointer"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      )
+                    )}
+                  </div>
+                )}
+              </div>
+            </div>
+
+            {/* Right Card: Determinación de Valor en Aduana (Moneda Nacional — E2) */}
+            <div className="p-3.5 rounded-xl bg-emerald-50/70 border border-emerald-200 space-y-2 text-xs">
+              <span className="text-[10px] font-black uppercase tracking-wider text-emerald-900 block">
+                Resumen Formato E2 — Valor en Aduana (MN)
+              </span>
+              <div className="space-y-1.5 font-mono text-[11px]">
+                <div className="flex justify-between">
+                  <span className="font-sans text-slate-600">Precio Pagado:</span>
+                  <span className="font-bold text-slate-900">{fmtMxn(summary.totalPaidMxn)}</span>
+                </div>
+                <div className="flex justify-between">
+                  <span className="font-sans text-slate-600">Precio por Pagar:</span>
+                  <span className="font-bold text-slate-900">{fmtMxn(summary.totalPayableMxn)}</span>
+                </div>
+                {summary.totalIndirectPaymentsMxn > 0 && (
+                  <div className="flex justify-between text-amber-900">
+                    <span className="font-sans font-bold">Pagos Indirectos (Compenso):</span>
+                    <span className="font-black">{fmtMxn(summary.totalIndirectPaymentsMxn)}</span>
+                  </div>
+                )}
+                <div className="flex justify-between">
+                  <span className="font-sans text-slate-600">
+                    Incrementables Art. 65 ({fmtUsd(summary.totalIncrementablesUsd)}):
+                  </span>
+                  <span className="font-bold text-slate-900">{fmtMxn(summary.totalIncrementablesMxn)}</span>
+                </div>
+                <div className="flex justify-between">
+                  <span className="font-sans text-slate-600">Decrementables Art. 66:</span>
+                  <span className="font-bold text-slate-900">−{fmtMxn(summary.totalDecrementablesMxn)}</span>
+                </div>
+                <div className="border-t border-emerald-300 pt-2 flex justify-between items-baseline">
+                  <span className="font-sans font-black text-emerald-950 text-xs">
+                    TOTAL VALOR EN ADUANA:
+                  </span>
+                  <span className="font-black text-emerald-950 text-sm">
+                    {fmtMxn(summary.totalValorAduanaMxn)}
+                  </span>
+                </div>
+                <div className="text-right text-[10px] text-emerald-800">
+                  Equiv. {fmtUsd(summary.totalValorAduanaUsd)}
+                  {!summary.baseExchangeRate && ' · Captura TC para ver en MXN'}
+                </div>
+              </div>
+
+              {summary.invoiceValueUsd > 0 && (
+                <div
+                  className={`mt-2 p-2 rounded-lg border text-[11px] font-bold ${
+                    summary.paymentsMatchInvoice
+                      ? 'bg-emerald-100/80 border-emerald-300 text-emerald-900'
+                      : 'bg-amber-50 border-amber-300 text-amber-900'
+                  }`}
+                >
+                  {summary.paymentsMatchInvoice
+                    ? `✓ Pagos cuadran 100% vs. Factura (${fmtUsd(summary.invoiceValueUsd)})`
+                    : summary.hasItemizedPayments
+                    ? `⚠ Diferencia de ${fmtUsd(summary.paymentVsInvoiceDiffUsd)} entre pagos declarados y factura (${fmtUsd(summary.invoiceValueUsd)})`
+                    : `Factura ${fmtUsd(summary.invoiceValueUsd)} — registra Precio Pagado / Por Pagar abajo`}
+                </div>
+              )}
+            </div>
+          </div>
+
+          {/* 2. Precio Pagado & Precio por Pagar (T/T SWIFT tranches) */}
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+            {/* Precio Pagado */}
+            <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-200 space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-[10px] font-black uppercase tracking-wider text-slate-800">
+                  2A. Precio Pagado (Transferencias ya liquidadas · SWIFT)
+                </span>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={handleAutoSplit3070}
+                    className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-violet-100 hover:bg-violet-200 text-violet-900 text-[10px] font-extrabold border border-violet-300 cursor-pointer"
+                  >
+                    <Sparkles className="w-3 h-3" /> Auto 30% / 70%
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      patchMve((curr) => ({
+                        ...curr,
+                        paidEntries: [
+                          ...(curr.paidEntries || []),
+                          {
+                            id: `paid-${Date.now()}`,
+                            date: '',
+                            amount: '',
+                            currency: 'USD',
+                            exchangeRate: curr.exchangeRate || '',
+                            paymentForm: 'TE',
+                            specify: '',
+                            swiftRef: '',
+                          },
+                        ],
+                      }))
+                    }
+                    className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-slate-900 text-white text-[10px] font-bold border-none cursor-pointer"
+                  >
+                    <Plus className="w-3 h-3" /> + Pago
+                  </button>
+                </div>
+              </div>
+
+              {(mve.paidEntries || []).length === 0 ? (
+                <p className="text-[11px] text-slate-500 m-0">
+                  Agrega cada transferencia ya pagada al fabricante (ej. anticipo 30% T/T) o usa <strong>Auto 30% / 70%</strong>.
+                </p>
+              ) : (
+                <div className="space-y-2">
+                  {mve.paidEntries.map((row) => (
+                    <div
+                      key={row.id}
+                      className="grid grid-cols-12 gap-1.5 items-center bg-white p-2 rounded-lg border border-slate-200 text-xs"
+                    >
+                      <input
+                        type="date"
+                        value={row.date || ''}
+                        onChange={(e) =>
+                          patchMve((curr) => ({
+                            ...curr,
+                            paidEntries: curr.paidEntries.map((x) =>
+                              x.id === row.id ? { ...x, date: e.target.value } : x
+                            ),
+                          }))
+                        }
+                        className="col-span-3 px-1.5 py-1 rounded border border-slate-300 font-mono text-[11px]"
+                        title="Fecha de pago"
+                      />
+                      <input
+                        type="number"
+                        step="0.01"
+                        placeholder="Importe USD"
+                        value={row.amount || ''}
+                        onChange={(e) =>
+                          patchMve((curr) => ({
+                            ...curr,
+                            paidEntries: curr.paidEntries.map((x) =>
+                              x.id === row.id ? { ...x, amount: e.target.value } : x
+                            ),
+                          }))
+                        }
+                        className="col-span-3 px-1.5 py-1 rounded border border-slate-300 font-mono font-bold text-[11px] text-right"
+                      />
+                      <select
+                        value={row.paymentForm || 'TE'}
+                        onChange={(e) =>
+                          patchMve((curr) => ({
+                            ...curr,
+                            paidEntries: curr.paidEntries.map((x) =>
+                              x.id === row.id ? { ...x, paymentForm: e.target.value } : x
+                            ),
+                          }))
+                        }
+                        className="col-span-2 px-1 py-1 rounded border border-slate-300 text-[11px] font-bold"
+                      >
+                        {MVE_PAYMENT_FORMS.map((pf) => (
+                          <option key={pf.code} value={pf.code}>
+                            {pf.code}
+                          </option>
+                        ))}
+                      </select>
+                      <input
+                        type="text"
+                        placeholder="Ref. SWIFT / Nota"
+                        value={row.swiftRef || ''}
+                        onChange={(e) =>
+                          patchMve((curr) => ({
+                            ...curr,
+                            paidEntries: curr.paidEntries.map((x) =>
+                              x.id === row.id ? { ...x, swiftRef: e.target.value } : x
+                            ),
+                          }))
+                        }
+                        className="col-span-3 px-1.5 py-1 rounded border border-slate-300 text-[11px]"
+                      />
+                      <button
+                        type="button"
+                        onClick={() =>
+                          patchMve((curr) => ({
+                            ...curr,
+                            paidEntries: curr.paidEntries.filter((x) => x.id !== row.id),
+                          }))
+                        }
+                        className="col-span-1 text-slate-400 hover:text-rose-600 bg-transparent border-none cursor-pointer"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            {/* Precio por Pagar */}
+            <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-200 space-y-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[10px] font-black uppercase tracking-wider text-slate-800">
+                  2B. Precio por Pagar (Saldo pendiente / Crédito)
+                </span>
+                <button
+                  type="button"
+                  onClick={() =>
+                    patchMve((curr) => ({
+                      ...curr,
+                      payableEntries: [
+                        ...(curr.payableEntries || []),
+                        {
+                          id: `pay-${Date.now()}`,
+                          expectedDate: ambiente.etaDate || '',
+                          amount: '',
+                          currency: 'USD',
+                          exchangeRate: curr.exchangeRate || '',
+                          paymentForm: 'TE',
+                          specify: '',
+                          paymentMoment: 'Contra copia de BL',
+                        },
+                      ],
+                    }))
+                  }
+                  className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-slate-900 text-white text-[10px] font-bold border-none cursor-pointer"
+                >
+                  <Plus className="w-3 h-3" /> + Saldo
+                </button>
+              </div>
+
+              {(mve.payableEntries || []).length === 0 ? (
+                <p className="text-[11px] text-slate-500 m-0">
+                  Si ya liquidaste el 100% antes de despachar, déjalo vacío; si queda saldo pendiente (ej. 70% a crédito), regístralo aquí indicando el momento de pago.
+                </p>
+              ) : (
+                <div className="space-y-2">
+                  {mve.payableEntries.map((row) => (
+                    <div
+                      key={row.id}
+                      className="grid grid-cols-12 gap-1.5 items-center bg-white p-2 rounded-lg border border-slate-200 text-xs"
+                    >
+                      <input
+                        type="date"
+                        value={row.expectedDate || ''}
+                        onChange={(e) =>
+                          patchMve((curr) => ({
+                            ...curr,
+                            payableEntries: curr.payableEntries.map((x) =>
+                              x.id === row.id ? { ...x, expectedDate: e.target.value } : x
+                            ),
+                          }))
+                        }
+                        className="col-span-3 px-1.5 py-1 rounded border border-slate-300 font-mono text-[11px]"
+                        title="Fecha estimada de pago"
+                      />
+                      <input
+                        type="number"
+                        step="0.01"
+                        placeholder="Importe USD"
+                        value={row.amount || ''}
+                        onChange={(e) =>
+                          patchMve((curr) => ({
+                            ...curr,
+                            payableEntries: curr.payableEntries.map((x) =>
+                              x.id === row.id ? { ...x, amount: e.target.value } : x
+                            ),
+                          }))
+                        }
+                        className="col-span-3 px-1.5 py-1 rounded border border-slate-300 font-mono font-bold text-[11px] text-right"
+                      />
+                      <input
+                        type="text"
+                        placeholder="Momento en que se pagará (ej. 30 días BL)"
+                        value={row.paymentMoment || ''}
+                        onChange={(e) =>
+                          patchMve((curr) => ({
+                            ...curr,
+                            payableEntries: curr.payableEntries.map((x) =>
+                              x.id === row.id ? { ...x, paymentMoment: e.target.value } : x
+                            ),
+                          }))
+                        }
+                        className="col-span-5 px-1.5 py-1 rounded border border-slate-300 text-[11px]"
+                      />
+                      <button
+                        type="button"
+                        onClick={() =>
+                          patchMve((curr) => ({
+                            ...curr,
+                            payableEntries: curr.payableEntries.filter((x) => x.id !== row.id),
+                          }))
+                        }
+                        className="col-span-1 text-slate-400 hover:text-rose-600 bg-transparent border-none cursor-pointer"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          </div>
+
+          {/* 3. Asistente Legal Circular BSL048/2025: Pagos Indirectos vs Compensación + Decrementables Art. 66 */}
+          <div className="p-3.5 rounded-xl bg-amber-50/60 border border-amber-200 space-y-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <span className="text-[10px] font-black uppercase tracking-wider text-amber-900 block">
+                  3. Compenso Pago y Pagos Indirectos (Art. 64 LA · Art. 112 RLA · Circular BSL048/2025)
+                </span>
+                <p className="text-[11px] text-amber-950/80 m-0">
+                  Si pagaste moldes, pruebas de laboratorio o deudas que correspondían al proveedor (incluso compensadas contra factura), son <strong>Pago Indirecto</strong> y <strong>deben sumarse</strong> al Valor en Aduana en VUCEM (<em>Compenso Pago</em>). Los descuentos genuinos por defecto de calidad no suman.
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                <label className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-white border border-amber-300 text-[11px] font-bold text-slate-800 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={Boolean(mve.noIndirectPaymentsConfirmed)}
+                    onChange={(e) => patchMve({ noIndirectPaymentsConfirmed: e.target.checked })}
+                  />
+                  <span>Confirmo: Sin pagos indirectos</span>
+                </label>
+                <button
+                  type="button"
+                  onClick={() =>
+                    patchMve((curr) => ({
+                      ...curr,
+                      noIndirectPaymentsConfirmed: false,
+                      compensations: [
+                        ...(curr.compensations || []),
+                        {
+                          id: `comp-${Date.now()}`,
+                          date: ambiente.invoiceDate || '',
+                          amount: '',
+                          currency: 'USD',
+                          exchangeRate: curr.exchangeRate || '',
+                          paymentForm: 'CO',
+                          subtype: 'indirect_lab_cert',
+                          reason: '',
+                        },
+                      ],
+                    }))
+                  }
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-amber-700 hover:bg-amber-800 text-white text-[11px] font-bold border-none cursor-pointer"
+                >
+                  <Plus className="w-3 h-3" /> Registrar Pago Indirecto / Compensación
+                </button>
+              </div>
+            </div>
+
+            {(mve.compensations || []).length > 0 && (
+              <div className="space-y-2">
+                {mve.compensations.map((c) => {
+                  const meta = MVE_COMPENSATION_SUBTYPES.find((s) => s.code === c.subtype);
+                  return (
+                    <div
+                      key={c.id}
+                      className="p-2.5 rounded-lg bg-white border border-amber-200 space-y-1.5 text-xs"
+                    >
+                      <div className="grid grid-cols-12 gap-1.5 items-center">
+                        <select
+                          value={c.subtype || 'indirect_lab_cert'}
+                          onChange={(e) =>
+                            patchMve((curr) => ({
+                              ...curr,
+                              compensations: curr.compensations.map((x) =>
+                                x.id === c.id ? { ...x, subtype: e.target.value } : x
+                              ),
+                            }))
+                          }
+                          className="col-span-5 px-2 py-1 rounded border border-slate-300 text-[11px] font-bold"
+                        >
+                          {MVE_COMPENSATION_SUBTYPES.map((st) => (
+                            <option key={st.code} value={st.code}>
+                              {st.label}
+                            </option>
+                          ))}
+                        </select>
+                        <input
+                          type="date"
+                          value={c.date || ''}
+                          onChange={(e) =>
+                            patchMve((curr) => ({
+                              ...curr,
+                              compensations: curr.compensations.map((x) =>
+                                x.id === c.id ? { ...x, date: e.target.value } : x
+                              ),
+                            }))
+                          }
+                          className="col-span-2 px-1.5 py-1 rounded border border-slate-300 font-mono text-[11px]"
+                        />
+                        <input
+                          type="number"
+                          step="0.01"
+                          placeholder="USD"
+                          value={c.amount || ''}
+                          onChange={(e) =>
+                            patchMve((curr) => ({
+                              ...curr,
+                              compensations: curr.compensations.map((x) =>
+                                x.id === c.id ? { ...x, amount: e.target.value } : x
+                              ),
+                            }))
+                          }
+                          className="col-span-2 px-1.5 py-1 rounded border border-slate-300 font-mono font-bold text-[11px] text-right"
+                        />
+                        <input
+                          type="text"
+                          placeholder="Motivo / Contrato / Nota de crédito"
+                          value={c.reason || ''}
+                          onChange={(e) =>
+                            patchMve((curr) => ({
+                              ...curr,
+                              compensations: curr.compensations.map((x) =>
+                                x.id === c.id ? { ...x, reason: e.target.value } : x
+                              ),
+                            }))
+                          }
+                          className="col-span-2 px-1.5 py-1 rounded border border-slate-300 text-[11px]"
+                        />
+                        <button
+                          type="button"
+                          onClick={() =>
+                            patchMve((curr) => ({
+                              ...curr,
+                              compensations: curr.compensations.filter((x) => x.id !== c.id),
+                            }))
+                          }
+                          className="col-span-1 text-slate-400 hover:text-rose-600 bg-transparent border-none cursor-pointer"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                      {meta && (
+                        <div
+                          className={`text-[10px] font-extrabold px-2 py-0.5 rounded inline-block ${
+                            meta.isIndirectPayment
+                              ? 'bg-rose-100 text-rose-900'
+                              : 'bg-emerald-100 text-emerald-900'
+                          }`}
+                        >
+                          {meta.legalEffect}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+
+            {/* Decrementables Art. 66 LA (collapsed inline row) */}
+            <div className="pt-2 border-t border-amber-200/80 flex flex-wrap items-center justify-between gap-2">
+              <span className="text-[10px] font-bold text-slate-700">
+                Decrementables Art. 66 LA (gastos no integrables detallados por separado en factura):{' '}
+                <strong>{fmtMxn(summary.totalDecrementablesMxn)}</strong>
+              </span>
+              <button
+                type="button"
+                onClick={() =>
+                  patchMve((curr) => ({
+                    ...curr,
+                    decrementables: [
+                      ...(curr.decrementables || []),
+                      {
+                        id: `dec-${Date.now()}`,
+                        date: ambiente.invoiceDate || '',
+                        type: 'FLETE_POST',
+                        amount: '',
+                        currency: 'USD',
+                        exchangeRate: curr.exchangeRate || '',
+                        notes: '',
+                      },
+                    ],
+                  }))
+                }
+                className="text-[10px] font-bold text-slate-700 hover:text-slate-900 bg-white border border-slate-300 px-2 py-0.5 rounded cursor-pointer"
+              >
+                + Agregar Decrementable
+              </button>
+            </div>
+            {(mve.decrementables || []).length > 0 && (
+              <div className="space-y-1.5">
+                {mve.decrementables.map((d) => (
+                  <div key={d.id} className="grid grid-cols-12 gap-1.5 items-center bg-white p-1.5 rounded-lg border border-slate-200 text-xs">
+                    <select
+                      value={d.type || 'FLETE_POST'}
+                      onChange={(e) =>
+                        patchMve((curr) => ({
+                          ...curr,
+                          decrementables: curr.decrementables.map((x) =>
+                            x.id === d.id ? { ...x, type: e.target.value } : x
+                          ),
+                        }))
+                      }
+                      className="col-span-5 px-1.5 py-1 rounded border border-slate-300 text-[11px]"
+                    >
+                      {MVE_DECREMENTABLE_TYPES.map((dt) => (
+                        <option key={dt.code} value={dt.code}>
+                          {dt.label}
+                        </option>
+                      ))}
+                    </select>
+                    <input
+                      type="number"
+                      step="0.01"
+                      placeholder="Importe"
+                      value={d.amount || ''}
+                      onChange={(e) =>
+                        patchMve((curr) => ({
+                          ...curr,
+                          decrementables: curr.decrementables.map((x) =>
+                            x.id === d.id ? { ...x, amount: e.target.value } : x
+                          ),
+                        }))
+                      }
+                      className="col-span-2 px-1.5 py-1 rounded border border-slate-300 font-mono text-[11px] text-right"
+                    />
+                    <input
+                      type="text"
+                      placeholder="Concepto / soporte"
+                      value={d.notes || ''}
+                      onChange={(e) =>
+                        patchMve((curr) => ({
+                          ...curr,
+                          decrementables: curr.decrementables.map((x) =>
+                            x.id === d.id ? { ...x, notes: e.target.value } : x
+                          ),
+                        }))
+                      }
+                      className="col-span-4 px-1.5 py-1 rounded border border-slate-300 text-[11px]"
+                    />
+                    <button
+                      type="button"
+                      onClick={() =>
+                        patchMve((curr) => ({
+                          ...curr,
+                          decrementables: curr.decrementables.filter((x) => x.id !== d.id),
+                        }))
+                      }
+                      className="col-span-1 text-slate-400 hover:text-rose-600 bg-transparent border-none cursor-pointer"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+
+          {/* 4. Checklist Art. 81 RLA (10 fracciones) + Convertidor PDF VUCEM (8-bit Grises ≤ 3.0 MB) */}
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+            <div className="lg:col-span-7 p-3.5 rounded-xl bg-slate-50 border border-slate-200 space-y-2">
+              <div className="flex items-center justify-between">
+                <span className="text-[10px] font-black uppercase tracking-wider text-slate-800">
+                  4. Auditoría de los 10 Anexos Obligatorios del Art. 81 RLA (Conservar 5 años · Art. 30 CFF)
+                </span>
+                <span className="text-[10px] font-mono font-black text-indigo-800">
+                  {readiness.mandatoryOkCount}/{readiness.mandatoryTotal} obligatorios OK
+                </span>
+              </div>
+              <div className="divide-y divide-slate-200/70 bg-white border border-slate-200 rounded-lg overflow-hidden text-[11px]">
+                {readiness.checklist.map((item) => (
+                  <div key={item.fraction} className="px-2.5 py-1.5 flex items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      <span className="font-mono font-black text-indigo-800 mr-1.5">
+                        {item.fraction}
+                      </span>
+                      <span className="font-bold text-slate-800">{item.label}</span>
+                      <div className="text-[10px] text-slate-500">{item.detail}</div>
+                    </div>
+                    <span
+                      className={`shrink-0 px-1.5 py-0.5 rounded text-[10px] font-black ${
+                        item.ok
+                          ? 'bg-emerald-100 text-emerald-800'
+                          : 'bg-amber-100 text-amber-900'
+                      }`}
+                    >
+                      {item.ok ? '✓ OK' : 'Pendiente'}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            </div>
+
+            {/* Right 5 cols: e-Documents VUCEM + Convertidor PDF VUCEM */}
+            <div className="lg:col-span-5 space-y-3">
+              <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-200 space-y-2">
+                <div className="flex items-center justify-between">
+                  <span className="text-[10px] font-black uppercase tracking-wider text-slate-800">
+                    Folios e-Document VUCEM vinculados
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      patchMve((curr) => ({
+                        ...curr,
+                        eDocuments: [
+                          ...(curr.eDocuments || []),
+                          { id: `ed-${Date.now()}`, folio: '', docType: 'SWIFT / Contrato / BL', description: '' },
+                        ],
+                      }))
+                    }
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-slate-900 text-white text-[10px] font-bold border-none cursor-pointer"
+                  >
+                    <Plus className="w-3 h-3" /> + e-Document
+                  </button>
+                </div>
+                {(mve.eDocuments || []).length === 0 ? (
+                  <p className="text-[11px] text-slate-500 m-0">
+                    Registra aquí los acuses e-Document generados en VUCEM (ej. `01702600XXXXX`) para enlazarlos a tu Formato E2 y conservarlos 5 años.
+                  </p>
+                ) : (
+                  <div className="space-y-1.5">
+                    {mve.eDocuments.map((ed) => (
+                      <div key={ed.id} className="grid grid-cols-12 gap-1.5 items-center text-xs">
+                        <input
+                          type="text"
+                          placeholder="01702600XXXXX"
+                          value={ed.folio || ''}
+                          onChange={(e) =>
+                            patchMve((curr) => ({
+                              ...curr,
+                              eDocuments: curr.eDocuments.map((x) =>
+                                x.id === ed.id ? { ...x, folio: e.target.value.toUpperCase() } : x
+                              ),
+                            }))
+                          }
+                          className="col-span-5 px-2 py-1 rounded border border-slate-300 bg-white font-mono font-bold text-[11px]"
+                        />
+                        <input
+                          type="text"
+                          placeholder="Tipo (SWIFT, BL, Contrato...)"
+                          value={ed.docType || ''}
+                          onChange={(e) =>
+                            patchMve((curr) => ({
+                              ...curr,
+                              eDocuments: curr.eDocuments.map((x) =>
+                                x.id === ed.id ? { ...x, docType: e.target.value } : x
+                              ),
+                            }))
+                          }
+                          className="col-span-6 px-2 py-1 rounded border border-slate-300 bg-white text-[11px]"
+                        />
+                        <button
+                          type="button"
+                          onClick={() =>
+                            patchMve((curr) => ({
+                              ...curr,
+                              eDocuments: curr.eDocuments.filter((x) => x.id !== ed.id),
+                            }))
+                          }
+                          className="col-span-1 text-slate-400 hover:text-rose-600 bg-transparent border-none cursor-pointer"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              {/* VUCEM PDF Spec Verifier & 8-bit Grayscale Converter */}
+              <div className="p-3.5 rounded-xl bg-sky-50/70 border border-sky-200 space-y-2">
+                <div className="flex items-center gap-1.5">
+                  <FileCheck className="w-4 h-4 text-sky-700" />
+                  <span className="text-[10px] font-black uppercase tracking-wider text-sky-900">
+                    Validador y Convertidor PDF para VUCEM (8-bit Grises · ≤ 3.0 MB)
+                  </span>
+                </div>
+                <p className="text-[11px] text-sky-950/80 m-0">
+                  VUCEM rechaza archivos arriba de 3 MB o a color pesado. Selecciona capturas/escaneos (JPG/PNG) para unirlos en un solo <strong>PDF escala de grises 8-bit ≤ 3 MB</strong>, o selecciona PDFs para validar su peso al instante.
+                </p>
+                <label className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-sky-700 hover:bg-sky-800 text-white text-xs font-extrabold cursor-pointer">
+                  <FileText className="w-3.5 h-3.5" />
+                  <span>{convertingVucem ? 'Procesando...' : 'Convertir / Validar para VUCEM'}</span>
+                  <input
+                    type="file"
+                    multiple
+                    accept=".pdf,image/png,image/jpeg,image/webp"
+                    className="hidden"
+                    disabled={convertingVucem}
+                    onChange={(e) => {
+                      if (e.target.files?.length) {
+                        handleVucemFileInspectOrConvert(e.target.files);
+                      }
+                      e.target.value = '';
+                    }}
+                  />
+                </label>
+                {vucemAuditResult && (
+                  <div
+                    className={`p-2 rounded-lg border text-[11px] font-bold flex items-start gap-1.5 ${
+                      vucemAuditResult.ok
+                        ? 'bg-emerald-50 border-emerald-300 text-emerald-900'
+                        : 'bg-rose-50 border-rose-300 text-rose-900'
+                    }`}
+                  >
+                    {vucemAuditResult.ok ? (
+                      <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0 mt-0.5" />
+                    ) : (
+                      <AlertTriangle className="w-3.5 h-3.5 text-rose-600 shrink-0 mt-0.5" />
+                    )}
+                    <span>{vucemAuditResult.message}</span>
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+    </section>
+  );
+}

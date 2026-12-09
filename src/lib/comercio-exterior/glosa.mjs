@@ -577,7 +577,12 @@ export function parseProformaText(rawText = '') {
   const ccHeaderMatch = text.match(/\b(?:C\.?C\.?|CUOTA\s+COMPENSATORIA)\s+0\s+([1-9][0-9,]*)\b/i);
   extracted.declaredCcMxn = ccHeaderMatch ? cleanNum(ccHeaderMatch[1]) : '0';
 
-  // 8. COVE, Factura, Fecha, Incoterm, VAL. MON. FACT, Proveedor, Tax ID, Domicilio Proveedor, Vinculación
+  // 8. COVE, Folio MVE (MNVA), Factura, Fecha, Incoterm, VAL. MON. FACT, Proveedor, Tax ID, Domicilio Proveedor, Vinculación
+  const mnvaMatch = text.match(/\b(MNVA[0-9A-Z]{6,14})\b/i);
+  if (mnvaMatch) {
+    extracted.declaredMnvaFolio = mnvaMatch[1].toUpperCase();
+  }
+
   const coveMatch = text.match(/\b(COVE[0-9A-Z]{6,15})\b/i);
   if (coveMatch) {
     extracted.declaredCoveNumber = coveMatch[1].toUpperCase();

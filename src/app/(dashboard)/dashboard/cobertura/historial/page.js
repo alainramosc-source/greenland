@@ -215,6 +215,11 @@ export default function HistorialPedidosPage() {
                 }
             }
         }
+        // Touch purchase_orders.updated_at so Foreign Trade & Supplier Portal immediately detect fresh PO item prices/qtys
+        await supabase
+            .from('purchase_orders')
+            .update({ updated_at: new Date().toISOString() })
+            .eq('id', order.id);
         // Refresh items
         const { data: refreshed } = await supabase.from('purchase_order_items')
             .select('*').eq('purchase_order_id', order.id);

@@ -33,7 +33,7 @@ export default function ImporterProfileSettingsView({
   const [draft, setDraft] = useState(() => getDefaultImporterProfile(importerProfile || {}));
   const [newBrand, setNewBrand] = useState('');
   const [newOffice, setNewOffice] = useState({ code: '', label: '', titular: '', cargo: '' });
-  const [newBroker, setNewBroker] = useState({ patent: '', name: '', agency: '', emails: '', ccEmails: '' });
+  const [newBroker, setNewBroker] = useState({ patent: '', name: '', agency: '', rfc: '', emails: '', ccEmails: '' });
   const [savedBanner, setSavedBanner] = useState(false);
 
   useEffect(() => {
@@ -131,12 +131,13 @@ export default function ImporterProfileSettingsView({
           patent: newBroker.patent.trim(),
           name: newBroker.name.trim().toUpperCase(),
           agency: newBroker.agency.trim(),
+          rfc: newBroker.rfc.trim().toUpperCase(),
           emails: newBroker.emails.trim(),
           ccEmails: newBroker.ccEmails.trim(),
         },
       ],
     }));
-    setNewBroker({ patent: '', name: '', agency: '', emails: '', ccEmails: '' });
+    setNewBroker({ patent: '', name: '', agency: '', rfc: '', emails: '', ccEmails: '' });
   };
 
   const handleSave = () => {
@@ -654,7 +655,21 @@ export default function ImporterProfileSettingsView({
                     </button>
                   )}
                 </div>
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-1.5">
+                  <input
+                    type="text"
+                    placeholder="RFC Consulta MVE (ej. BNL...)"
+                    value={b.rfc || ''}
+                    onChange={(e) =>
+                      setDraft((d) => ({
+                        ...d,
+                        customsBrokers: (d.customsBrokers || []).map((item, i) =>
+                          i === idx ? { ...item, rfc: e.target.value.toUpperCase() } : item
+                        ),
+                      }))
+                    }
+                    className="px-2 py-1 rounded-lg border border-slate-200 bg-white text-[11px] font-mono font-bold text-slate-800"
+                  />
                   <input
                     type="text"
                     placeholder="Correos Para (ej. ejecutivo@agencia.com, trafico@...)"
@@ -708,7 +723,14 @@ export default function ImporterProfileSettingsView({
               placeholder="Nombre Agente Aduanal (ej. CARLOS ALBERTO GARCIA GONZALEZ)"
               value={newBroker.name}
               onChange={(e) => setNewBroker((f) => ({ ...f, name: e.target.value }))}
-              className="col-span-2 px-2.5 py-1.5 rounded-lg border border-slate-300 text-xs"
+              className="px-2.5 py-1.5 rounded-lg border border-slate-300 text-xs"
+            />
+            <input
+              type="text"
+              placeholder="RFC Consulta MVE VUCEM (opcional)"
+              value={newBroker.rfc}
+              onChange={(e) => setNewBroker((f) => ({ ...f, rfc: e.target.value.toUpperCase() }))}
+              className="px-2.5 py-1.5 rounded-lg border border-slate-300 font-mono text-xs"
             />
             <input
               type="text"

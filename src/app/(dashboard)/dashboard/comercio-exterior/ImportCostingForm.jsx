@@ -25,6 +25,10 @@ import {
 } from '@/lib/comercio-exterior/glosa.mjs';
 import { generateImportCostingWorkbookBuffer } from '@/lib/comercio-exterior/export-excel.mjs';
 import { getDefaultImporterProfile } from '@/lib/comercio-exterior/operation-ambiente.mjs';
+import {
+  computeMveSummary,
+  crossAuditMveAgainstProforma,
+} from '@/lib/comercio-exterior/mve.mjs';
 import { createClient } from '@/utils/supabase/client';
 import OperationAmbienteView from './OperationAmbienteView';
 import ImporterProfileSettingsView from './ImporterProfileSettingsView';
@@ -103,6 +107,10 @@ function createBlankSheet(id, operationRef = '') {
     customsOffice: '',
     invoiceNumber: '',
     coveNumber: '',
+    mnvaFolio: '',
+    declaredMnvaFolio: '',
+    linkedMve: null,
+    linkedAmbienteMeta: null,
     invoiceDate: '',
     incoterm: 'FOB',
     blNumber: '',
@@ -649,6 +657,7 @@ export default function ImportCostingForm({
       containers: 'declaredContainers',
       invoiceNumber: 'declaredInvoiceNumber',
       coveNumber: 'declaredCoveNumber',
+      mnvaFolio: 'declaredMnvaFolio',
       invoiceDate: 'declaredInvoiceDate',
       incoterm: 'declaredIncoterm',
       supplierName: 'declaredSupplierName',
@@ -683,6 +692,7 @@ export default function ImportCostingForm({
         declaredContainers: '',
         declaredInvoiceNumber: '',
         declaredCoveNumber: '',
+        declaredMnvaFolio: '',
         declaredInvoiceDate: '',
         declaredIncoterm: '',
         declaredValMonFactUsd: '',
@@ -871,6 +881,7 @@ export default function ImportCostingForm({
       declaredContainers: '',
       declaredInvoiceNumber: '',
       declaredCoveNumber: '',
+      declaredMnvaFolio: '',
       declaredInvoiceDate: '',
       declaredIncoterm: '',
       declaredValMonFactUsd: '',
@@ -1162,6 +1173,16 @@ export default function ImportCostingForm({
       },
       {
         ...compareText(
+          'Folio MVE (MNVA · RGCE 1.5.1)',
+          scenario.mnvaFolio,
+          scenario.declaredMnvaFolio
+        ),
+        expKey: 'mnvaFolio',
+        decKey: 'declaredMnvaFolio',
+        placeholder: 'MNVA270001234',
+      },
+      {
+        ...compareText(
           'Fecha de Factura',
           scenario.invoiceDate,
           scenario.declaredInvoiceDate,
@@ -1287,6 +1308,8 @@ export default function ImportCostingForm({
     scenario.declaredInvoiceNumber,
     scenario.coveNumber,
     scenario.declaredCoveNumber,
+    scenario.mnvaFolio,
+    scenario.declaredMnvaFolio,
     scenario.invoiceDate,
     scenario.declaredInvoiceDate,
     scenario.incoterm,
@@ -1581,7 +1604,67 @@ export default function ImportCostingForm({
     model.igiPendingSkus,
   ]);
 
-  const hasAnyGlosaIssue = allChecksStats.totalMismatched > 0;
+  const mveCrossAudit = useMemo(() => {
+    const hasSignal =
+      Boolean(scenario.linkedMve) ||
+      Boolean(String(scenario.mnvaFolio || '').trim()) ||
+      Boolean(String(scenario.declaredMnvaFolio || '').trim()) ||
+      Number(scenario.declaredValorAduanaMxn) > 0;
+    if (!hasSignal) return null;
+
+    const ambMeta = {
+      ...(scenario.linkedAmbienteMeta || {}),
+      finalInvoiceTotalUsd:
+        scenario.linkedAmbienteMeta?.finalInvoiceTotalUsd ||
+        (model.totalGoodsUsd > 0 ? String(model.totalGoodsUsd.toFixed(2)) : ''),
+      oceanFreightPureUsd:
+        scenario.oceanFreightPureUsd !== '' && scenario.oceanFreightPureUsd != null
+          ? scenario.oceanFreightPureUsd
+          : scenario.linkedAmbienteMeta?.oceanFreightPureUsd || '',
+      oceanCarrierChargesUsd:
+        scenario.oceanCarrierChargesUsd !== '' && scenario.oceanCarrierChargesUsd != null
+          ? scenario.oceanCarrierChargesUsd
+          : scenario.linkedAmbienteMeta?.oceanCarrierChargesUsd || '',
+      forwardingFeeUsd:
+        scenario.forwardingFeeUsd !== '' && scenario.forwardingFeeUsd != null
+          ? scenario.forwardingFeeUsd
+          : scenario.linkedAmbienteMeta?.forwardingFeeUsd || '',
+      insuranceUsd:
+        scenario.insuranceUsd !== '' && scenario.insuranceUsd != null
+          ? scenario.insuranceUsd
+          : scenario.linkedAmbienteMeta?.insuranceUsd || '',
+      vinculacion: scenario.expectedVinculacion || scenario.linkedAmbienteMeta?.vinculacion || 'NO',
+    };
+
+    const mveInput = {
+      ...(scenario.linkedMve || {}),
+      coveNumber: scenario.coveNumber || scenario.linkedMve?.coveNumber || '',
+      mnvaFolio: scenario.mnvaFolio || scenario.linkedMve?.mnvaFolio || '',
+    };
+
+    const summary = computeMveSummary({
+      ambiente: ambMeta,
+      mve: mveInput,
+      fallbackExchangeRate:
+        Number(scenario.tdcPedimento) || Number(scenario.declaredTdcPedimento) || 0,
+      fallbackInvoiceUsd: model.totalGoodsUsd,
+      importerProfile,
+    });
+
+    const audit = crossAuditMveAgainstProforma({
+      mveSummary: summary,
+      proforma: scenario,
+      ambiente: ambMeta,
+    });
+    return { summary, ...audit };
+  }, [
+    scenario,
+    model.totalGoodsUsd,
+    importerProfile,
+  ]);
+
+  const hasAnyGlosaIssue =
+    allChecksStats.totalMismatched > 0 || (mveCrossAudit?.mismatches?.length || 0) > 0;
 
   const glosaCommentsText = useMemo(() => {
     const errors = [];
@@ -1645,6 +1728,16 @@ export default function ImportCostingForm({
         `• Falta capturar tasa de IGI (%) en catálogo para SKU(s): ${model.igiPendingSkus.join(', ')}.`
       );
     }
+    if (mveCrossAudit?.mismatches?.length > 0) {
+      for (const mc of mveCrossAudit.mismatches) {
+        // Avoid duplicating COVE / MNVA / Vinculación already emitted from glosaDocChecks.commercial
+        if (mc.id === 'mve_valor_aduana') {
+          errors.push(
+            `• [CRÍTICO · MVE Formato E2 · RGCE 1.5.1] ${mc.label}: MVE calcula ${mc.expected} vs. Proforma declara ${mc.declared}. ${mc.note}.`
+          );
+        }
+      }
+    }
     if (scenario.glosaCustomNotes && String(scenario.glosaCustomNotes).trim()) {
       errors.push(`• Observación adicional: ${String(scenario.glosaCustomNotes).trim()}`);
     }
@@ -1691,6 +1784,9 @@ export default function ImportCostingForm({
     scenario.declaredInvoiceNumber,
     scenario.coveNumber,
     scenario.declaredCoveNumber,
+    scenario.mnvaFolio,
+    scenario.declaredMnvaFolio,
+    mveCrossAudit,
     allChecksStats.totalMatched,
     expectedLiquidation,
     expectedWeight,
@@ -1752,6 +1848,28 @@ export default function ImportCostingForm({
       poNumber: po.po_number || '',
       customsOffice: ambiente.customsOffice || '160 · Manzanillo, Colima',
       invoiceNumber: ambiente.invoiceNumber || '',
+      coveNumber: ambiente.mve?.coveNumber || '',
+      mnvaFolio: ambiente.mve?.mnvaFolio || '',
+      linkedMve: ambiente.mve ? JSON.parse(JSON.stringify(ambiente.mve)) : null,
+      linkedAmbienteMeta: {
+        finalInvoiceTotalUsd: ambiente.finalInvoiceTotalUsd || '',
+        oceanFreightPureUsd: dispatch.allocatedOceanPureUsd
+          ? String(dispatch.allocatedOceanPureUsd)
+          : ambiente.oceanFreightPureUsd || '',
+        oceanCarrierChargesUsd: dispatch.allocatedOceanCarrierUsd
+          ? String(dispatch.allocatedOceanCarrierUsd)
+          : ambiente.oceanCarrierChargesUsd || '',
+        forwardingFeeUsd: ambiente.forwardingFeeUsd || '',
+        insuranceUsd: dispatch.allocatedInsuranceUsd
+          ? String(dispatch.allocatedInsuranceUsd)
+          : ambiente.insuranceUsd || '',
+        royaltiesUsd: ambiente.royaltiesUsd || '',
+        commissionsUsd: ambiente.commissionsUsd || '',
+        vinculacion: ambiente.vinculacion || 'NO',
+        incoterm: ambiente.incoterm || 'FOB',
+        invoiceDate: ambiente.invoiceDate || '',
+        etdDate: ambiente.etdDate || '',
+      },
       invoiceDate: ambiente.invoiceDate || '',
       incoterm: ambiente.incoterm || 'FOB',
       blNumber: ambiente.blNumber || '',
@@ -3820,6 +3938,7 @@ export default function ImportCostingForm({
                     onClick={() => {
                       setField('declaredInvoiceNumber', scenario.invoiceNumber || '');
                       setField('declaredCoveNumber', scenario.coveNumber || '');
+                      setField('declaredMnvaFolio', scenario.mnvaFolio || '');
                       setField('declaredInvoiceDate', scenario.invoiceDate || '');
                       setField('declaredIncoterm', scenario.incoterm || 'FOB');
                       setField('declaredValMonFactUsd', String(model.totalGoodsUsd.toFixed(2)));
@@ -3960,6 +4079,97 @@ export default function ImportCostingForm({
                   </span>
                 )}
               </div>
+
+              {/* GLOSA CRUZADA MVE (FORMATO E2 · RGCE 1.5.1) ↔ PROFORMA DE PEDIMENTO */}
+              {mveCrossAudit && mveCrossAudit.checks.length > 0 && (
+                <div
+                  className={`p-3 rounded-xl border text-[11px] space-y-2 ${
+                    mveCrossAudit.isClean
+                      ? 'bg-emerald-50/40 border-emerald-200'
+                      : 'bg-rose-50/80 border-rose-300'
+                  }`}
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5">
+                      <ShieldCheck
+                        className={`w-4 h-4 ${
+                          mveCrossAudit.isClean ? 'text-emerald-700' : 'text-rose-700'
+                        }`}
+                      />
+                      <span className="text-[10px] font-black uppercase tracking-wider text-slate-800">
+                        Auditoría Cruzada MVE (Formato E2 · RGCE 1.5.1) ↔ Proforma de Pedimento
+                      </span>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {mveCrossAudit.summary?.totalIndirectPaymentsUsd > 0 && (
+                        <span className="px-2 py-0.5 rounded-full bg-amber-100 text-amber-900 border border-amber-300 text-[10px] font-extrabold">
+                          Pagos Indirectos Art. 64: +USD $
+                          {mveCrossAudit.summary.totalIndirectPaymentsUsd.toLocaleString('en-US', {
+                            minimumFractionDigits: 2,
+                          })}
+                        </span>
+                      )}
+                      {mveCrossAudit.isClean ? (
+                        <span className="px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 border border-emerald-200 text-[10px] font-extrabold">
+                          ✓ MVE y Pedimento alineados
+                        </span>
+                      ) : (
+                        <span className="px-2 py-0.5 rounded-full bg-rose-100 text-rose-800 border border-rose-300 text-[10px] font-extrabold">
+                          ⚠ {mveCrossAudit.mismatches.length} discrepancia(s) MVE · Riesgo multa 130%–150%
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+                    {mveCrossAudit.checks.map((chk) => (
+                      <div
+                        key={chk.id}
+                        className={`px-2.5 py-1.5 rounded-lg border flex items-start justify-between gap-2 ${
+                          chk.status === 'differs'
+                            ? 'bg-white border-rose-300'
+                            : chk.status === 'matches'
+                            ? 'bg-white/90 border-emerald-200'
+                            : 'bg-white/70 border-slate-200'
+                        }`}
+                      >
+                        <div className="min-w-0">
+                          <div className="font-bold text-slate-800 text-[10.5px]">{chk.label}</div>
+                          <div className="text-[10px] font-mono text-slate-600">
+                            MVE: <strong className="text-slate-900">{chk.expected}</strong> · Proforma:{' '}
+                            <strong className="text-slate-900">{chk.declared}</strong>
+                          </div>
+                          {chk.note && (
+                            <div
+                              className={`text-[10px] mt-0.5 ${
+                                chk.status === 'differs'
+                                  ? 'text-rose-700 font-semibold'
+                                  : 'text-slate-500'
+                              }`}
+                            >
+                              {chk.note}
+                            </div>
+                          )}
+                        </div>
+                        <span
+                          className={`shrink-0 px-1.5 py-0.5 rounded text-[9.5px] font-extrabold ${
+                            chk.status === 'differs'
+                              ? 'bg-rose-100 text-rose-800'
+                              : chk.status === 'matches'
+                              ? 'bg-emerald-100 text-emerald-800'
+                              : 'bg-amber-100 text-amber-800'
+                          }`}
+                        >
+                          {chk.status === 'differs'
+                            ? 'Difiere'
+                            : chk.status === 'matches'
+                            ? '✓ OK'
+                            : 'Revisar'}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
             </div>
 
             {/* BLOQUE 5: GLOSA DE PARTIDAS DEL PEDIMENTO (CATÁLOGO VS PÁGINA 2 DE LA PROFORMA) */}

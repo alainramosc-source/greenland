@@ -193,13 +193,20 @@ export function buildBrokerEmailDraft({
 
   const opLabel = ambiente.operationNumber || po.po_number || 'Operación';
   const opDigits = extractOpNumberDigits(ambiente.operationNumber);
-  const etaIso = ambiente.clearance?.etaDate || ambiente.etaDate || '';
+  const allScopeClearance = ambiente.clearanceByScope?.ALL || ambiente.clearance || {};
+  const etaIso =
+    allScopeClearance.vesselArrivalDate ||
+    allScopeClearance.etaDate ||
+    ambiente.etaDate ||
+    '';
   const etdIso = ambiente.etdDate || '';
   const yearStr =
     (etaIso.match(/^(\d{4})/) || etdIso.match(/^(\d{4})/) || [null, String(new Date().getFullYear())])[1];
 
   const blNum = String(ambiente.blNumber || '').trim() || 'PENDIENTE';
-  const carrierShort = getCarrierShortName(ambiente.shippingLineCode);
+  const carrierShort = getCarrierShortName(
+    ambiente.shippingLineCode || allScopeClearance.shippingLineCode || ''
+  );
   const productCategory = inferProductCategoryLabel(poItems) || 'MERCANCÍA GENERAL';
   const importerShort = cleanImporterShortName(importerProfile?.name || 'GREENLAND PRODUCTS');
   const defaultDestCity = resolveDefaultDestinationCity(po);
@@ -227,8 +234,17 @@ export function buildBrokerEmailDraft({
           },
         ];
 
+  const normalizeContainerForEmail = (c = {}, idx = 0) => ({
+    idx: idx + 1,
+    containerNo: String(c.containerNumber || c.containerNo || '').trim() || `CNT-${idx + 1}`,
+    sealNo: String(c.sealNumber || c.sealNo || '').trim() || '—',
+    packages: Number(c.packages) || 0,
+    grossWeightKg: Number(c.grossWeightKg) || 0,
+    skusText: String(c.skuBreakdownText || c.skusText || '').trim() || '—',
+  });
+
   const allContainersList = activeDispatches.flatMap((d) =>
-    Array.isArray(d.containers) ? d.containers : []
+    Array.isArray(d.containers) ? d.containers.map((c, idx) => normalizeContainerForEmail(c, idx)) : []
   );
   const totalContainerCount = allContainersList.length || 1;
 
@@ -246,14 +262,7 @@ export function buildBrokerEmailDraft({
       modality,
       destCity,
       destLabel: `${modality} A ${destCity}`,
-      containers: cnts.map((c, idx) => ({
-        idx: idx + 1,
-        containerNo: c.containerNo || `CNT-${idx + 1}`,
-        sealNo: c.sealNo || '—',
-        packages: Number(c.packages) || 0,
-        grossWeightKg: Number(c.grossWeightKg) || 0,
-        skusText: c.skusText || '—',
-      })),
+      containers: cnts.map((c, idx) => normalizeContainerForEmail(c, idx)),
     };
   });
 
@@ -288,7 +297,9 @@ export function buildBrokerEmailDraft({
     : Number(ambiente.insuranceUsd) || 0;
 
   const supplierName = supplier?.name || supplier?.company_name || '—';
-  const polName = cleanPolName(ambiente.portOfLoading || ambiente.loadingPort);
+  const polName = cleanPolName(
+    ambiente.portOfLoading || ambiente.loadingPort || ambiente.incotermPort
+  );
   const etdFormatted = formatDateDmy(etdIso);
   const etaFormatted = formatDateDmy(etaIso);
   const etaHuman = formatDateHumanEs(etaIso);

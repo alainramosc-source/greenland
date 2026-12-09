@@ -36,6 +36,8 @@ import {
   createNewPartialShipment,
   mergeSupplierEditIntoDbShipments,
   computePoFulfillmentSummary,
+  computeCrossPoOutboundShipments,
+  buildConsolidatedPoItems,
   augmentPoItemsWithContainerExtras,
   extractSkuQtyMapFromContainers,
   getShipmentItemQtyMap,
@@ -253,12 +255,19 @@ export default function SupplierOrdersPage() {
 
   const handleAddPartialShipment = () => {
     if (!selectedPO) return;
+    const crossPo = computeCrossPoOutboundShipments({
+      targetPo: selectedPO,
+      allOrders: purchaseOrders,
+      manufacturers: supplierRecord ? [supplierRecord] : [],
+      supplierSkuMappings,
+    });
     const newSh = createNewPartialShipment({
       po: selectedPO,
       supplier: supplierRecord,
       existingShipments: shipmentsList,
       poItems: selectedPO.items || [],
       supplierSkuMappings,
+      externalShippedByItemId: crossPo.externalShippedByItemId,
     });
     const nextList = [...shipmentsList, newSh];
     setShipmentsList(nextList);
@@ -556,7 +565,9 @@ export default function SupplierOrdersPage() {
         activeShId,
         isFirstSh
       );
-      if (['pi_confirmation', 'invoice', 'packing_list'].includes(slotType)) {
+      // Overwrite/replace previous versions ONLY for single-file slots (invoice, packing_list) within the active shipment;
+      // pi_confirmation & certificate allow multiple files (e.g. 2 Proforma Invoices in a consolidated Multi-PO shipment)!
+      if (['invoice', 'packing_list'].includes(slotType)) {
         const existingSlotDocs = currentShipmentDocs.filter((d) => d.file_type === slotType);
         if (existingSlotDocs.length > 0) {
           const oldPaths = existingSlotDocs.map((d) => d.storage_path).filter(Boolean);
@@ -591,7 +602,7 @@ export default function SupplierOrdersPage() {
       if (dbErr) throw dbErr;
 
       const replacedIds = new Set(
-        ['pi_confirmation', 'invoice', 'packing_list'].includes(slotType)
+        ['invoice', 'packing_list'].includes(slotType)
           ? currentShipmentDocs.filter((d) => d.file_type === slotType).map((d) => d.id)
           : []
       );
@@ -737,9 +748,15 @@ export default function SupplierOrdersPage() {
           (isPackingList || !(nextAmb.containers || []).length)
         ) {
           nextAmb.containers = fields.containers;
+          const consolidatedForMatch = buildConsolidatedPoItems({
+            primaryPo: selectedPO,
+            primaryItems: selectedPO?.items || [],
+            linkedPoIds: nextAmb.linkedPoIds || [],
+            allOrders: purchaseOrders,
+          });
           const cntSkuMap = extractSkuQtyMapFromContainers(
             fields.containers,
-            selectedPO?.items || [],
+            consolidatedForMatch,
             supplierSkuMappings
           );
           if (cntSkuMap.totalMatchedQty > 0) {
@@ -826,11 +843,17 @@ export default function SupplierOrdersPage() {
   };
 
   const handleApplyExcelPaste = async (rawText) => {
-    const itemsWithMap = (selectedPO?.items || []).map((it) => {
+    const consolidatedForPaste = buildConsolidatedPoItems({
+      primaryPo: selectedPO,
+      primaryItems: selectedPO?.items || [],
+      linkedPoIds: ambiente?.linkedPoIds || [],
+      allOrders: purchaseOrders,
+    });
+    const itemsWithMap = consolidatedForPaste.map((it) => {
       const m = supplierSkuMappings.find((x) => x.product_id === it.product_id);
       return {
         ...it,
-        sku: it.products?.sku || '',
+        sku: it.products?.sku || it.sku || '',
         supplier_sku: m?.supplier_sku || '',
       };
     });
@@ -845,7 +868,7 @@ export default function SupplierOrdersPage() {
     }
     const cntSkuMap = extractSkuQtyMapFromContainers(
       parsed,
-      selectedPO?.items || [],
+      consolidatedForPaste,
       supplierSkuMappings
     );
     const nextAmb = {
@@ -877,11 +900,61 @@ export default function SupplierOrdersPage() {
 
   // INTERNATIONAL MANUFACTURER PORTAL (BILINGUAL EN / ES)
   if (supplierRecord && supplierRecord.type === 'manufacturer') {
+    const ownItems = selectedPO?.items || [];
+    const getConsolidatedItemsForSh = (sh) =>
+      buildConsolidatedPoItems({
+        primaryPo: selectedPO,
+        primaryItems: ownItems,
+        linkedPoIds: sh?.linkedPoIds || [],
+        allOrders: purchaseOrders,
+      });
+    const consolidatedItems = getConsolidatedItemsForSh(ambiente);
     const items = augmentPoItemsWithContainerExtras({
-      poItems: selectedPO?.items || [],
-      shipments: shipmentsList,
+      poItems: consolidatedItems,
+      shipments: ambiente ? [ambiente] : shipmentsList,
       supplierSkuMappings,
     });
+    const linkedPoOrders = purchaseOrders.filter((o) =>
+      (ambiente?.linkedPoIds || []).map(String).includes(String(o.id))
+    );
+    const linkableOtherPos = purchaseOrders.filter(
+      (o) =>
+        selectedPO &&
+        String(o.id) !== String(selectedPO.id) &&
+        !(ambiente?.linkedPoIds || []).map(String).includes(String(o.id))
+    );
+    const handleSupplierLinkPo = async (secondaryPoId) => {
+      if (!secondaryPoId || !selectedPO) return;
+      const target = purchaseOrders.find((o) => String(o.id) === String(secondaryPoId));
+      if (!target) return;
+      const currLinked = Array.isArray(ambiente?.linkedPoIds) ? ambiente.linkedPoIds.map(String) : [];
+      if (currLinked.includes(String(secondaryPoId))) return;
+      const nextAmb = {
+        ...ambiente,
+        linkedPoIds: [...currLinked, String(secondaryPoId)],
+      };
+      await persistShipmentImmediately(nextAmb);
+      showToast(
+        `Consolidated ${target.po_number} into this shipment! Upload your Commercial Invoice & Packing List once here.`
+      );
+    };
+    const handleSupplierUnlinkPo = async (secondaryPoId) => {
+      const target = purchaseOrders.find((o) => String(o.id) === String(secondaryPoId));
+      const targetItemIds = new Set((target?.items || []).map((it) => String(it.id)));
+      const nextQtyMap = { ...(ambiente?.shippedQtyByItemId || {}) };
+      for (const k of Object.keys(nextQtyMap)) {
+        if (targetItemIds.has(String(k))) delete nextQtyMap[k];
+      }
+      const nextAmb = {
+        ...ambiente,
+        linkedPoIds: (ambiente?.linkedPoIds || []).filter(
+          (id) => String(id) !== String(secondaryPoId)
+        ),
+        shippedQtyByItemId: nextQtyMap,
+      };
+      await persistShipmentImmediately(nextAmb);
+      if (target) showToast(`Removed ${target.po_number} from this shipment.`);
+    };
     const totalPoUsd = items.reduce(
       (s, i) => s + (Number(i.quantity) || 0) * (Number(i.unit_price_usd) || 0),
       0
@@ -1076,42 +1149,180 @@ export default function SupplierOrdersPage() {
           ) : (
             <>
               <div className="flex flex-wrap gap-2">
-                {purchaseOrders.map((po) => {
-                  const isSel = po.id === selectedPO?.id;
-                  const amb = po.id === selectedPO?.id ? ambiente : extractAmbienteFromPO(po);
-                  return (
-                    <button
-                      key={po.id}
-                      type="button"
-                      onClick={() => setSelectedPoId(po.id)}
-                      className={`px-3.5 py-2 rounded-xl border text-left cursor-pointer transition-all ${
-                        isSel
-                          ? 'bg-[#6a9a04] text-white border-[#6a9a04] shadow-sm'
-                          : 'bg-slate-50 text-slate-800 border-slate-200 hover:bg-white'
-                      }`}
-                    >
-                      <div className="font-mono font-black text-xs">{po.po_number}</div>
-                      <div className={`text-[10px] ${isSel ? 'text-white/90' : 'text-slate-500'}`}>
-                        Invoice: {amb.invoiceNumber || 'Pending'} · Containers:{' '}
-                        {(amb.containers || []).length}
-                      </div>
-                    </button>
-                  );
-                })}
+                {(() => {
+                  const hostByChildPoId = new Map();
+                  for (const o of purchaseOrders) {
+                    const oShs =
+                      o.id === selectedPO?.id && shipmentsList.length > 0
+                        ? shipmentsList
+                        : extractShipmentsFromPO(o);
+                    for (const sh of oShs) {
+                      for (const lid of sh.linkedPoIds || []) {
+                        if (String(lid) !== String(o.id) && !hostByChildPoId.has(String(lid))) {
+                          hostByChildPoId.set(String(lid), {
+                            hostPoNumber: o.po_number,
+                            invoiceNumber: sh.invoiceNumber || '',
+                          });
+                        }
+                      }
+                    }
+                  }
+                  return purchaseOrders.map((po) => {
+                    const isSel = po.id === selectedPO?.id;
+                    const amb = po.id === selectedPO?.id ? ambiente : extractAmbienteFromPO(po);
+                    const hostInfo = hostByChildPoId.get(String(po.id));
+                    const isBlankChild =
+                      Boolean(hostInfo) &&
+                      !amb.invoiceNumber &&
+                      (amb.containers || []).length === 0;
+                    const childNums = (amb.linkedPoIds || [])
+                      .map((lid) => purchaseOrders.find((o) => String(o.id) === String(lid))?.po_number)
+                      .filter(Boolean);
+                    return (
+                      <button
+                        key={po.id}
+                        type="button"
+                        onClick={() => setSelectedPoId(po.id)}
+                        className={`px-3.5 py-2 rounded-xl border text-left cursor-pointer transition-all ${
+                          isSel
+                            ? 'bg-[#6a9a04] text-white border-[#6a9a04] shadow-sm'
+                            : isBlankChild
+                            ? 'bg-indigo-50/70 text-indigo-950 border-indigo-200 hover:bg-indigo-50'
+                            : 'bg-slate-50 text-slate-800 border-slate-200 hover:bg-white'
+                        }`}
+                      >
+                        <div className="font-mono font-black text-xs flex items-center gap-1.5">
+                          <span>{po.po_number}</span>
+                          {childNums.length > 0 && (
+                            <span
+                              className={`text-[9px] px-1.5 py-0.2 rounded ${
+                                isSel
+                                  ? 'bg-white/20 text-white'
+                                  : 'bg-indigo-100 text-indigo-900'
+                              }`}
+                            >
+                              + {childNums.join(', ')}
+                            </span>
+                          )}
+                        </div>
+                        <div
+                          className={`text-[10px] ${
+                            isSel
+                              ? 'text-white/90'
+                              : isBlankChild
+                              ? 'text-indigo-700 font-semibold'
+                              : 'text-slate-500'
+                          }`}
+                        >
+                          {isBlankChild
+                            ? `Consolidated in ${hostInfo.hostPoNumber}${hostInfo.invoiceNumber ? ` · Inv ${hostInfo.invoiceNumber}` : ''}`
+                            : `Invoice: ${amb.invoiceNumber || 'Pending'} · Containers: ${(amb.containers || []).length}`}
+                        </div>
+                      </button>
+                    );
+                  });
+                })()}
               </div>
 
               {selectedPO && (
                 <div className="space-y-4 pt-3 border-t border-slate-200">
                   {/* Partial Shipments Bar (1 PO -> N Shipments) + PO Remaining Balance */}
                   {(() => {
+                    const crossPo = computeCrossPoOutboundShipments({
+                      targetPo: selectedPO,
+                      allOrders: purchaseOrders,
+                      manufacturers: supplierRecord ? [supplierRecord] : [],
+                      supplierSkuMappings,
+                    });
                     const poFulfillment = computePoFulfillmentSummary(
-                      items,
+                      ownItems,
                       shipmentsList,
-                      supplierSkuMappings
+                      supplierSkuMappings,
+                      crossPo.externalShippedByItemId,
+                      getConsolidatedItemsForSh
                     );
                     const hasVariance =
                       poFulfillment.netDiff !== 0 || poFulfillment.varianceItems.length > 0;
                     return (
+                      <div className="space-y-2">
+                        {crossPo.externalShipments.length > 0 && (
+                          <div className="px-3 py-2.5 rounded-xl bg-indigo-50 border border-indigo-200 text-[11px] text-indigo-950 font-semibold flex flex-wrap items-center justify-between gap-2">
+                            <div>
+                              <strong>Consolidated Multi-PO notice:</strong>{' '}
+                              <strong>{crossPo.totalExternalUnits.toLocaleString('en-US')} pcs</strong> of {selectedPO.po_number} are already shipped consolidated under{' '}
+                              {crossPo.externalShipments
+                                .map((e) => `${e.hostPoNumber}${e.blNumber ? ` (BL ${e.blNumber})` : ''}`)
+                                .join(', ')}
+                              . <strong>Do not upload duplicate documents here</strong> — balance below already reflects this shipment.
+                            </div>
+                            <div className="flex flex-wrap gap-1.5">
+                              {crossPo.externalShipments.map((ext) => (
+                                <button
+                                  key={`${ext.hostPoId}-${ext.shipmentId}`}
+                                  type="button"
+                                  onClick={() => setSelectedPoId(ext.hostPoId)}
+                                  className="px-2.5 py-1 rounded-lg bg-indigo-700 hover:bg-indigo-800 text-white font-mono text-[10.5px] font-extrabold border-none cursor-pointer"
+                                >
+                                  Open {ext.hostPoNumber} →
+                                </button>
+                              ))}
+                            </div>
+                          </div>
+                        )}
+                        {/* Multi-PO Consolidation Selector for Manufacturer */}
+                        <div className="px-3 py-2 rounded-xl bg-white border border-indigo-200/80 flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                            <span className="text-[10px] font-black uppercase tracking-wider text-indigo-800">
+                              Multi-PO Shipment:
+                            </span>
+                            <span className="px-2 py-0.5 rounded-full bg-slate-900 text-white font-mono text-[10px] font-bold">
+                              {selectedPO.po_number} (Primary)
+                            </span>
+                            {linkedPoOrders.map((lpo) => (
+                              <span
+                                key={lpo.id}
+                                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-indigo-100 text-indigo-900 border border-indigo-300 font-mono text-[10px] font-extrabold"
+                              >
+                                <span>+ {lpo.po_number}</span>
+                                <button
+                                  type="button"
+                                  onClick={() => handleSupplierUnlinkPo(lpo.id)}
+                                  title={`Remove ${lpo.po_number}`}
+                                  className="text-indigo-500 hover:text-rose-600 bg-transparent border-none cursor-pointer p-0 font-black"
+                                >
+                                  ×
+                                </button>
+                              </span>
+                            ))}
+                            {linkedPoOrders.length === 0 && (
+                              <span className="text-[10.5px] text-slate-500">
+                                Combining 2+ POs in the same Commercial Invoice & BL? Link them here so you only upload documents once.
+                              </span>
+                            )}
+                          </div>
+                          {linkableOtherPos.length > 0 && (
+                            <select
+                              value=""
+                              onChange={(e) => {
+                                if (e.target.value) handleSupplierLinkPo(e.target.value);
+                              }}
+                              className="px-2.5 py-1 rounded-lg border border-indigo-300 bg-indigo-50 text-indigo-950 text-[11px] font-extrabold cursor-pointer"
+                            >
+                              <option value="">+ Consolidate another PO in this shipment...</option>
+                              {linkableOtherPos.map((o) => {
+                                const totalU = (o.items || []).reduce(
+                                  (s, i) => s + (Number(i.quantity) || 0),
+                                  0
+                                );
+                                return (
+                                  <option key={o.id} value={o.id}>
+                                    {o.po_number} · {(o.items || []).length} SKUs ({totalU.toLocaleString('en-US')} pcs)
+                                  </option>
+                                );
+                              })}
+                            </select>
+                          )}
+                        </div>
                       <div className="p-3 rounded-xl bg-violet-50/70 border border-violet-200 flex flex-wrap items-center justify-between gap-2">
                         <div className="flex flex-wrap items-center gap-1.5">
                           <span className="text-[10px] font-black uppercase tracking-wider text-violet-900 mr-1">
@@ -1205,6 +1416,7 @@ export default function SupplierOrdersPage() {
                             </>
                           )}
                         </div>
+                      </div>
                       </div>
                     );
                   })()}
@@ -1369,13 +1581,16 @@ export default function SupplierOrdersPage() {
                               <span>
                                 {uploadingSlot === slot.type
                                   ? 'Reading...'
-                                  : docsForSlot.length > 0 && slot.type !== 'certificate'
+                                  : docsForSlot.length > 0 &&
+                                    !['certificate', 'pi_confirmation'].includes(slot.type)
                                   ? 'Replace File'
+                                  : docsForSlot.length > 0
+                                  ? '+ Add File(s)'
                                   : 'Upload Excel / PDF'}
                               </span>
                               <input
                                 type="file"
-                                multiple={slot.type === 'certificate'}
+                                multiple={['certificate', 'pi_confirmation'].includes(slot.type)}
                                 className="hidden"
                                 accept=".pdf,.xlsx,.xls,.csv,.jpg,.png"
                                 disabled={uploadingSlot === slot.type}
@@ -1703,6 +1918,7 @@ export default function SupplierOrdersPage() {
                                       <input
                                         type="text"
                                         placeholder="e.g. GL01: 400, GL03: 800"
+                                        title={cnt.skuBreakdownText || ''}
                                         value={cnt.skuBreakdownText || ''}
                                         onChange={(e) =>
                                           handleUpdateContainer(
@@ -1711,7 +1927,7 @@ export default function SupplierOrdersPage() {
                                             e.target.value
                                           )
                                         }
-                                        className="w-52 px-2 py-1 rounded border border-slate-300 font-mono text-xs"
+                                        className="w-full min-w-[260px] px-2 py-1 rounded border border-slate-300 font-mono text-xs"
                                       />
                                     </td>
                                     <td className="py-1.5 px-2.5 text-right">
@@ -1805,6 +2021,8 @@ export default function SupplierOrdersPage() {
                                 className={
                                   it.isExtraNotInPo
                                     ? 'bg-amber-50/60'
+                                    : it.isLinkedPoItem
+                                    ? 'bg-indigo-50/40'
                                     : hasResolved && effectiveQty === 0
                                     ? 'opacity-50'
                                     : ''
@@ -1818,6 +2036,11 @@ export default function SupplierOrdersPage() {
                                 </td>
                                 <td className="py-2 px-3 font-sans font-semibold text-slate-800">
                                   <span>{it.products?.name || it.name || '—'}</span>
+                                  {it.isLinkedPoItem && (
+                                    <span className="ml-2 inline-flex items-center px-1.5 py-0.5 rounded bg-indigo-100 border border-indigo-300 text-indigo-900 font-mono text-[9px] font-black">
+                                      {it.sourcePoNumber || 'Consolidated PO'}
+                                    </span>
+                                  )}
                                   {it.isExtraNotInPo && (
                                     <span className="ml-2 inline-flex items-center px-1.5 py-0.5 rounded bg-amber-100 border border-amber-300 text-amber-900 text-[9px] font-black uppercase">
                                       + Extra (Not in PO)

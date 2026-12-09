@@ -1272,3 +1272,581 @@ FIN DE PEDIMENTO NUM. TOTAL DE PARTIDAS: 4 CLAVE PREVALIDADOR: 010
     expect(eml).toContain('JVBERi0xLjQ='); // Base64 of %PDF-1.4
   });
 });
+
+describe('MVE · Manifestación de Valor Electrónica (Formato E2 · RGCE 1.5.1 · Art. 81 RLA)', () => {
+  test('computeMveSummary reconciles 30/70 payments, Art. 65 incrementables, Circular BSL048/2025 indirect payments vs. commercial compensations, and Art. 66 decrementables', async () => {
+    const {
+      computeMveSummary,
+      buildVucemE2CaptureText,
+    } = await import('@/lib/comercio-exterior/mve.mjs');
+
+    const ambiente = {
+      invoiceNumber: 'CI2026910A9',
+      invoiceDate: '2026-10-15',
+      finalInvoiceTotalUsd: '50000.00',
+      incoterm: 'FOB',
+      oceanFreightPureUsd: '6000.00',
+      oceanCarrierChargesUsd: '150.00',
+      insuranceUsd: '100.00',
+      vinculacion: 'NO',
+    };
+
+    const mve = {
+      coveNumber: 'COVE268ENTX65',
+      mnvaFolio: 'MNVA270001234',
+      exchangeRate: '20.00',
+      valuationMethod: '1',
+      paidEntries: [
+        { id: 'p1', date: '2026-09-01', amount: '15000.00', currency: 'USD', exchangeRate: '20.00', form: 'TE' },
+      ],
+      payableEntries: [
+        { id: 'pp1', date: '2026-11-15', amount: '35000.00', currency: 'USD', exchangeRate: '20.00', form: 'TE' },
+      ],
+      compensations: [
+        // Legal Indirect Payment (Art. 64 LA / Art. 112 RLA) -> MUST ADD to Valor en Aduana
+        {
+          id: 'c1',
+          subtype: 'indirect_molds_tools',
+          date: '2026-09-20',
+          amount: '1000.00',
+          currency: 'USD',
+          exchangeRate: '20.00',
+          reason: 'Moldes y pruebas pagadas por cuenta del proveedor',
+        },
+        // Genuine Commercial Compensation / Discount -> MUST NOT ADD to Valor en Aduana
+        {
+          id: 'c2',
+          subtype: 'commercial_penalty',
+          date: '2026-10-10',
+          amount: '500.00',
+          currency: 'USD',
+          exchangeRate: '20.00',
+          reason: 'Penalización comercial por retraso en embarque',
+        },
+      ],
+      decrementables: [
+        { id: 'd1', type: 'FLETE_POST', date: '2026-11-01', amount: '250.00', currency: 'USD', exchangeRate: '20.00' },
+      ],
+    };
+
+    const summary = computeMveSummary({
+      ambiente,
+      mve,
+      importerProfile: { name: 'GREENLAND PRODUCTS SA DE CV', rfc: 'GPR230911971' },
+      broker: { name: 'ROBERTO ROCHA', patent: '3904', rfc: 'ROGR700101AAA' },
+    });
+
+    expect(summary.totalPaidUsd).toBe(15000);
+    expect(summary.totalPayableUsd).toBe(35000);
+    expect(summary.paymentsMatchInvoice).toBe(true);
+    expect(summary.totalIndirectPaymentsUsd).toBe(1000);
+    expect(summary.totalCommercialCompensationsUsd).toBe(500);
+    expect(summary.totalIncrementablesUsd).toBe(6250);
+    expect(summary.totalDecrementablesUsd).toBe(250);
+    // Valor en Aduana MXN = (50,000 + 1,000 indirect + 6,250 incr - 250 decr) * 20 = 57,000 * 20 = 1,140,000 MXN
+    expect(summary.totalValorAduanaMxn).toBe(1140000);
+    expect(summary.consultRfcs.map((r) => r.rfc)).toContain('ROGR700101AAA');
+
+    const guide = buildVucemE2CaptureText({
+      ambiente,
+      mveSummary: summary,
+      importerProfile: { name: 'GREENLAND PRODUCTS SA DE CV', rfc: 'GPR230911971' },
+    });
+    expect(guide).toContain('COVE268ENTX65');
+    expect(guide).toContain('MNVA270001234');
+    expect(guide).toContain('1,140,000.00');
+    expect(guide).toContain('ROGR700101AAA');
+  });
+
+  test('evaluateMveArt81Readiness enforces all mandatory Art. 81 RLA supports and flips isReadyToTransmit when complete', async () => {
+    const {
+      computeMveSummary,
+      evaluateMveArt81Readiness,
+    } = await import('@/lib/comercio-exterior/mve.mjs');
+
+    const ambiente = {
+      invoiceNumber: 'SN-26J152-1',
+      finalInvoiceTotalUsd: '10000',
+      blNumber: '031G606873',
+      oceanFreightPureUsd: '2000',
+      insuranceUsd: '100',
+      incoterm: 'FOB',
+    };
+
+    const incompleteSummary = computeMveSummary({
+      ambiente,
+      mve: { coveNumber: '', exchangeRate: '20' },
+    });
+    const rIncomplete = evaluateMveArt81Readiness({
+      ambiente,
+      mveSummary: incompleteSummary,
+      shipmentDocs: [],
+      supplierContract: null,
+    });
+    expect(rIncomplete.isReadyToTransmit).toBe(false);
+    expect(rIncomplete.mandatoryOkCount).toBeLessThan(rIncomplete.mandatoryTotal);
+
+    const completeSummary = computeMveSummary({
+      ambiente,
+      mve: {
+        coveNumber: 'COVE268TEST99',
+        exchangeRate: '20',
+        noIndirectPaymentsConfirmed: true,
+        paidEntries: [{ id: 'p1', date: '2026-10-01', amount: '10000', currency: 'USD', exchangeRate: '20', form: 'TE' }],
+      },
+    });
+    const rComplete = evaluateMveArt81Readiness({
+      ambiente,
+      mveSummary: completeSummary,
+      shipmentDocs: [
+        { file_type: 'invoice', file_name: 'Invoice.pdf' },
+        { file_type: 'bl', file_name: 'BL.pdf' },
+        { file_type: 'packing_list', file_name: 'PackingList.pdf' },
+        { file_type: 'debit_note', file_name: 'DebitNote.pdf' },
+        { file_type: 'swift_payment', file_name: 'SWIFT_Pago.pdf' },
+      ],
+      supplierContract: { status: 'signed', contractNumber: 'GL-2027-01' },
+    });
+    expect(rComplete.mandatoryOkCount).toBe(rComplete.mandatoryTotal);
+    expect(rComplete.isReadyToTransmit).toBe(true);
+  });
+
+  test('parseProformaText extracts MNVA folio and crossAuditMveAgainstProforma catches Valor en Aduana & MNVA mismatches before payment', async () => {
+    const { parseProformaText } = await import('@/lib/comercio-exterior/glosa.mjs');
+    const {
+      computeMveSummary,
+      crossAuditMveAgainstProforma,
+    } = await import('@/lib/comercio-exterior/mve.mjs');
+
+    const proformaSample = [
+      'TIPO CAMBIO 20.0000',
+      'VALOR ADUANA 1,100,000',
+      'EDOCUMENT COVE268ENTX65',
+      'EDOCUMENT MNVA270009999',
+      'VINCULACION NO',
+    ].join('\n');
+
+    const parsed = parseProformaText(proformaSample);
+    expect(parsed.declaredCoveNumber).toBe('COVE268ENTX65');
+    expect(parsed.declaredMnvaFolio).toBe('MNVA270009999');
+
+    const ambiente = {
+      finalInvoiceTotalUsd: '50000',
+      oceanFreightPureUsd: '5000',
+      vinculacion: 'NO',
+    };
+    // MVE includes a $2,000 USD indirect payment (+$40,000 MXN) that the broker missed in the proforma!
+    const mveSummary = computeMveSummary({
+      ambiente,
+      mve: {
+        coveNumber: 'COVE268ENTX65',
+        mnvaFolio: 'MNVA270001234',
+        exchangeRate: '20',
+        compensations: [
+          { id: 'c1', subtype: 'indirect_molds_tools', amount: '2000', currency: 'USD', exchangeRate: '20' },
+        ],
+      },
+    });
+
+    const auditBad = crossAuditMveAgainstProforma({
+      mveSummary,
+      proforma: {
+        ...parsed,
+        declaredValorAduanaMxn: '1100000',
+        declaredVinculacion: 'NO',
+      },
+      ambiente,
+    });
+    expect(auditBad.isClean).toBe(false);
+    expect(auditBad.mismatches.map((m) => m.id)).toEqual(
+      expect.arrayContaining(['mve_valor_aduana', 'mve_mnva'])
+    );
+
+    const auditClean = crossAuditMveAgainstProforma({
+      mveSummary,
+      proforma: {
+        declaredValorAduanaMxn: '1140000',
+        declaredCoveNumber: 'COVE268ENTX65',
+        declaredMnvaFolio: 'MNVA270001234',
+        declaredVinculacion: 'NO',
+      },
+      ambiente,
+    });
+    expect(auditClean.isClean).toBe(true);
+    expect(auditClean.mismatches).toHaveLength(0);
+  });
+
+  test('classifyShippingDocumentSlot auto-routes SWIFT & MVE acuses and splitShipmentByDispatches resets per-pedimento MVE folio on new tabs', async () => {
+    const {
+      classifyShippingDocumentSlot,
+      splitShipmentByDispatches,
+    } = await import('@/lib/comercio-exterior/operation-ambiente.mjs');
+
+    expect(classifyShippingDocumentSlot('SWIFT_Transfer_30pct_Freeman.pdf')).toBe('swift_payment');
+    expect(classifyShippingDocumentSlot('Acuse_MVE_MNVA270001234.pdf')).toBe('mve_acuse');
+    expect(classifyShippingDocumentSlot('Manifestacion_de_Valor_E2.pdf')).toBe('mve_acuse');
+
+    const splitRes = splitShipmentByDispatches({
+      shipment: {
+        shipmentId: 'emb-1',
+        customsBrokerRef: 'MZ26-9883-00',
+        oceanFreightPureUsd: '10000',
+        insuranceUsd: '200',
+        containers: [
+          { id: 'c1', containerNumber: 'ONEU1111111', dispatchCode: '-00' },
+          { id: 'c2', containerNumber: 'ONEU2222222', dispatchCode: '-01' },
+        ],
+        mve: {
+          valuationMethod: '1',
+          exchangeRate: '20.1234',
+          coveNumber: 'COVE268SHARED',
+          mnvaFolio: 'MNVA270000001',
+          pedimentoNumber: '26 16 3904 6001234',
+          status: 'transmitted',
+          noIndirectPaymentsConfirmed: true,
+        },
+      },
+    });
+
+    expect(splitRes.shipments).toHaveLength(2);
+    expect(splitRes.shipments[0].mve.mnvaFolio).toBe('MNVA270000001');
+    expect(splitRes.shipments[1].mve.mnvaFolio).toBe('');
+    expect(splitRes.shipments[1].mve.pedimentoNumber).toBe('');
+    expect(splitRes.shipments[1].mve.status).toBe('draft');
+    expect(splitRes.shipments[1].mve.coveNumber).toBe('COVE268SHARED');
+    expect(splitRes.shipments[1].mve.exchangeRate).toBe('20.1234');
+  });
+});
+
+describe('Consolidación Multi-PO (2+ POs en 1 Factura/BL + Parciales + Despachos Individuales)', () => {
+  test('consolidates PO-A (full) + PO-B (partial with shared & exclusive SKUs) across 3 containers, splits into individual dispatches, and auto-deducts remaining balance on PO-B', async () => {
+    const {
+      buildConsolidatedPoItems,
+      extractSkuQtyMapFromContainers,
+      splitShipmentByDispatches,
+      embedShipmentsInNotes,
+      computeCrossPoOutboundShipments,
+      computePoFulfillmentSummary,
+      createNewPartialShipment,
+    } = await import('@/lib/comercio-exterior/operation-ambiente.mjs');
+
+    const poA = {
+      id: 'po-a',
+      po_number: 'PO-20261201-01',
+      supplier_id: 'sup-1',
+      items: [
+        { id: 'item-a-gl01', product_id: 'p-gl01', sku: 'GL01', name: 'Mesa 1.80', quantity: 1000, unit_price_usd: 15 },
+      ],
+      notes: '',
+    };
+
+    const poB = {
+      id: 'po-b',
+      po_number: 'PO-20261201-02',
+      supplier_id: 'sup-1',
+      items: [
+        // Shared SKU GL01 (ordered 1,000, only 400 ship in this consolidated BL -> 600 remain!)
+        { id: 'item-b-gl01', product_id: 'p-gl01', sku: 'GL01', name: 'Mesa 1.80', quantity: 1000, unit_price_usd: 15 },
+        // Exclusive SKU GL06 (ordered 500, only 200 ship in this consolidated BL -> 300 remain!)
+        { id: 'item-b-gl06', product_id: 'p-gl06', sku: 'GL06', name: 'Mesa 2.44', quantity: 500, unit_price_usd: 22 },
+      ],
+      notes: '',
+    };
+
+    // 1. Consolidate PO-A + PO-B in one physical shipment (1 Invoice, 1 BL, 3 containers, each dispatched individually)
+    const consolidatedItems = buildConsolidatedPoItems({
+      primaryPo: poA,
+      primaryItems: poA.items,
+      linkedPoIds: ['po-b'],
+      allOrders: [poA, poB],
+    });
+    expect(consolidatedItems).toHaveLength(3);
+    expect(consolidatedItems[1].isLinkedPoItem).toBe(true);
+    expect(consolidatedItems[1].sourcePoNumber).toBe('PO-20261201-02');
+
+    const consolidatedShipment = {
+      shipmentId: 'emb-1',
+      shipmentLabel: 'Emb. 1',
+      operationNumber: 'Op51',
+      customsBrokerRef: 'MZ26-10500-00',
+      invoiceNumber: 'INV-CONSOL-001',
+      blNumber: 'BL-CONSOL-3CNT',
+      oceanFreightPureUsd: '9000.00',
+      insuranceUsd: '150.00',
+      linkedPoIds: ['po-b'],
+      containers: [
+        { id: 'c1', containerNumber: 'WHSU1111111', dispatchCode: '-00', skuBreakdownText: 'GL01: 700' },
+        { id: 'c2', containerNumber: 'WHSU2222222', dispatchCode: '-01', skuBreakdownText: 'GL01: 700' },
+        { id: 'c3', containerNumber: 'WHSU3333333', dispatchCode: '-02', skuBreakdownText: 'GL06: 200' },
+      ],
+    };
+
+    // FIFO shared-SKU distribution: 1,400 total GL01 -> 1,000 fills PO-A, 400 goes to PO-B; 200 GL06 -> PO-B
+    const extracted = extractSkuQtyMapFromContainers(
+      consolidatedShipment.containers,
+      consolidatedItems
+    );
+    expect(extracted.qtyByItemId['item-a-gl01']).toBe(1000);
+    expect(extracted.qtyByItemId['item-b-gl01']).toBe(400);
+    expect(extracted.qtyByItemId['item-b-gl06']).toBe(200);
+
+    // 2. Split the 3 containers into 3 individual dispatch tabs (-00, -01, -02) so each matches its individual pedimento
+    const splitRes = splitShipmentByDispatches({
+      shipment: consolidatedShipment,
+      existingShipments: [consolidatedShipment],
+      poItems: consolidatedItems,
+    });
+    expect(splitRes.shipments).toHaveLength(3);
+    // Every split tab preserves linkedPoIds & prorates $9,000 freight -> $3,000 each
+    expect(splitRes.shipments.every((s) => s.linkedPoIds.includes('po-b'))).toBe(true);
+    expect(splitRes.shipments.map((s) => s.oceanFreightPureUsd)).toEqual(['3000.00', '3000.00', '3000.00']);
+
+    // Save consolidated shipment back into PO-A notes and verify PO-B automatically sees the deduction!
+    const poAWithShipment = {
+      ...poA,
+      notes: embedShipmentsInNotes('', [consolidatedShipment]),
+    };
+
+    const crossPoB = computeCrossPoOutboundShipments({
+      targetPo: poB,
+      allOrders: [poAWithShipment, poB],
+    });
+    expect(crossPoB.externalShipments).toHaveLength(1);
+    expect(crossPoB.externalShipments[0].hostPoNumber).toBe('PO-20261201-01');
+    expect(crossPoB.externalShippedByItemId['item-b-gl01']).toBe(400);
+    expect(crossPoB.externalShippedByItemId['item-b-gl06']).toBe(200);
+    expect(crossPoB.totalExternalUnits).toBe(600);
+
+    // 3. PO-B fulfillment automatically deducts the 600 units shipped inside PO-A -> 900 remain!
+    const poBFulfillment = computePoFulfillmentSummary(
+      poB.items,
+      [],
+      [],
+      crossPoB.externalShippedByItemId
+    );
+    expect(poBFulfillment.totalOrdered).toBe(1500);
+    expect(poBFulfillment.totalExternalShipped).toBe(600);
+    expect(poBFulfillment.totalShipped).toBe(600);
+    expect(poBFulfillment.totalRemaining).toBe(900);
+
+    // 4. When PO-B creates its next shipment (Emb. 2 for the remaining complement), it pre-fills ONLY 600 GL01 + 300 GL06!
+    const nextPoBShipment = createNewPartialShipment({
+      po: poB,
+      existingShipments: [],
+      poItems: poB.items,
+      externalShippedByItemId: crossPoB.externalShippedByItemId,
+    });
+    expect(nextPoBShipment.shippedQtyByItemId['item-b-gl01']).toBe('600');
+    expect(nextPoBShipment.shippedQtyByItemId['item-b-gl06']).toBe('300');
+    // Remaining USD = 600 * 15 ($9,000) + 300 * 22 ($6,600) = $15,600.00
+    expect(nextPoBShipment.finalInvoiceTotalUsd).toBe('15600.00');
+
+    // 5. Manufacturer linking PO-B from Supplier Portal preserves linkedPoIds AND protects Admin fields on merge
+    const { mergeSupplierEditIntoDbShipments } = await import(
+      '@/lib/comercio-exterior/operation-ambiente.mjs'
+    );
+    const merged = mergeSupplierEditIntoDbShipments({
+      dbShipments: [
+        {
+          shipmentId: 'emb-1',
+          operationNumber: 'Op51',
+          blNumber: 'BL-ADMIN-001',
+          oceanFreightPureUsd: '9000',
+          linkedPoIds: [],
+        },
+      ],
+      supplierShipment: {
+        shipmentId: 'emb-1',
+        invoiceNumber: 'INV-CONSOL-001',
+        linkedPoIds: ['po-b'],
+      },
+    });
+    expect(merged.activeShipment.linkedPoIds).toEqual(['po-b']);
+    expect(merged.activeShipment.operationNumber).toBe('Op51');
+    expect(merged.activeShipment.blNumber).toBe('BL-ADMIN-001');
+    expect(merged.activeShipment.oceanFreightPureUsd).toBe('9000');
+    expect(merged.activeShipment.invoiceNumber).toBe('INV-CONSOL-001');
+  });
+
+  test('parseExcelPasteContainers multiplies per-carton Weight/CTN, CBM/CTN and Qty/CTN × CTN QTY for multi-SKU merged-cell container tables', async () => {
+    const { parseExcelPasteContainers } = await import(
+      '@/lib/comercio-exterior/operation-ambiente.mjs'
+    );
+
+    const pasted = [
+      'Packing Item\tHSCODE\tBooking No.\tContainer No.\tSKU\tColors\tPacking Information\t\t\t\t\t\t\t',
+      '\t\t\t\t\t\tCarton Size(cm)\t\t\tCBM/CTN (m³)\tWeight/CTN (kg)\t\tQty/CTN\tCTN QTY',
+      '\t\t\t\t\t\tL\tW\tH\t\tN.W\tG.W\t\t',
+      'FOLDING TENT\t6306120000\t036SZH2610036\tWHSU5777319\tGL43\t"Rojo 180\nAzul 230\nNegro 165\nAzul marino 170"\t157.5\t23\t25\t0.09\t21.3\t22.3\t1\t745',
+      '\t\t\tWHSU6822794\tGL07\t"Rojo 100\nAzul 190\nBlanco 100\nVerde 50\nVino 100"\t154.0\t19.5\t20\t0.06\t17.9\t18.9\t1\t540',
+      '\t\t\t\tGL43\t"Rojo 50\nAzul 101\nBlanco 100\nVino 83\nNaranja 50"\t157.5\t23\t25\t0.09\t21.3\t22.3\t1\t384',
+      'Total\t\t\t\t\t\t-\t-\t-\t134.677\t33714\t35383\t-\t1669',
+    ].join('\n');
+
+    const parsed = parseExcelPasteContainers(pasted, {
+      poItems: [
+        { id: 'i1', sku: 'GL43', supplier_sku: '3×3 FOLDING TENT (HEXAGONAL)' },
+        { id: 'i2', sku: 'GL07', supplier_sku: '3×3 FOLDING TENT (WHITE FRAME)' },
+      ],
+    });
+
+    expect(parsed).toHaveLength(2);
+    // Container 1: 745 × 22.3 = 16,613.50 kg GW; 745 × 21.3 = 15,868.50 kg NW; 745 × 0.09 = 67.05 CBM
+    expect(parsed[0].containerNumber).toBe('WHSU5777319');
+    expect(parsed[0].packages).toBe('745');
+    expect(parsed[0].grossWeightKg).toBe('16613.50');
+    expect(parsed[0].netWeightKg).toBe('15868.50');
+    expect(parsed[0].skuBreakdownText).toContain('745');
+
+    // Container 2: (540 × 18.9 = 10,206.00) + (384 × 22.3 = 8,563.20) = 18,769.20 kg GW; 924 cartons
+    expect(parsed[1].containerNumber).toBe('WHSU6822794');
+    expect(parsed[1].packages).toBe('924');
+    expect(parsed[1].grossWeightKg).toBe('18769.20');
+    expect(parsed[1].netWeightKg).toBe('17845.20');
+    expect(parsed[1].skuBreakdownText).toContain('GL07): 540');
+    expect(parsed[1].skuBreakdownText).toContain('GL43): 384');
+
+    // Also verify when user copies starting from Container No. (omitting Col A "Total") so the red Total row only has dashes "-"
+    const pastedWithoutColA = [
+      'Container No.\tSKU\tColors\tPacking Information\t\t\t\t\t\t\t',
+      '\t\t\tCarton Size(cm)\t\t\tCBM/CTN (m³)\tWeight/CTN (kg)\t\tQty/CTN\tCTN QTY',
+      '\t\t\tL\tW\tH\t\tN.W\tG.W\t\t',
+      'WHSU5777319\tGL43\t"Rojo 180\nAzul 230"\t157.5\t23\t25\t0.09\t21.3\t22.3\t1\t745',
+      'WHSU6822794\tGL07\t"Rojo 100\nAzul 190"\t154.0\t19.5\t20\t0.06\t17.9\t18.9\t1\t540',
+      '\tGL43\t"Rojo 50\nAzul 101"\t157.5\t23\t25\t0.09\t21.3\t22.3\t1\t384',
+      '\t\t\t-\t-\t-\t134.677\t33714\t35383\t-\t1669',
+    ].join('\n');
+
+    const parsedNoColA = parseExcelPasteContainers(pastedWithoutColA, {
+      poItems: [
+        { id: 'i1', sku: 'GL43', supplier_sku: '3×3 FOLDING TENT (HEXAGONAL)' },
+        { id: 'i2', sku: 'GL07', supplier_sku: '3×3 FOLDING TENT (WHITE FRAME)' },
+      ],
+    });
+    expect(parsedNoColA).toHaveLength(2);
+    expect(parsedNoColA[0].packages).toBe('745');
+    expect(parsedNoColA[0].grossWeightKg).toBe('16613.50');
+    expect(parsedNoColA[1].packages).toBe('924');
+    expect(parsedNoColA[1].grossWeightKg).toBe('18769.20');
+
+    // Verify "3×3 FOLDING TENT (HEXAGONAL) (GL43): 745" does NOT split on "3×3" into phantom SKU "3"
+    // and auto-fills all 3 consolidated PO rows (765 + 364 GL43, 540 GL07) accurately!
+    const {
+      extractSkuQtyMapFromContainers,
+      augmentPoItemsWithContainerExtras,
+    } = await import('@/lib/comercio-exterior/operation-ambiente.mjs');
+    const consolidatedTentItems = [
+      { id: 'po1-gl43', sku: 'GL43', supplier_sku: '3×3 FOLDING TENT (HEXAGONAL)', quantity: 765, unit_price_usd: 29.92 },
+      { id: 'po2-gl43', sku: 'GL43', supplier_sku: '3×3 FOLDING TENT (HEXAGONAL)', quantity: 383, unit_price_usd: 29.92 },
+      { id: 'po2-gl07', sku: 'GL07', supplier_sku: '3×3 FOLDING TENT (WHITE FRAME)', quantity: 540, unit_price_usd: 26.41 },
+    ];
+    const augmented = augmentPoItemsWithContainerExtras({
+      poItems: consolidatedTentItems,
+      shipments: [{ containers: parsedNoColA }],
+    });
+    expect(augmented).toHaveLength(3); // ZERO phantom SKU "3"!
+
+    const qtyRes = extractSkuQtyMapFromContainers(parsedNoColA, consolidatedTentItems);
+    expect(qtyRes.qtyByItemId['po1-gl43']).toBe(765);
+    expect(qtyRes.qtyByItemId['po2-gl43']).toBe(364); // 745 + 384 = 1,129 -> 765 fills PO1, 364 goes to PO2
+    expect(qtyRes.qtyByItemId['po2-gl07']).toBe(540);
+
+    // Verify buildBrokerEmailDraft reads containerNumber, sealNumber, skuBreakdownText, incotermPort & clearanceByScope.ALL.shippingLineCode
+    const { buildBrokerEmailDraft } = await import('@/lib/comercio-exterior/dispatch-package.mjs');
+    const brokerDraft = buildBrokerEmailDraft({
+      po: { po_number: 'PO-20260903-14' },
+      supplier: { name: 'Guangdong Freeman Outdoor Co., Ltd.' },
+      ambiente: {
+        blNumber: '025G868639',
+        incotermPort: 'Shekou, China',
+        etaDate: '2026-12-09',
+        oceanFreightPureUsd: '12000',
+        clearanceByScope: { ALL: { shippingLineCode: 'WHLC' } },
+        containers: parsedNoColA,
+      },
+      allDispatches: [
+        { dispatchCode: '-00', containers: [parsedNoColA[0]] },
+        { dispatchCode: '-01', containers: [parsedNoColA[1]] },
+      ],
+      includeAllDispatches: true,
+      dispatchDestinations: { '-00': 'QUERETARO', '-01': 'MORELIA' },
+      poItems: consolidatedTentItems,
+    });
+    expect(brokerDraft.htmlBody).toContain('WHSU5777319');
+    expect(brokerDraft.htmlBody).toContain('WHSU6822794');
+    expect(brokerDraft.htmlBody).toContain('GL43): 745');
+    expect(brokerDraft.htmlBody).toContain('GL07): 540');
+    expect(brokerDraft.htmlBody).toContain('SHEKOU');
+    expect(brokerDraft.htmlBody).toContain('WHL');
+
+    // Verify Carta 3.1.8 reads camelCase supplier.taxId, includes ALL full freight/insurance when dispatchCode='ALL', and lists consolidated POs
+    const { buildCustomsLetterModel } = await import('@/lib/comercio-exterior/operation-ambiente.mjs');
+    const letter318 = buildCustomsLetterModel({
+      letterType: 'carta_318',
+      po: { po_number: 'PO-20260903-14' },
+      supplier: { name: 'Guangdong Freeman Outdoor Co., Ltd.', taxId: '91441900684402018R', address: 'Dongguan, China' },
+      ambiente: {
+        invoiceNumber: 'CI2026910F3-10O7',
+        invoiceDate: '2026-09-26',
+        oceanFreightPureUsd: '12000',
+        insuranceUsd: '101',
+        containers: [
+          { id: 'c1', containerNumber: 'WHSU5777319', dispatchCode: '-00' },
+          { id: 'c2', containerNumber: 'WHSU6822794', dispatchCode: '-01' },
+        ],
+      },
+      poItems: [
+        { sourcePoNumber: 'PO-20260903-14', quantity: 765, unit_price_usd: 29.92 },
+        { sourcePoNumber: 'PO-20260903-25', quantity: 364, unit_price_usd: 29.92 },
+      ],
+      dispatchCode: 'ALL',
+    });
+    expect(letter318.supplier.taxId).toBe('91441900684402018R');
+    expect(letter318.fleteUsd).toBe(12000);
+    expect(letter318.seguroUsd).toBe(101);
+    expect(letter318.poNumber).toBe('PO-20260903-14, PO-20260903-25');
+
+    // Verify Carta de No Previo uses official pedimento tariff description, respects invoiced unit prices ($30.77 / $26.71 = $49,162.73),
+    // auto-switches to Lázaro Cárdenas (510) + Patente 3772 when terminal is apm_lzc, and includes both POs & containers!
+    const { getEffectiveItemsForShipment } = await import('@/lib/comercio-exterior/operation-ambiente.mjs');
+    const effInvoicedItems = getEffectiveItemsForShipment(
+      [
+        { id: 'r1', sku: 'GL43', name: 'Toldo Plegable 3x3 (Hexagonal)', sourcePoNumber: 'PO-20260903-14', quantity: 765, unit_price_usd: 29.92 },
+        { id: 'r2', sku: 'GL43', name: 'Toldo Plegable 3x3 (Hexagonal)', sourcePoNumber: 'PO-20260903-25', quantity: 383, unit_price_usd: 29.92 },
+        { id: 'r3', sku: 'GL07', name: 'Toldo Plegable 3x3 (Estructura Blanca)', sourcePoNumber: 'PO-20260903-25', quantity: 540, unit_price_usd: 26.41 },
+      ],
+      {
+        shippedQtyByItemId: { r1: '745', r2: '384', r3: '540' },
+        shippedQtyManualOverride: true,
+        invoiceUnitPriceByItemId: { r1: '30.77', r2: '30.77', r3: '26.71' },
+      }
+    );
+    const letterNoPrevio = buildCustomsLetterModel({
+      letterType: 'no_previo',
+      po: { po_number: 'PO-20260903-14' },
+      supplier: { name: 'Guangdong Freeman Outdoor Co., Ltd.', taxId: '91441900684402018R' },
+      ambiente: {
+        invoiceNumber: 'CI2026910F3-10O7',
+        finalInvoiceTotalUsd: '49162.73',
+        blNumber: '025G868639',
+        customsOfficeCode: '160', // legacy default -> must auto-upgrade to 510 because terminalId is apm_lzc!
+        brokerPatent: '3904',
+        clearanceByScope: { ALL: { terminalId: 'apm_lzc' } },
+        containers: [
+          { id: 'c1', containerNumber: 'WHSU5777319', dispatchCode: '-00' },
+          { id: 'c2', containerNumber: 'WHSU6822794', dispatchCode: '-01' },
+        ],
+      },
+      poItems: effInvoicedItems,
+      dispatchCode: 'ALL',
+    });
+    expect(letterNoPrevio.customsOffice.code).toBe('510');
+    expect(letterNoPrevio.broker.patent).toBe('3772');
+    expect(letterNoPrevio.noPrevioRows).toHaveLength(3);
+    expect(letterNoPrevio.noPrevioRows.every((r) => r.descripcion === 'TOLDOS DE FIBRAS SINTETICAS MARCA GREENLAND')).toBe(true);
+    expect(letterNoPrevio.noPrevioRows.map((r) => r.valorUsd)).toEqual([22923.65, 11815.68, 14423.4]);
+    expect(letterNoPrevio.noPrevioTotalUsd).toBe(49162.73);
+    expect(letterNoPrevio.poNumber).toBe('PO-20260903-14, PO-20260903-25');
+    expect(letterNoPrevio.containerList).toBe('WHSU5777319 y WHSU6822794');
+  });
+});

@@ -43,6 +43,8 @@ export default function CustomsClearanceTracker({
   onChangeAmbiente,
   dispatches = [],
   terminalTariffs = DEFAULT_TERMINAL_TARIFFS,
+  customsOffices = [],
+  customsBrokers = [],
   onOpenImporterSettings,
 }) {
   const [activeScope, setActiveScope] = useState('ALL');
@@ -93,10 +95,50 @@ export default function CustomsClearanceTracker({
       ...map,
       [activeScope]: updatedScopeEntry,
     };
-    // Keep vessel/shipping line synced on ALL if editing ALL
+    // Keep vessel/shipping line synced on ALL if editing ALL, AND auto-sync Aduana + Agente Aduanal when Terminal port changes!
+    let portSyncPatch = {};
+    if (patch.terminalId) {
+      const targetTerm = tariffs.find((t) => t.id === patch.terminalId);
+      const termText = `${targetTerm?.id || ''} ${targetTerm?.portLabel || ''} ${targetTerm?.name || ''}`.toLowerCase();
+      const targetCode =
+        termText.includes('lzc') || termText.includes('lazaro') || termText.includes('lázaro')
+          ? '510'
+          : termText.includes('mzo') || termText.includes('manzanillo')
+          ? '160'
+          : '';
+      if (targetCode) {
+        const matchedOff = (customsOffices || []).find((o) => String(o.code) === targetCode);
+        const matchedBroker = (customsBrokers || []).find((b) => {
+          const ag = String(b.agency || '').toLowerCase();
+          if (targetCode === '510') {
+            return ag.includes('lazaro') || ag.includes('lázaro') || String(b.patent) === '3772';
+          }
+          if (targetCode === '160') {
+            return ag.includes('manzanillo') || String(b.patent) === '3904';
+          }
+          return false;
+        });
+        portSyncPatch = {
+          customsOfficeCode: targetCode,
+          customsOffice:
+            matchedOff?.label ||
+            (targetCode === '510'
+              ? 'Aduana de Lázaro Cárdenas (510)'
+              : 'Aduana de Manzanillo (160)'),
+          ...(matchedBroker
+            ? {
+                brokerPatent: matchedBroker.patent,
+                brokerName: matchedBroker.name,
+              }
+            : {}),
+        };
+      }
+    }
+
     const nextAmbiente = {
       ...ambiente,
       clearanceByScope: nextMap,
+      ...portSyncPatch,
       ...(activeScope === 'ALL' && patch.vesselVoyage !== undefined
         ? { vesselVoyage: patch.vesselVoyage }
         : {}),
