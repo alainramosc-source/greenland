@@ -67,6 +67,7 @@ import {
   DEFAULT_CUSTOM_LETTERHEAD_SAFE_ZONES,
   DEFAULT_CORPORATE_SAFE_ZONES,
 } from '@/lib/comercio-exterior/export-letters-pdf.mjs';
+import { savePurchaseOrderShipmentsWithCas } from '@/lib/comercio-exterior/shipment-persistence.mjs';
 import { calculateTerminalStorageStatus } from '@/lib/comercio-exterior/customs-clearance.mjs';
 import CustomsClearanceTracker from './CustomsClearanceTracker';
 import ShipmentControlTower from './ShipmentControlTower';
@@ -1306,40 +1307,31 @@ export default function OperationAmbienteView({
     setSaving(true);
     setSaveError('');
     try {
-      // Read freshest sibling shipments from Supabase so editing Emb. 1 in one tab never clobbers Emb. 2 edited elsewhere
-      const { data: liveRow } = await supabase
-        .from('purchase_orders')
-        .select('notes')
-        .eq('id', po.id)
-        .maybeSingle();
-      const baseNotes = liveRow?.notes ?? po.notes ?? '';
-      const liveDbShipments = liveRow?.notes
-        ? extractShipmentsFromPO({ ...po, notes: liveRow.notes }, selectedSupplier, normalizedImporter)
-        : latestShipmentsRef.current?.length > 0
-        ? latestShipmentsRef.current
-        : [currentAmb];
-      const existsInList = liveDbShipments.some((s) => s.shipmentId === currentAmb.shipmentId);
-      const updatedShipments = existsInList
-        ? liveDbShipments.map((s) => (s.shipmentId === currentAmb.shipmentId ? currentAmb : s))
-        : [...liveDbShipments, currentAmb];
-      const updatedNotes = embedShipmentsInNotes(baseNotes, updatedShipments);
-      const nowIso = new Date().toISOString();
-      const { data: updatedRow, error } = await supabase
-        .from('purchase_orders')
-        .update({
-          notes: updatedNotes,
-          updated_at: nowIso,
-        })
-        .eq('id', po.id)
-        .select('id, updated_at')
-        .single();
-      if (error || !updatedRow) {
-        throw error || new Error('Supabase no confirmó la actualización de la orden (verifica permisos/sesión)');
-      }
+      // Optimistic-concurrency (CAS + retry) save so two concurrent tabs editing different
+      // shipments on the same PO can NEVER overwrite each other's changes.
+      const casRes = await savePurchaseOrderShipmentsWithCas({
+        supabase,
+        poId: po.id,
+        fallbackNotes: po.notes || '',
+        mergeShipments: (liveNotes) => {
+          const liveDbShipments = liveNotes
+            ? extractShipmentsFromPO({ ...po, notes: liveNotes }, selectedSupplier, normalizedImporter)
+            : latestShipmentsRef.current?.length > 0
+            ? latestShipmentsRef.current
+            : [currentAmb];
+          const existsInList = liveDbShipments.some((s) => s.shipmentId === currentAmb.shipmentId);
+          return existsInList
+            ? liveDbShipments.map((s) => (s.shipmentId === currentAmb.shipmentId ? currentAmb : s))
+            : [...liveDbShipments, currentAmb];
+        },
+      });
+
+      const updatedShipments = casRes.shipments;
+      const updatedNotes = casRes.updatedNotes;
+      const persistedUpdatedAt = casRes.updatedAt;
 
       syncDraftReceptionHeader(po.id, updatedShipments);
 
-      const persistedUpdatedAt = updatedRow.updated_at || nowIso;
       latestShipmentsRef.current = updatedShipments;
       setShipmentsList(updatedShipments);
 
@@ -1877,23 +1869,39 @@ export default function OperationAmbienteView({
 
   const handlePersistOrderAmbiente = async (poId, updatedNotes, nextAmb, targetShipmentId) => {
     try {
-      const nowIso = new Date().toISOString();
-      const { data: updatedRow, error } = await supabase
-        .from('purchase_orders')
-        .update({
-          notes: updatedNotes,
-          updated_at: nowIso,
-        })
-        .eq('id', poId)
-        .select('id, updated_at')
-        .single();
-      if (error || !updatedRow) {
-        throw error || new Error('No se confirmó el guardado en base de datos');
-      }
+      const targetOrder = (latestOrdersRef.current || orders).find((o) => o.id === poId) || { id: poId };
+      const targetSupplier =
+        (manufacturers || []).find((m) => String(m.id) === String(targetOrder.supplier_id)) || null;
+      const shIdToReplace = targetShipmentId || nextAmb?.shipmentId;
 
-      const persistedUpdatedAt = updatedRow.updated_at || nowIso;
+      const casRes = await savePurchaseOrderShipmentsWithCas({
+        supabase,
+        poId,
+        fallbackNotes: targetOrder.notes || updatedNotes || '',
+        mergeShipments: (liveNotes) => {
+          if (nextAmb && shIdToReplace) {
+            const liveList = extractShipmentsFromPO(
+              { ...targetOrder, notes: liveNotes },
+              targetSupplier,
+              normalizedImporter
+            );
+            const exists = liveList.some((s) => s.shipmentId === shIdToReplace);
+            return exists
+              ? liveList.map((s) => (s.shipmentId === shIdToReplace ? nextAmb : s))
+              : [...liveList, nextAmb];
+          }
+          return extractShipmentsFromPO(
+            { ...targetOrder, notes: updatedNotes },
+            targetSupplier,
+            normalizedImporter
+          );
+        },
+      });
+
+      const persistedNotes = casRes.updatedNotes;
+      const persistedUpdatedAt = casRes.updatedAt;
       const nextOrders = (latestOrdersRef.current || orders).map((o) =>
-        o.id === poId ? { ...o, notes: updatedNotes, updated_at: persistedUpdatedAt } : o
+        o.id === poId ? { ...o, notes: persistedNotes, updated_at: persistedUpdatedAt } : o
       );
       latestOrdersRef.current = nextOrders;
       setOrders(nextOrders);
@@ -1901,9 +1909,7 @@ export default function OperationAmbienteView({
 
       const curPo = selectedPoRef.current || selectedPO;
       if (curPo && poId === curPo.id && nextAmb) {
-        const nextList = (latestShipmentsRef.current || shipmentsList).map((s) =>
-          s.shipmentId === (targetShipmentId || nextAmb.shipmentId) ? nextAmb : s
-        );
+        const nextList = casRes.shipments;
         syncDraftReceptionHeader(poId, nextList);
         latestShipmentsRef.current = nextList;
         setShipmentsList(nextList);

@@ -2228,4 +2228,522 @@ describe('MVE Phase 2 · VUCEM Official E2 SOAP XML, Cadena Original & 5-Year Di
     expect(multiInvoiceRes.bytes).toBeInstanceOf(Uint8Array);
     expect(multiInvoiceRes.bytes.length).toBeGreaterThan(800);
   });
+
+  test('Glosa decision gate: never approves with 0 checks or missing mandatory fiscal/partida fields', async () => {
+    const { evaluateGlosaDecision } = await import('@/lib/comercio-exterior/glosa.mjs');
+
+    // 0 matched checks -> incomplete, NEVER approves or authorizes payment
+    const emptyGlosa = evaluateGlosaDecision({
+      scenario: { pedimentoNumber: '26 16 3904 6013129' },
+      glosaValueChecks: [
+        { key: 'declaredTdcPedimento', label: 'TDC', hasDeclared: false, isMismatch: false },
+        { key: 'declaredValorAduanaMxn', label: 'Valor Aduana', hasDeclared: false, isMismatch: false },
+        { key: 'declaredTotalLiquidationMxn', label: 'Liquidación', hasDeclared: false, isMismatch: false },
+      ],
+      partidaComparisons: [
+        { seq: 1, line: { sku: 'GL01', qty: 100, fraction: '94037003', igiRatePct: 25 }, isMatch: false, isMismatch: false },
+      ],
+      allChecksStats: { totalMatched: 0, totalMismatched: 0 },
+    });
+    expect(emptyGlosa.status).toBe('incomplete');
+    expect(emptyGlosa.canApprove).toBe(false);
+    expect(emptyGlosa.instructionsText).not.toMatch(/GLOSA APROBADA|Proceder a pago/i);
+    expect(emptyGlosa.instructionsText).toMatch(/NO AUTORIZAR PAGO/i);
+    expect(emptyGlosa.missingRequired.length).toBeGreaterThanOrEqual(4);
+
+    // Partial verification (missing Liquidación & Partidas) -> still incomplete!
+    const partialGlosa = evaluateGlosaDecision({
+      scenario: { pedimentoNumber: '26 16 3904 6013129' },
+      glosaValueChecks: [
+        { key: 'declaredTdcPedimento', label: 'TDC', hasDeclared: true, isMismatch: false },
+        { key: 'declaredValorAduanaMxn', label: 'Valor Aduana', hasDeclared: true, isMismatch: false },
+        { key: 'declaredTotalLiquidationMxn', label: 'Liquidación', hasDeclared: false, isMismatch: false },
+      ],
+      partidaComparisons: [
+        { seq: 1, line: { sku: 'GL01', qty: 100, fraction: '94037003', igiRatePct: 25 }, isMatch: false, isMismatch: false },
+      ],
+      allChecksStats: { totalMatched: 2, totalMismatched: 0 },
+    });
+    expect(partialGlosa.status).toBe('incomplete');
+    expect(partialGlosa.canApprove).toBe(false);
+    expect(partialGlosa.instructionsText).not.toMatch(/GLOSA APROBADA/i);
+
+    // Full verification with all mandatory fields & partidas matching -> approved!
+    const fullGlosa = evaluateGlosaDecision({
+      scenario: { pedimentoNumber: '26 16 3904 6013129', tdcPedimento: '18.25' },
+      glosaValueChecks: [
+        { key: 'declaredTdcPedimento', label: 'TDC', hasDeclared: true, isMismatch: false },
+        { key: 'declaredValorAduanaMxn', label: 'Valor Aduana', hasDeclared: true, isMismatch: false },
+        { key: 'declaredTotalLiquidationMxn', label: 'Liquidación', hasDeclared: true, isMismatch: false },
+      ],
+      partidaComparisons: [
+        { seq: 1, line: { sku: 'GL01', name: 'Mesa', qty: 100, fraction: '94037003', igiRatePct: 25 }, decPartida: { nom: 'NOM-050' }, isMatch: true, isMismatch: false },
+      ],
+      allChecksStats: { totalMatched: 6, totalMismatched: 0 },
+      expectedLiquidation: 120000,
+    });
+    expect(fullGlosa.status).toBe('approved');
+    expect(fullGlosa.canApprove).toBe(true);
+    expect(fullGlosa.instructionsText).toMatch(/GLOSA APROBADA SIN DISCREPANCIAS/i);
+    expect(fullGlosa.instructionsText).toMatch(/Proceder a pago y despacho/i);
+  });
+
+  test('CAS optimistic concurrency: simultaneous saves on Emb. 1 & Emb. 2 retry and preserve both edits', async () => {
+    const {
+      savePurchaseOrderShipmentsWithCas,
+      nextMonotonicIsoTimestamp,
+    } = await import('@/lib/comercio-exterior/shipment-persistence.mjs');
+    const {
+      extractShipmentsFromPO,
+      embedShipmentsInNotes,
+    } = await import('@/lib/comercio-exterior/operation-ambiente.mjs');
+
+    const initialShipments = [
+      { shipmentId: 'emb-1', shipmentIndex: 1, invoiceNumber: 'INV-1', blNumber: 'BL-OLD-1' },
+      { shipmentId: 'emb-2', shipmentIndex: 2, invoiceNumber: 'INV-2', blNumber: 'BL-OLD-2' },
+    ];
+    let dbState = {
+      id: 'po-cas-1',
+      notes: embedShipmentsInNotes('Nota base', initialShipments),
+      updated_at: '2026-12-10T10:00:00.000Z',
+    };
+    let simulateRaceOnce = true;
+
+    const mockSupabase = {
+      from: () => ({
+        select: () => ({
+          eq: () => ({
+            maybeSingle: async () => ({ data: { ...dbState }, error: null }),
+          }),
+        }),
+        update: (payload) => ({
+          eq: (_col1, _val1) => ({
+            eq: (_col2, expectedUpdatedAt) => ({
+              select: () => ({
+                maybeSingle: async () => {
+                  if (simulateRaceOnce) {
+                    simulateRaceOnce = false;
+                    const tabAShipments = extractShipmentsFromPO({ id: 'po-cas-1', notes: dbState.notes }).map((s) =>
+                      s.shipmentId === 'emb-1' ? { ...s, blNumber: 'BL-TAB-A-WIN' } : s
+                    );
+                    dbState = {
+                      ...dbState,
+                      notes: embedShipmentsInNotes(dbState.notes, tabAShipments),
+                      updated_at: nextMonotonicIsoTimestamp(dbState.updated_at),
+                    };
+                  }
+                  if (expectedUpdatedAt !== dbState.updated_at) {
+                    return { data: null, error: null };
+                  }
+                  dbState = { ...dbState, notes: payload.notes, updated_at: payload.updated_at };
+                  return { data: { id: dbState.id, updated_at: dbState.updated_at }, error: null };
+                },
+              }),
+            }),
+          }),
+        }),
+      }),
+    };
+
+    const tabBResult = await savePurchaseOrderShipmentsWithCas({
+      supabase: mockSupabase,
+      poId: 'po-cas-1',
+      mergeShipments: (liveNotes) => {
+        const list = extractShipmentsFromPO({ id: 'po-cas-1', notes: liveNotes });
+        return list.map((s) => (s.shipmentId === 'emb-2' ? { ...s, blNumber: 'BL-TAB-B-WIN' } : s));
+      },
+    });
+    expect(tabBResult.attempts).toBe(2);
+    const finalShipments = extractShipmentsFromPO({ id: 'po-cas-1', notes: dbState.notes });
+    expect(finalShipments.find((s) => s.shipmentId === 'emb-1')?.blNumber).toBe('BL-TAB-A-WIN');
+    expect(finalShipments.find((s) => s.shipmentId === 'emb-2')?.blNumber).toBe('BL-TAB-B-WIN');
+  });
+
+  test('Foreign Trade document parsing API guards: enforces roles, supplier docTypes and 15 MB upload ceiling', async () => {
+    const {
+      authorizeForeignTradeProfile,
+      validateForeignTradeUpload,
+      MAX_FOREIGN_TRADE_UPLOAD_BYTES,
+    } = await import('@/lib/comercio-exterior/api-auth.mjs');
+
+    expect(authorizeForeignTradeProfile(null).ok).toBe(false);
+    expect(authorizeForeignTradeProfile({ role: 'distributor', is_active: true }, { allowSupplier: true }).status).toBe(403);
+    expect(authorizeForeignTradeProfile({ role: 'supplier', is_active: true }, { allowSupplier: false }).status).toBe(403);
+    expect(authorizeForeignTradeProfile({ role: 'supplier', is_active: true }, { allowSupplier: true })).toEqual({ ok: true, actorRole: 'supplier' });
+    expect(authorizeForeignTradeProfile({ role: 'admin', sub_role: 'super_admin', is_active: true }, { allowSupplier: false })).toEqual({ ok: true, actorRole: 'admin' });
+
+    const fakeFile = (name, size) => ({ name, size, arrayBuffer: async () => new ArrayBuffer(0) });
+    expect(
+      validateForeignTradeUpload({
+        file: fakeFile('huge.pdf', MAX_FOREIGN_TRADE_UPLOAD_BYTES + 1),
+        allowedExtensions: ['.pdf'],
+      }).status
+    ).toBe(413);
+    expect(
+      validateForeignTradeUpload({
+        file: fakeFile('evil.exe', 1024),
+        allowedExtensions: ['.pdf'],
+      }).status
+    ).toBe(415);
+    expect(
+      validateForeignTradeUpload({
+        file: fakeFile('mbl.pdf', 1024),
+        docType: 'bl',
+        actorRole: 'supplier',
+      }).status
+    ).toBe(403);
+    expect(
+      validateForeignTradeUpload({
+        file: fakeFile('invoice.pdf', 1024),
+        docType: 'invoice',
+        actorRole: 'supplier',
+      }).ok
+    ).toBe(true);
+  });
+
+  test('Supplier shipment endpoint guard: same supplier account can save an invoice (200) and is rejected (403) trying to modify payment/pedimento status', async () => {
+    const {
+      executeSupplierShipmentMutation,
+    } = await import('@/lib/comercio-exterior/supplier-shipment-guard.mjs');
+    const {
+      extractShipmentsFromPO,
+      embedShipmentsInNotes,
+    } = await import('@/lib/comercio-exterior/operation-ambiente.mjs');
+
+    const poStore = new Map();
+    const seededShipments = [
+      {
+        shipmentId: 'emb-1',
+        shipmentIndex: 1,
+        shipmentLabel: 'Emb. 1',
+        operationNumber: 'Op51',
+        customsBrokerRef: 'MZ26-9883-00',
+        blNumber: 'ONEYNBG999999',
+        oceanFreightPureUsd: '5300',
+        invoiceNumber: '',
+        clearanceByScope: {
+          ALL: {
+            pedimentoPaid: false,
+            fundsSent: false,
+            revalidated: true,
+          },
+        },
+        containers: [
+          { id: 'c1', containerNumber: 'ONEU4822727', dispatchCode: '-00', packages: 500 },
+        ],
+      },
+    ];
+    poStore.set('po-sup-1', {
+      id: 'po-sup-1',
+      supplier_id: 'sup-1',
+      po_number: 'PO-20260921-89',
+      notes: embedShipmentsInNotes('Nota interna de compras', seededShipments),
+      updated_at: '2026-12-10T12:00:00.000Z',
+    });
+    poStore.set('po-other-2', {
+      id: 'po-other-2',
+      supplier_id: 'sup-2',
+      po_number: 'PO-20260921-99',
+      notes: '',
+      updated_at: '2026-12-10T12:00:00.000Z',
+    });
+
+    const mockAdminSupabase = {
+      from: (table) => {
+        if (table !== 'purchase_orders') throw new Error('Unexpected table: ' + table);
+        return {
+          select: () => ({
+            eq: (_col, id) => ({
+              maybeSingle: async () => ({
+                data: poStore.has(id) ? { ...poStore.get(id) } : null,
+                error: null,
+              }),
+            }),
+            in: (_col, ids) =>
+              Promise.resolve({
+                data: ids.filter((id) => poStore.has(id)).map((id) => ({ ...poStore.get(id) })),
+                error: null,
+              }),
+          }),
+          update: (payload) => ({
+            eq: (_col1, id) => ({
+              eq: (_col2, expectedUpdatedAt) => ({
+                select: () => ({
+                  maybeSingle: async () => {
+                    const row = poStore.get(id);
+                    if (!row || row.updated_at !== expectedUpdatedAt) {
+                      return { data: null, error: null };
+                    }
+                    const next = { ...row, notes: payload.notes, updated_at: payload.updated_at };
+                    poStore.set(id, next);
+                    return { data: { id: next.id, updated_at: next.updated_at }, error: null };
+                  },
+                }),
+              }),
+            }),
+          }),
+        };
+      },
+    };
+
+    const supplierActor = { role: 'supplier', userId: 'user-sup-1', supplierId: 'sup-1' };
+
+    // A) ALLOWED: Same supplier saves Commercial Invoice, PO confirmation & container details -> 200 OK
+    const saveInvoiceRes = await executeSupplierShipmentMutation({
+      actor: supplierActor,
+      adminSupabase: mockAdminSupabase,
+      rawBody: {
+        action: 'upsert',
+        poId: 'po-sup-1',
+        shipment: {
+          shipmentId: 'emb-1',
+          stage: 'docs_uploaded',
+          supplierAccepted: true,
+          invoiceNumber: 'CI-2026-888',
+          invoiceDate: '2026-12-10',
+          finalInvoiceTotalUsd: '25400.00',
+          containers: [
+            { id: 'c1', containerNumber: 'ONEU4822727', sealNumber: 'SL-99', packages: 500 },
+          ],
+        },
+      },
+    });
+    expect(saveInvoiceRes.ok).toBe(true);
+    expect(saveInvoiceRes.status).toBe(200);
+
+    // Verify invoice saved AND all admin/payment fields & plain PO notes remained untouched!
+    const persistedAfterSave = poStore.get('po-sup-1');
+    expect(persistedAfterSave.notes).toContain('Nota interna de compras');
+    const savedSh = extractShipmentsFromPO(persistedAfterSave)[0];
+    expect(savedSh.invoiceNumber).toBe('CI-2026-888');
+    expect(savedSh.supplierAccepted).toBe(true);
+    expect(savedSh.operationNumber).toBe('Op51');
+    expect(savedSh.blNumber).toBe('ONEYNBG999999');
+    expect(savedSh.clearanceByScope.ALL.pedimentoPaid).toBe(false);
+    expect(savedSh.containers[0].dispatchCode).toBe('-00'); // Admin dispatchCode preserved!
+
+    // B) REJECTED (403): Exact same supplier tries to change payment status (clearanceByScope.pedimentoPaid = true)
+    const tamperPaymentRes = await executeSupplierShipmentMutation({
+      actor: supplierActor,
+      adminSupabase: mockAdminSupabase,
+      rawBody: {
+        action: 'upsert',
+        poId: 'po-sup-1',
+        shipment: {
+          shipmentId: 'emb-1',
+          invoiceNumber: 'CI-2026-888',
+          clearanceByScope: { ALL: { pedimentoPaid: true, fundsSent: true } },
+        },
+      },
+    });
+    expect(tamperPaymentRes.ok).toBe(false);
+    expect(tamperPaymentRes.status).toBe(403);
+    expect(tamperPaymentRes.code).toBe('FORBIDDEN_ADMIN_FIELDS');
+    expect(tamperPaymentRes.forbiddenFields).toContain('clearanceByScope');
+
+    // Confirm DB payment status was NOT changed
+    const afterTamperSh = extractShipmentsFromPO(poStore.get('po-sup-1'))[0];
+    expect(afterTamperSh.clearanceByScope.ALL.pedimentoPaid).toBe(false);
+    expect(afterTamperSh.clearanceByScope.ALL.fundsSent).toBe(false);
+
+    // C) REJECTED (403): Same supplier tries to inject raw notes, admin stage, dispatchCode, or edit another supplier's PO
+    const tamperRawNotes = await executeSupplierShipmentMutation({
+      actor: supplierActor,
+      adminSupabase: mockAdminSupabase,
+      rawBody: { action: 'upsert', poId: 'po-sup-1', notes: 'hacked', shipment: { shipmentId: 'emb-1' } },
+    });
+    expect(tamperRawNotes.status).toBe(403);
+
+    const tamperStage = await executeSupplierShipmentMutation({
+      actor: supplierActor,
+      adminSupabase: mockAdminSupabase,
+      rawBody: { action: 'upsert', poId: 'po-sup-1', shipment: { shipmentId: 'emb-1', stage: 'dispatched' } },
+    });
+    expect(tamperStage.status).toBe(403);
+
+    const tamperForeignPo = await executeSupplierShipmentMutation({
+      actor: supplierActor,
+      adminSupabase: mockAdminSupabase,
+      rawBody: { action: 'upsert', poId: 'po-other-2', shipment: { shipmentId: 'emb-1', invoiceNumber: 'X' } },
+    });
+    expect(tamperForeignPo.status).toBe(403);
+    expect(tamperForeignPo.code).toBe('PO_OWNERSHIP_MISMATCH');
+
+    // D) REJECTED (403): Same supplier tries to delete a shipment tab that already has admin data (Op51)
+    const poWithTwoTabs = poStore.get('po-sup-1');
+    const twoTabs = [
+      ...extractShipmentsFromPO(poWithTwoTabs),
+      { shipmentId: 'emb-2', shipmentIndex: 2, invoiceNumber: 'DRAFT-2' },
+    ];
+    poStore.set('po-sup-1', {
+      ...poWithTwoTabs,
+      notes: embedShipmentsInNotes(poWithTwoTabs.notes, twoTabs),
+    });
+    const deleteAdminTabRes = await executeSupplierShipmentMutation({
+      actor: supplierActor,
+      adminSupabase: mockAdminSupabase,
+      rawBody: { action: 'delete_tab', poId: 'po-sup-1', shipmentId: 'emb-1' },
+    });
+    expect(deleteAdminTabRes.ok).toBe(false);
+    expect(deleteAdminTabRes.status).toBe(403);
+    expect(deleteAdminTabRes.code).toBe('SHIPMENT_LOCKED_BY_ADMIN');
+  });
+
+  test('Assigned container lock: with 2 containers assigned to dispatches (-00, -01), supplier can save invoice (200) but omitting or renaming an assigned container is rejected (403)', async () => {
+    const {
+      executeSupplierShipmentMutation,
+    } = await import('@/lib/comercio-exterior/supplier-shipment-guard.mjs');
+    const {
+      extractShipmentsFromPO,
+      embedShipmentsInNotes,
+    } = await import('@/lib/comercio-exterior/operation-ambiente.mjs');
+
+    let poRow = {
+      id: 'po-assigned-1',
+      supplier_id: 'sup-1',
+      po_number: 'PO-20261001-12',
+      notes: embedShipmentsInNotes('OC con 2 despachos asignados', [
+        {
+          shipmentId: 'emb-1',
+          shipmentIndex: 1,
+          shipmentLabel: 'Emb. 1',
+          operationNumber: 'Op52',
+          invoiceNumber: '',
+          containers: [
+            { id: 'c1', containerNumber: 'ONEU4822727', dispatchCode: '-00', packages: 600, sealNumber: 'S1' },
+            { id: 'c2', containerNumber: 'TCNU6894371', dispatchCode: '-01', packages: 550, sealNumber: 'S2' },
+          ],
+        },
+      ]),
+      updated_at: '2026-12-10T14:00:00.000Z',
+    };
+
+    const mockAdminSupabase = {
+      from: () => ({
+        select: () => ({
+          eq: (_col, id) => ({
+            maybeSingle: async () => ({
+              data: id === poRow.id ? { ...poRow } : null,
+              error: null,
+            }),
+          }),
+        }),
+        update: (payload) => ({
+          eq: (_col1, id) => ({
+            eq: (_col2, expectedUpdatedAt) => ({
+              select: () => ({
+                maybeSingle: async () => {
+                  if (id !== poRow.id || poRow.updated_at !== expectedUpdatedAt) {
+                    return { data: null, error: null };
+                  }
+                  poRow = { ...poRow, notes: payload.notes, updated_at: payload.updated_at };
+                  return { data: { id: poRow.id, updated_at: poRow.updated_at }, error: null };
+                },
+              }),
+            }),
+          }),
+        }),
+      }),
+    };
+
+    const supplierActor = { role: 'supplier', userId: 'u-sup-1', supplierId: 'sup-1' };
+
+    // 1. ALLOWED (200): Supplier saves Commercial Invoice while both assigned containers stay untouched
+    const invoiceSave = await executeSupplierShipmentMutation({
+      actor: supplierActor,
+      adminSupabase: mockAdminSupabase,
+      rawBody: {
+        action: 'upsert',
+        poId: 'po-assigned-1',
+        shipment: {
+          shipmentId: 'emb-1',
+          stage: 'docs_uploaded',
+          invoiceNumber: 'CI-2026-901',
+          invoiceDate: '2026-12-10',
+          finalInvoiceTotalUsd: '41250.00',
+        },
+      },
+    });
+    expect(invoiceSave.ok).toBe(true);
+    expect(invoiceSave.status).toBe(200);
+    const shAfterInv = extractShipmentsFromPO(poRow)[0];
+    expect(shAfterInv.invoiceNumber).toBe('CI-2026-901');
+    expect(shAfterInv.containers.map((c) => `${c.containerNumber}:${c.dispatchCode}`)).toEqual([
+      'ONEU4822727:-00',
+      'TCNU6894371:-01',
+    ]);
+
+    // 2. REJECTED (403): Packing list update OMITS assigned container TCNU6894371
+    const omitRes = await executeSupplierShipmentMutation({
+      actor: supplierActor,
+      adminSupabase: mockAdminSupabase,
+      rawBody: {
+        action: 'upsert',
+        poId: 'po-assigned-1',
+        shipment: {
+          shipmentId: 'emb-1',
+          containers: [
+            { id: 'c1', containerNumber: 'ONEU4822727', packages: 600, sealNumber: 'S1' },
+          ],
+        },
+      },
+    });
+    expect(omitRes.ok).toBe(false);
+    expect(omitRes.status).toBe(403);
+    expect(omitRes.code).toBe('ASSIGNED_CONTAINER_LOCKED');
+    expect(omitRes.lockedContainers).toEqual(['TCNU6894371']);
+    expect(extractShipmentsFromPO(poRow)[0].containers.map((c) => `${c.containerNumber}:${c.dispatchCode}`)).toEqual([
+      'ONEU4822727:-00',
+      'TCNU6894371:-01',
+    ]);
+
+    // 3. REJECTED (403): Packing list update RENAMES assigned container TCNU6894371 -> TCNU9999999
+    const renameRes = await executeSupplierShipmentMutation({
+      actor: supplierActor,
+      adminSupabase: mockAdminSupabase,
+      rawBody: {
+        action: 'upsert',
+        poId: 'po-assigned-1',
+        shipment: {
+          shipmentId: 'emb-1',
+          containers: [
+            { id: 'c1', containerNumber: 'ONEU4822727', packages: 600, sealNumber: 'S1' },
+            { id: 'c2', containerNumber: 'TCNU9999999', packages: 550, sealNumber: 'S2' },
+          ],
+        },
+      },
+    });
+    expect(renameRes.ok).toBe(false);
+    expect(renameRes.status).toBe(403);
+    expect(renameRes.code).toBe('ASSIGNED_CONTAINER_LOCKED');
+    expect(renameRes.lockedContainers).toEqual(['TCNU6894371']);
+    expect(extractShipmentsFromPO(poRow)[0].containers.map((c) => `${c.containerNumber}:${c.dispatchCode}`)).toEqual([
+      'ONEU4822727:-00',
+      'TCNU6894371:-01',
+    ]);
+
+    // 4. ALLOWED (200): Packing list keeps BOTH assigned container numbers and updates sealNumber
+    const validPackingUpdate = await executeSupplierShipmentMutation({
+      actor: supplierActor,
+      adminSupabase: mockAdminSupabase,
+      rawBody: {
+        action: 'upsert',
+        poId: 'po-assigned-1',
+        shipment: {
+          shipmentId: 'emb-1',
+          containers: [
+            { id: 'c1', containerNumber: 'ONEU4822727', packages: 600, sealNumber: 'S1-NEW' },
+            { id: 'c2', containerNumber: 'TCNU6894371', packages: 550, sealNumber: 'S2-NEW' },
+          ],
+        },
+      },
+    });
+    expect(validPackingUpdate.ok).toBe(true);
+    expect(validPackingUpdate.status).toBe(200);
+    const shAfterSeal = extractShipmentsFromPO(poRow)[0];
+    expect(shAfterSeal.containers.map((c) => `${c.containerNumber}:${c.dispatchCode}:${c.sealNumber}`)).toEqual([
+      'ONEU4822727:-00:S1-NEW',
+      'TCNU6894371:-01:S2-NEW',
+    ]);
+  });
 });

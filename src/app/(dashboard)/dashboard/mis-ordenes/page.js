@@ -29,6 +29,7 @@ import {
   ChevronUp,
 } from 'lucide-react';
 import { formatDateOnly } from '@/utils/formatters';
+import { pickSupplierEditableShipmentPayload } from '@/lib/comercio-exterior/supplier-shipment-guard.mjs';
 import {
   extractAmbienteFromPO,
   extractShipmentsFromPO,
@@ -308,19 +309,37 @@ export default function SupplierOrdersPage() {
     setAutoFillBanner('');
 
     try {
-      const updatedNotes = embedShipmentsInNotes(selectedPO.notes || '', nextList);
-      const { error } = await supabase
-        .from('purchase_orders')
-        .update({ notes: updatedNotes, updated_at: new Date().toISOString() })
-        .eq('id', selectedPO.id);
-      if (!error) {
-        setPurchaseOrders((prev) =>
-          prev.map((p) => (p.id === selectedPO.id ? { ...p, notes: updatedNotes } : p))
-        );
-        showToast(`${label} removed and saved.`);
+      const res = await fetch('/api/comercio-exterior/supplier-shipment', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'delete_tab',
+          poId: selectedPO.id,
+          shipmentId: shId,
+        }),
+      });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(json?.error || 'Could not remove shipment tab');
       }
+      latestAmbienteRef.current = json.activeShipment;
+      latestShipmentsRef.current = json.shipments;
+      setShipmentsList(json.shipments);
+      setSelectedShipmentId(json.activeShipment.shipmentId);
+      setAmbiente(json.activeShipment);
+      setPurchaseOrders((prev) =>
+        prev.map((p) =>
+          p.id === selectedPO.id
+            ? { ...p, notes: json.updatedNotes, updated_at: json.updatedAt }
+            : p
+        )
+      );
+      showToast(`${label} removed and saved.`);
     } catch (err) {
-      showToast('Removed locally; error saving: ' + (err?.message || 'Error'));
+      // Reload clean state if server rejected removal (e.g. tab already has customs/payment data)
+      setShipmentsList(shipmentsList);
+      setAmbiente(ambiente);
+      showToast('Error removing shipment: ' + (err?.message || 'Error'));
     }
   };
 
@@ -480,39 +499,33 @@ export default function SupplierOrdersPage() {
         shippedQtyByItemId: syncedShippedMap,
         invoicePlaceOfIssue: ambiente.invoicePlaceOfIssue || supplierRecord?.address || '',
       };
-      // Always read LIVE purchase_orders.notes from Supabase first so a stale Manufacturer tab
-      // can NEVER overwrite Admin/Foreign-Trade data (Op#, Ref AA, BL, Freight, Clearance Dates, or split tabs)!
-      const { data: livePoRow } = await supabase
-        .from('purchase_orders')
-        .select('notes')
-        .eq('id', selectedPO.id)
-        .maybeSingle();
-      const liveNotes = livePoRow?.notes ?? selectedPO.notes ?? '';
-      const liveDbShipments = extractShipmentsFromPO(
-        { ...selectedPO, notes: liveNotes },
-        supplierRecord
-      );
-      const mergedRes = mergeSupplierEditIntoDbShipments({
-        dbShipments: liveDbShipments,
-        supplierShipment: updatedAmb,
+      // Server-enforced whitelist + CAS merge via authenticated API (no direct supplier UPDATE on purchase_orders)
+      const res = await fetch('/api/comercio-exterior/supplier-shipment', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'upsert',
+          poId: selectedPO.id,
+          shipment: pickSupplierEditableShipmentPayload(updatedAmb),
+        }),
       });
-      const updatedNotes = embedShipmentsInNotes(liveNotes, mergedRes.shipments);
-
-      const { error } = await supabase
-        .from('purchase_orders')
-        .update({
-          notes: updatedNotes,
-          updated_at: new Date().toISOString(),
-        })
-        .eq('id', selectedPO.id);
-      if (error) throw error;
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok || !json?.ok) {
+        throw new Error(json?.error || 'Error saving shipment data');
+      }
+      const mergedRes = { activeShipment: json.activeShipment, shipments: json.shipments };
+      const updatedNotes = json.updatedNotes;
 
       latestAmbienteRef.current = mergedRes.activeShipment;
-      latestShipmentsRef.current = mergedRes.shipments;
+      latestShipmentsRef.current = json.shipments;
       setAmbiente(mergedRes.activeShipment);
-      setShipmentsList(mergedRes.shipments);
+      setShipmentsList(json.shipments);
       setPurchaseOrders((prev) =>
-        prev.map((p) => (p.id === selectedPO.id ? { ...p, notes: updatedNotes } : p))
+        prev.map((p) =>
+          p.id === selectedPO.id
+            ? { ...p, notes: updatedNotes, updated_at: json.updatedAt }
+            : p
+        )
       );
       showToast(
         `Saved Shipment #${mergedRes.activeShipment.shipmentIndex || 1}! Commercial Invoice, Packing List & Containers synced safely with Foreign Trade.`
@@ -654,39 +667,32 @@ export default function SupplierOrdersPage() {
       stage: nextStage,
       invoicePlaceOfIssue: nextAmb.invoicePlaceOfIssue || supplierRecord?.address || '',
     };
-    // Always fetch LIVE notes from Supabase first and merge ONLY Manufacturer fields so Admin data is NEVER wiped!
-    const { data: livePoRow } = await supabase
-      .from('purchase_orders')
-      .select('notes')
-      .eq('id', selectedPO.id)
-      .maybeSingle();
-    const liveNotes = livePoRow?.notes ?? selectedPO.notes ?? '';
-    const liveDbShipments = extractShipmentsFromPO(
-      { ...selectedPO, notes: liveNotes },
-      supplierRecord
-    );
-    const mergedRes = mergeSupplierEditIntoDbShipments({
-      dbShipments: liveDbShipments,
-      supplierShipment: finalAmb,
+    // Server-enforced whitelist + CAS merge via authenticated API (no direct supplier UPDATE on purchase_orders)
+    const res = await fetch('/api/comercio-exterior/supplier-shipment', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        action: 'upsert',
+        poId: selectedPO.id,
+        shipment: pickSupplierEditableShipmentPayload(finalAmb),
+      }),
     });
-    const updatedNotes = embedShipmentsInNotes(liveNotes, mergedRes.shipments);
-    // Update refs synchronously so subsequent files in a Bulk Upload ALWAYS merge on top of this update!
-    latestAmbienteRef.current = mergedRes.activeShipment;
-    latestShipmentsRef.current = mergedRes.shipments;
-    const { error } = await supabase
-      .from('purchase_orders')
-      .update({
-        notes: updatedNotes,
-        updated_at: new Date().toISOString(),
-      })
-      .eq('id', selectedPO.id);
-    if (!error) {
-      setAmbiente(mergedRes.activeShipment);
-      setShipmentsList(mergedRes.shipments);
-      setPurchaseOrders((prev) =>
-        prev.map((p) => (p.id === selectedPO.id ? { ...p, notes: updatedNotes } : p))
-      );
+    const json = await res.json().catch(() => ({}));
+    if (!res.ok || !json?.ok) {
+      throw new Error(json?.error || 'Error saving document metadata');
     }
+    // Update refs synchronously so subsequent files in a Bulk Upload ALWAYS merge on top of this update!
+    latestAmbienteRef.current = json.activeShipment;
+    latestShipmentsRef.current = json.shipments;
+    setAmbiente(json.activeShipment);
+    setShipmentsList(json.shipments);
+    setPurchaseOrders((prev) =>
+      prev.map((p) =>
+        p.id === selectedPO.id
+          ? { ...p, notes: json.updatedNotes, updated_at: json.updatedAt }
+          : p
+      )
+    );
   };
 
   const runSmartParseAndAutoSave = async (fileObj, slotType) => {

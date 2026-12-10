@@ -676,3 +676,216 @@ export function parseProformaText(rawText = '') {
 
   return extracted;
 }
+
+const DEFAULT_FMT_MXN = (val, decimals = 0) =>
+  `$${Number(val || 0).toLocaleString('es-MX', {
+    minimumFractionDigits: decimals,
+    maximumFractionDigits: decimals,
+  })} MXN`;
+
+/**
+ * Single source of truth for the Pedimento Glosa verdict (UI banner + copyable broker instructions).
+ * Guarantees that "GLOSA APROBADA / Proceder a pago y despacho" can NEVER be emitted with
+ * zero checks matched or with mandatory fiscal/partida fields still unverified.
+ */
+export function evaluateGlosaDecision({
+  scenario = {},
+  glosaValueChecks = [],
+  glosaDocChecks = { transport: [], commercial: [], importer: null },
+  partidaComparisons = [],
+  partidaCountMismatch = null,
+  fractionPendingSkus = [],
+  igiPendingSkus = [],
+  mveCrossAudit = null,
+  allChecksStats = { totalMatched: 0, totalMismatched: 0 },
+  expectedLiquidation = 0,
+  expectedWeight = 0,
+  declaredWeight = 0,
+  expectedPkgs = 0,
+  declaredPkgs = 0,
+  fmtMxn = DEFAULT_FMT_MXN,
+} = {}) {
+  const errors = [];
+
+  for (const check of glosaValueChecks || []) {
+    if (check.isMismatch) {
+      const fmt = typeof check.format === 'function' ? check.format : (v) => String(v ?? '');
+      errors.push(
+        `• Corregir ${check.label}: la proforma declara ${fmt(check.declaredNum)} y el valor esperado es ${fmt(check.expected)} (diferencia: ${check.diff > 0 ? '+' : ''}${fmt(check.diff)}).`
+      );
+    }
+  }
+
+  const docChecksAll = [
+    ...(glosaDocChecks?.transport || []),
+    ...(glosaDocChecks?.commercial || []),
+  ];
+  for (const check of docChecksAll) {
+    if (check.isMismatch) {
+      if (check.isCriticalAddress) {
+        errors.push(
+          `• [CRÍTICO · Art. 151 VI y 184-A Ley Aduanera] Corregir ${check.label} (${check.diffText}): la proforma declara "${check.dec}" y según factura/directorio oficial los factores son "${check.exp}".`
+        );
+      } else {
+        errors.push(
+          `• Corregir ${check.label}: la proforma declara "${check.dec}" y según soporte documental debe ser "${check.exp}".`
+        );
+      }
+    }
+  }
+
+  if (glosaDocChecks?.importer?.isMismatch) {
+    errors.push(
+      `• [CRÍTICO] Corregir Datos Fiscales del Importador en encabezado (${glosaDocChecks.importer.diffText}): debe ser ${glosaDocChecks.importer.expectedName || 'Razón Social del Importador'}, RFC ${glosaDocChecks.importer.expectedRfc || '—'}, ${glosaDocChecks.importer.expectedAddress || '—'}.`
+    );
+  }
+
+  if (partidaCountMismatch) {
+    errors.push(
+      `• Discrepancia en total de partidas: el cotizador tiene ${partidaCountMismatch.activeCount} SKU(s) (${partidaCountMismatch.activeTotalQty.toLocaleString('es-MX')} PZA) y la proforma declara ${partidaCountMismatch.decCount} partida(s) (${partidaCountMismatch.declaredTotalQty.toLocaleString('es-MX')} PZA).`
+    );
+  }
+
+  for (const pc of partidaComparisons || []) {
+    if (pc.isMismatch && pc.decPartida) {
+      const diffs = [];
+      if (pc.fracMatch === false) {
+        diffs.push(`Fracción dice ${pc.cleanDecFrac} y debe ser ${pc.cleanExpFrac}`);
+      }
+      if (pc.qtyMatch === false) {
+        diffs.push(`Cantidad dice ${pc.decPartida.qty} PZA y debe ser ${pc.line.qty} PZA`);
+      }
+      if (pc.igiMatch === false) {
+        diffs.push(`Tasa IGI dice ${pc.decPartida.igiRate}% y debe ser ${pc.line.igiRatePct}%`);
+      }
+      if (pc.hasCcError) {
+        diffs.push(`Trae Cuota Compensatoria indebida por ${fmtMxn(pc.decPartida.ccMxn, 0)}`);
+      }
+      errors.push(
+        `• Corregir Partida #${pc.seq} (${pc.line.sku} · ${pc.line.name}): ${diffs.join(' | ')}.`
+      );
+    }
+  }
+
+  if (fractionPendingSkus?.length > 0) {
+    errors.push(
+      `• Falta capturar Fracción Arancelaria en catálogo para SKU(s): ${fractionPendingSkus.join(', ')}.`
+    );
+  }
+  if (igiPendingSkus?.length > 0) {
+    errors.push(
+      `• Falta capturar tasa de IGI (%) en catálogo para SKU(s): ${igiPendingSkus.join(', ')}.`
+    );
+  }
+
+  if (mveCrossAudit?.mismatches?.length > 0) {
+    for (const mc of mveCrossAudit.mismatches) {
+      if (mc.id === 'mve_valor_aduana') {
+        errors.push(
+          `• [CRÍTICO · MVE Formato E2 · RGCE 1.5.1] ${mc.label}: MVE calcula ${mc.expected} vs. Proforma declara ${mc.declared}. ${mc.note}.`
+        );
+      }
+    }
+  }
+
+  if (scenario?.glosaCustomNotes && String(scenario.glosaCustomNotes).trim()) {
+    errors.push(`• Observación adicional: ${String(scenario.glosaCustomNotes).trim()}`);
+  }
+
+  // Mandatory checks that MUST be captured & verified on the proforma before green-lighting payment
+  const missingRequired = [];
+  const valueByKey = new Map((glosaValueChecks || []).map((c) => [c.key, c]));
+  const requiredValues = [
+    { key: 'declaredTdcPedimento', label: 'Tipo de Cambio del Pedimento' },
+    { key: 'declaredValorAduanaMxn', label: 'Valor en Aduana (MXN)' },
+    { key: 'declaredTotalLiquidationMxn', label: 'Total Efectivo Liquidación (MXN)' },
+  ];
+  for (const req of requiredValues) {
+    const check = valueByKey.get(req.key);
+    if (!check || !check.hasDeclared) {
+      missingRequired.push(req.label);
+    }
+  }
+
+  const activePartidas = partidaComparisons || [];
+  const verifiedPartidasCount = activePartidas.filter((pc) => pc.isMatch).length;
+  if (activePartidas.length > 0) {
+    if (verifiedPartidasCount === 0) {
+      missingRequired.push('Partidas del Pedimento (Página 2)');
+    } else if (verifiedPartidasCount < activePartidas.length && !partidaCountMismatch) {
+      missingRequired.push(
+        `Partidas sin cotejar (${activePartidas.length - verifiedPartidasCount} de ${activePartidas.length})`
+      );
+    }
+  } else {
+    missingRequired.push('Al menos 1 SKU / partida activa en el cotizador');
+  }
+
+  const totalMatched = Number(allChecksStats?.totalMatched || 0);
+  const totalMismatched = Number(allChecksStats?.totalMismatched || 0);
+  const pedimentoRef = scenario?.pedimentoNumber || scenario?.title || 'el pedimento';
+
+  if (errors.length > 0) {
+    const issueCount = Math.max(errors.length, totalMismatched);
+    return {
+      status: 'rejected',
+      canApprove: false,
+      hasAnyIssue: true,
+      errors,
+      missingRequired,
+      bannerMessage: `Se detectaron ${issueCount} discrepancia(s) u omisión(es) contra la proforma (${totalMatched} puntos sí coinciden).`,
+      instructionsText: [
+        `⚠ GLOSA CON OBSERVACIONES (${errors.length} corrección(es) solicitada(s) para ${pedimentoRef}):`,
+        ...errors,
+        `→ Solicito corregir los puntos anteriores y enviar proforma actualizada antes de pago.`,
+      ].join('\n'),
+    };
+  }
+
+  if (totalMatched === 0 || missingRequired.length > 0) {
+    const pendingList =
+      missingRequired.length > 0
+        ? missingRequired
+        : ['Cargar proforma PDF o capturar los valores declarados del pedimento'];
+    return {
+      status: 'incomplete',
+      canApprove: false,
+      hasAnyIssue: false,
+      errors: [],
+      missingRequired: pendingList,
+      bannerMessage:
+        totalMatched === 0
+          ? 'Sube la proforma PDF o llena las columnas para ejecutar el cotejo automático (aún no aprobado).'
+          : `Cotejo parcial (${totalMatched} punto(s) coinciden). Faltan campos obligatorios antes de dar visto bueno: ${pendingList.join(', ')}.`,
+      instructionsText: [
+        `⏳ GLOSA PENDIENTE / INCOMPLETA (${totalMatched} punto(s) cotejados para ${pedimentoRef} — NO AUTORIZAR PAGO TODAVÍA):`,
+        ...pendingList.map((item) => `• Falta verificar contra proforma: ${item}.`),
+        `→ Sube la proforma PDF completa o captura los campos obligatorios pendientes para poder emitir el visto bueno de glosa.`,
+      ].join('\n'),
+    };
+  }
+
+  const activeSummary = activePartidas
+    .map(
+      (pc) =>
+        `Partida #${pc.seq} ${pc.line.sku} (${pc.line.qty} PZA · Fracción ${pc.line.fraction || '—'} · IGI ${pc.line.igiRatePct}%${pc.decPartida?.nom ? ` · ${pc.decPartida.nom}` : ''})`
+    )
+    .join(' | ');
+
+  return {
+    status: 'approved',
+    canApprove: true,
+    hasAnyIssue: false,
+    errors: [],
+    missingRequired: [],
+    bannerMessage: `Glosa Verificada: ${totalMatched} puntos cotejados coinciden al 100% entre tus documentos y la proforma.`,
+    instructionsText: [
+      `✓ GLOSA APROBADA SIN DISCREPANCIAS (${totalMatched} puntos cotejados contra proforma ${scenario?.pedimentoNumber || scenario?.title || ''}):`,
+      `• Valores, Tipo de Cambio (${scenario?.tdcPedimento || '—'}), Liquidación (${fmtMxn(expectedLiquidation, 0)}), BL (${scenario?.blNumber || scenario?.declaredBlNumber || '—'}), Contenedores (${scenario?.containers || scenario?.declaredContainers || '—'}), Peso Bruto (${(expectedWeight || declaredWeight).toLocaleString('es-MX')} kg), Bultos (${expectedPkgs || declaredPkgs}), Factura (${scenario?.invoiceNumber || scenario?.declaredInvoiceNumber || '—'}), COVE (${scenario?.coveNumber || scenario?.declaredCoveNumber || '—'}) y Domicilio Fiscal del Proveedor por factores verificados.`,
+      activeSummary ? `• Partidas verificadas: ${activeSummary}.` : '',
+      `→ Visto bueno de Glosa. Proceder a pago y despacho.`,
+    ]
+      .filter(Boolean)
+      .join('\n'),
+  };
+}

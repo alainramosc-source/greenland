@@ -1,7 +1,14 @@
 import { NextResponse } from 'next/server';
 import zlib from 'zlib';
 import { GoogleGenerativeAI } from '@google/generative-ai';
+import { createClient } from '@/utils/supabase/server';
 import { parseProformaText } from '@/lib/comercio-exterior/glosa.mjs';
+import {
+  authorizeForeignTradeProfile,
+  validateForeignTradeUpload,
+  MAX_FOREIGN_TRADE_UPLOAD_BYTES,
+  MAX_PROFORMA_TEXT_CHARS,
+} from '@/lib/comercio-exterior/api-auth.mjs';
 
 const GEMINI_MODELS = [
   'gemini-2.5-flash',
@@ -208,20 +215,66 @@ export function extractDecompressedTextFromPdf(buffer) {
 
 export async function POST(request) {
   try {
+    // 1. Authenticate session and enforce Foreign Trade Admin role BEFORE reading formData/files
+    const supabase = await createClient();
+    const {
+      data: { user },
+    } = await supabase.auth.getUser();
+    if (!user) {
+      return NextResponse.json({ error: 'No autenticado.' }, { status: 401 });
+    }
+
+    const { data: profile } = await supabase
+      .from('profiles')
+      .select('role, sub_role, is_active')
+      .eq('id', user.id)
+      .single();
+    const authz = authorizeForeignTradeProfile(profile, { allowSupplier: false });
+    if (!authz.ok) {
+      return NextResponse.json({ error: authz.error }, { status: authz.status });
+    }
+
+    const contentLength = Number(request.headers.get('content-length') || 0);
+    if (contentLength > MAX_FOREIGN_TRADE_UPLOAD_BYTES + 512 * 1024) {
+      return NextResponse.json(
+        { error: 'La carga supera el límite máximo permitido de 15 MB.' },
+        { status: 413 }
+      );
+    }
+
     const formData = await request.formData();
     const file = formData.get('file');
     const rawText = formData.get('text');
 
     if (rawText && String(rawText).trim()) {
-      const parsed = parseProformaText(String(rawText));
+      const textStr = String(rawText);
+      if (textStr.length > MAX_PROFORMA_TEXT_CHARS) {
+        return NextResponse.json(
+          { error: 'El texto pegado excede el tamaño máximo permitido.' },
+          { status: 413 }
+        );
+      }
+      const parsed = parseProformaText(textStr);
       return NextResponse.json({ fields: parsed, source: 'text' });
     }
 
-    if (!file) {
-      return NextResponse.json({ error: 'No se recibió archivo PDF ni texto' }, { status: 400 });
+    const fileCheck = validateForeignTradeUpload({
+      file,
+      maxBytes: MAX_FOREIGN_TRADE_UPLOAD_BYTES,
+      allowedExtensions: ['.pdf'],
+      actorRole: authz.actorRole,
+    });
+    if (!fileCheck.ok) {
+      return NextResponse.json({ error: fileCheck.error }, { status: fileCheck.status });
     }
 
     const arrayBuffer = await file.arrayBuffer();
+    if (arrayBuffer.byteLength > MAX_FOREIGN_TRADE_UPLOAD_BYTES) {
+      return NextResponse.json(
+        { error: 'El archivo PDF supera el límite máximo permitido de 15 MB.' },
+        { status: 413 }
+      );
+    }
     const buffer = Buffer.from(arrayBuffer);
 
     // 1. Decompress PDF streams and decode glyph tables deterministically

@@ -2,6 +2,13 @@ import { NextResponse } from 'next/server';
 import zlib from 'zlib';
 import * as XLSX from 'xlsx';
 import { GoogleGenerativeAI } from '@google/generative-ai';
+import { createClient } from '@/utils/supabase/server';
+import {
+  authorizeForeignTradeProfile,
+  validateForeignTradeUpload,
+  MAX_FOREIGN_TRADE_UPLOAD_BYTES,
+  MAX_JSON_META_CHARS,
+} from '@/lib/comercio-exterior/api-auth.mjs';
 
 export const runtime = 'nodejs';
 
@@ -539,14 +546,57 @@ function parseExcelWorkbookBuffer(buffer, loadingPorts = [], poSkus = []) {
 
 export async function POST(request) {
   try {
+    // 1. Authenticate session and authorize active Foreign Trade Admin OR Supplier BEFORE reading payload
+    const supabase = await createClient();
+    const {
+      data: { user },
+    } = await supabase.auth.getUser();
+    if (!user) {
+      return NextResponse.json({ error: 'No autenticado.' }, { status: 401 });
+    }
+
+    const { data: profile } = await supabase
+      .from('profiles')
+      .select('role, sub_role, is_active')
+      .eq('id', user.id)
+      .single();
+    const authz = authorizeForeignTradeProfile(profile, { allowSupplier: true });
+    if (!authz.ok) {
+      return NextResponse.json({ error: authz.error }, { status: authz.status });
+    }
+
+    const contentLength = Number(request.headers.get('content-length') || 0);
+    if (contentLength > MAX_FOREIGN_TRADE_UPLOAD_BYTES + 512 * 1024) {
+      return NextResponse.json(
+        { error: 'La carga supera el límite máximo permitido de 15 MB.' },
+        { status: 413 }
+      );
+    }
+
     const formData = await request.formData();
     const file = formData.get('file');
     const docType = String(formData.get('docType') || 'invoice');
     const loadingPortsRaw = String(formData.get('loadingPorts') || '[]');
     const poSkusRaw = String(formData.get('poSkus') || '[]');
 
-    if (!file || typeof file.arrayBuffer !== 'function') {
-      return NextResponse.json({ error: 'No file uploaded' }, { status: 400 });
+    if (
+      loadingPortsRaw.length > MAX_JSON_META_CHARS ||
+      poSkusRaw.length > MAX_JSON_META_CHARS
+    ) {
+      return NextResponse.json(
+        { error: 'Metadatos auxiliares exceden el límite permitido.' },
+        { status: 413 }
+      );
+    }
+
+    const fileCheck = validateForeignTradeUpload({
+      file,
+      maxBytes: MAX_FOREIGN_TRADE_UPLOAD_BYTES,
+      docType,
+      actorRole: authz.actorRole,
+    });
+    if (!fileCheck.ok) {
+      return NextResponse.json({ error: fileCheck.error }, { status: fileCheck.status });
     }
 
     let loadingPorts = [];
@@ -561,6 +611,12 @@ export async function POST(request) {
     const rawFileName = String(file.name || '');
     const fileName = rawFileName.toLowerCase();
     const arrayBuffer = await file.arrayBuffer();
+    if (arrayBuffer.byteLength > MAX_FOREIGN_TRADE_UPLOAD_BYTES) {
+      return NextResponse.json(
+        { error: 'El archivo supera el límite máximo permitido de 15 MB.' },
+        { status: 413 }
+      );
+    }
     const buffer = Buffer.from(arrayBuffer);
 
     let extracted = null;

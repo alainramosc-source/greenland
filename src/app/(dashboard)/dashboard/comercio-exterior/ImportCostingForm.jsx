@@ -23,6 +23,7 @@ import {
   normalizeManufacturersList,
   compareAddressByFactors,
   areDatesEquivalent,
+  evaluateGlosaDecision,
 } from '@/lib/comercio-exterior/glosa.mjs';
 import { generateImportCostingWorkbookBuffer } from '@/lib/comercio-exterior/export-excel.mjs';
 import { getDefaultImporterProfile } from '@/lib/comercio-exterior/operation-ambiente.mjs';
@@ -1671,137 +1672,45 @@ export default function ImportCostingForm({
     importerProfile,
   ]);
 
-  const hasAnyGlosaIssue =
-    allChecksStats.totalMismatched > 0 || (mveCrossAudit?.mismatches?.length || 0) > 0;
-
-  const glosaCommentsText = useMemo(() => {
-    const errors = [];
-    for (const check of glosaValueChecks) {
-      if (check.isMismatch) {
-        errors.push(
-          `• Corregir ${check.label}: la proforma declara ${check.format(check.declaredNum)} y el valor esperado es ${check.format(check.expected)} (diferencia: ${check.diff > 0 ? '+' : ''}${check.format(check.diff)}).`
-        );
-      }
-    }
-    for (const check of [...glosaDocChecks.transport, ...glosaDocChecks.commercial]) {
-      if (check.isMismatch) {
-        if (check.isCriticalAddress) {
-          errors.push(
-            `• [CRÍTICO · Art. 151 VI y 184-A Ley Aduanera] Corregir ${check.label} (${check.diffText}): la proforma declara "${check.dec}" y según factura/directorio oficial los factores son "${check.exp}".`
-          );
-        } else {
-          errors.push(
-            `• Corregir ${check.label}: la proforma declara "${check.dec}" y según soporte documental debe ser "${check.exp}".`
-          );
-        }
-      }
-    }
-    if (glosaDocChecks.importer?.isMismatch) {
-      errors.push(
-        `• [CRÍTICO] Corregir Datos Fiscales del Importador en encabezado (${glosaDocChecks.importer.diffText}): debe ser ${glosaDocChecks.importer.expectedName || 'Razón Social del Importador'}, RFC ${glosaDocChecks.importer.expectedRfc || '—'}, ${glosaDocChecks.importer.expectedAddress || '—'}.`
-      );
-    }
-    if (partidaCountMismatch) {
-      errors.push(
-        `• Discrepancia en total de partidas: el cotizador tiene ${partidaCountMismatch.activeCount} SKU(s) (${partidaCountMismatch.activeTotalQty.toLocaleString('es-MX')} PZA) y la proforma declara ${partidaCountMismatch.decCount} partida(s) (${partidaCountMismatch.declaredTotalQty.toLocaleString('es-MX')} PZA).`
-      );
-    }
-    for (const pc of partidaComparisons) {
-      if (pc.isMismatch && pc.decPartida) {
-        const diffs = [];
-        if (pc.fracMatch === false) {
-          diffs.push(`Fracción dice ${pc.cleanDecFrac} y debe ser ${pc.cleanExpFrac}`);
-        }
-        if (pc.qtyMatch === false) {
-          diffs.push(`Cantidad dice ${pc.decPartida.qty} PZA y debe ser ${pc.line.qty} PZA`);
-        }
-        if (pc.igiMatch === false) {
-          diffs.push(`Tasa IGI dice ${pc.decPartida.igiRate}% y debe ser ${pc.line.igiRatePct}%`);
-        }
-        if (pc.hasCcError) {
-          diffs.push(`Trae Cuota Compensatoria indebida por ${fmtMxn(pc.decPartida.ccMxn, 0)}`);
-        }
-        errors.push(
-          `• Corregir Partida #${pc.seq} (${pc.line.sku} · ${pc.line.name}): ${diffs.join(' | ')}.`
-        );
-      }
-    }
-    if (model.fractionPendingSkus?.length > 0) {
-      errors.push(
-        `• Falta capturar Fracción Arancelaria en catálogo para SKU(s): ${model.fractionPendingSkus.join(', ')}.`
-      );
-    }
-    if (model.igiPendingSkus?.length > 0) {
-      errors.push(
-        `• Falta capturar tasa de IGI (%) en catálogo para SKU(s): ${model.igiPendingSkus.join(', ')}.`
-      );
-    }
-    if (mveCrossAudit?.mismatches?.length > 0) {
-      for (const mc of mveCrossAudit.mismatches) {
-        // Avoid duplicating COVE / MNVA / Vinculación already emitted from glosaDocChecks.commercial
-        if (mc.id === 'mve_valor_aduana') {
-          errors.push(
-            `• [CRÍTICO · MVE Formato E2 · RGCE 1.5.1] ${mc.label}: MVE calcula ${mc.expected} vs. Proforma declara ${mc.declared}. ${mc.note}.`
-          );
-        }
-      }
-    }
-    if (scenario.glosaCustomNotes && String(scenario.glosaCustomNotes).trim()) {
-      errors.push(`• Observación adicional: ${String(scenario.glosaCustomNotes).trim()}`);
-    }
-
-    if (errors.length > 0) {
-      return [
-        `⚠ GLOSA CON OBSERVACIONES (${errors.length} corrección(es) solicitada(s) para ${scenario.pedimentoNumber || scenario.title || 'el pedimento'}):`,
-        ...errors,
-        `→ Solicito corregir los puntos anteriores y enviar proforma actualizada antes de pago.`,
-      ].join('\n');
-    }
-
-    const activeSummary = partidaComparisons
-      .map(
-        (pc) =>
-          `Partida #${pc.seq} ${pc.line.sku} (${pc.line.qty} PZA · Fracción ${pc.line.fraction || '—'} · IGI ${pc.line.igiRatePct}%${pc.decPartida?.nom ? ` · ${pc.decPartida.nom}` : ''})`
-      )
-      .join(' | ');
-
-    return [
-      `✓ GLOSA APROBADA SIN DISCREPANCIAS (${allChecksStats.totalMatched} puntos cotejados contra proforma ${scenario.pedimentoNumber || scenario.title || ''}):`,
-      `• Valores, Tipo de Cambio (${scenario.tdcPedimento || '—'}), Liquidación (${fmtMxn(expectedLiquidation, 0)}), BL (${scenario.blNumber || scenario.declaredBlNumber || '—'}), Contenedores (${scenario.containers || scenario.declaredContainers || '—'}), Peso Bruto (${(expectedWeight || declaredWeight).toLocaleString('es-MX')} kg), Bultos (${expectedPkgs || declaredPkgs}), Factura (${scenario.invoiceNumber || scenario.declaredInvoiceNumber || '—'}), COVE (${scenario.coveNumber || scenario.declaredCoveNumber || '—'}) y Domicilio Fiscal del Proveedor por factores verificados.`,
-      activeSummary ? `• Partidas verificadas: ${activeSummary}.` : '',
-      `→ Visto bueno de Glosa. Proceder a pago y despacho.`,
+  const glosaDecision = useMemo(
+    () =>
+      evaluateGlosaDecision({
+        scenario,
+        glosaValueChecks,
+        glosaDocChecks,
+        partidaComparisons,
+        partidaCountMismatch,
+        fractionPendingSkus: model.fractionPendingSkus,
+        igiPendingSkus: model.igiPendingSkus,
+        mveCrossAudit,
+        allChecksStats,
+        expectedLiquidation,
+        expectedWeight,
+        declaredWeight,
+        expectedPkgs,
+        declaredPkgs,
+        fmtMxn,
+      }),
+    [
+      scenario,
+      glosaValueChecks,
+      glosaDocChecks,
+      partidaComparisons,
+      partidaCountMismatch,
+      model.fractionPendingSkus,
+      model.igiPendingSkus,
+      mveCrossAudit,
+      allChecksStats,
+      expectedLiquidation,
+      expectedWeight,
+      declaredWeight,
+      expectedPkgs,
+      declaredPkgs,
     ]
-      .filter(Boolean)
-      .join('\n');
-  }, [
-    glosaValueChecks,
-    glosaDocChecks,
-    partidaComparisons,
-    partidaCountMismatch,
-    model.fractionPendingSkus,
-    model.igiPendingSkus,
-    scenario.glosaCustomNotes,
-    scenario.pedimentoNumber,
-    scenario.title,
-    scenario.tdcPedimento,
-    scenario.blNumber,
-    scenario.declaredBlNumber,
-    scenario.containers,
-    scenario.declaredContainers,
-    scenario.invoiceNumber,
-    scenario.declaredInvoiceNumber,
-    scenario.coveNumber,
-    scenario.declaredCoveNumber,
-    scenario.mnvaFolio,
-    scenario.declaredMnvaFolio,
-    mveCrossAudit,
-    allChecksStats.totalMatched,
-    expectedLiquidation,
-    expectedWeight,
-    declaredWeight,
-    expectedPkgs,
-    declaredPkgs,
-  ]);
+  );
+
+  const hasAnyGlosaIssue = glosaDecision.status === 'rejected';
+  const glosaCommentsText = glosaDecision.instructionsText;
 
   const visibleLines = hideZeroRows
     ? model.lines.filter((l) => l.qty > 0)
@@ -3642,13 +3551,17 @@ export default function ImportCostingForm({
                   Matriz Completa de Glosa del Pedimento
                 </h3>
               </div>
-              {hasAnyGlosaIssue ? (
+              {glosaDecision.status === 'rejected' ? (
                 <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[10px] font-extrabold bg-rose-100 text-rose-800 border border-rose-200">
                   <AlertTriangle className="w-3.5 h-3.5" /> Observaciones detectadas
                 </span>
-              ) : (
+              ) : glosaDecision.status === 'approved' ? (
                 <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[10px] font-extrabold bg-emerald-100 text-emerald-800 border border-emerald-200">
-                  <CheckCircle2 className="w-3.5 h-3.5" /> Glosa consistente
+                  <CheckCircle2 className="w-3.5 h-3.5" /> Glosa aprobada
+                </span>
+              ) : (
+                <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[10px] font-extrabold bg-amber-100 text-amber-800 border border-amber-200">
+                  <Info className="w-3.5 h-3.5" /> Cotejo pendiente
                 </span>
               )}
             </div>
@@ -4434,26 +4347,22 @@ export default function ImportCostingForm({
             <div
               role="status"
               className={`p-3 rounded-xl border text-xs font-bold flex items-center justify-between gap-2 ${
-                hasAnyGlosaIssue
+                glosaDecision.status === 'rejected'
                   ? 'bg-rose-50 border-rose-300 text-rose-900'
-                  : allChecksStats.totalMatched > 0
+                  : glosaDecision.status === 'approved'
                   ? 'bg-emerald-50 border-emerald-300 text-emerald-900'
-                  : 'bg-slate-50 border-slate-200 text-slate-700'
+                  : 'bg-amber-50 border-amber-200 text-amber-900'
               }`}
             >
               <div className="flex items-center gap-2">
-                {hasAnyGlosaIssue ? (
+                {glosaDecision.status === 'rejected' ? (
                   <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0" />
-                ) : (
+                ) : glosaDecision.status === 'approved' ? (
                   <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+                ) : (
+                  <Info className="w-4 h-4 text-amber-600 shrink-0" />
                 )}
-                <span>
-                  {hasAnyGlosaIssue
-                    ? `Se detectaron ${allChecksStats.totalMismatched} discrepancia(s) u omisión(es) contra la proforma (${allChecksStats.totalMatched} puntos sí coinciden).`
-                    : allChecksStats.totalMatched > 0
-                    ? `Glosa Verificada: ${allChecksStats.totalMatched} puntos cotejados coinciden al 100% entre tus documentos y la proforma.`
-                    : 'Sube la proforma PDF o llena las columnas para ejecutar el cotejo automático.'}
-                </span>
+                <span>{glosaDecision.bannerMessage}</span>
               </div>
             </div>
 
@@ -4491,9 +4400,11 @@ export default function ImportCostingForm({
                 </div>
                 <pre
                   className={`p-3 rounded-xl text-[11px] font-sans whitespace-pre-wrap m-0 leading-relaxed border ${
-                    hasAnyGlosaIssue
+                    glosaDecision.status === 'rejected'
                       ? 'bg-rose-950 text-rose-100 border-rose-800'
-                      : 'bg-slate-900 text-slate-100 border-slate-800'
+                      : glosaDecision.status === 'approved'
+                      ? 'bg-emerald-950 text-emerald-100 border-emerald-800'
+                      : 'bg-slate-900 text-amber-100 border-amber-700/70'
                   }`}
                 >
                   {glosaCommentsText}

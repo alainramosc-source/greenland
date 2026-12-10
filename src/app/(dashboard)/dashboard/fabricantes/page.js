@@ -35,10 +35,46 @@ export default function ManufacturersPage() {
   const [mappingChanges, setMappingChanges] = useState({});
   const [newMappingProduct, setNewMappingProduct] = useState('');
   const [newMappingSku, setNewMappingSku] = useState('');
+  const [sendingWelcomeId, setSendingWelcomeId] = useState(null);
 
   const showToast = (msg, type = 'success') => {
     setToast({ msg, type });
-    setTimeout(() => setToast(null), 3000);
+    setTimeout(() => setToast(null), 4000);
+  };
+
+  const handleSendPortalAccess = async (mfg) => {
+    if (!mfg?.email) {
+      showToast('Primero captura un correo electrónico en este fabricante (botón editar).', 'error');
+      return;
+    }
+    const actionLabel = mfg.user_id ? 'Reenviar credenciales y nueva contraseña temporal' : 'Crear cuenta de fabricante y enviar acceso al portal';
+    if (
+      typeof window !== 'undefined' &&
+      !window.confirm(
+        `${actionLabel} para ${mfg.short_name || mfg.company_name} al correo:\n\n${mfg.email}\n\nConfirma que el correo destino es correcto.`
+      )
+    ) {
+      return;
+    }
+    setSendingWelcomeId(mfg.id);
+    try {
+      const res = await fetch('/api/suppliers/send-welcome', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ supplier_id: mfg.id }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data?.success) {
+        showToast(data?.error || 'No se pudo enviar el correo de acceso.', 'error');
+        return;
+      }
+      showToast(`Acceso al portal enviado a ${mfg.email}`);
+      await fetchAll();
+    } catch (err) {
+      showToast('Error al enviar acceso: ' + (err?.message || 'Error'), 'error');
+    } finally {
+      setSendingWelcomeId(null);
+    }
   };
 
   const fetchAll = async () => {
@@ -309,8 +345,34 @@ export default function ManufacturersPage() {
                 </div>
                 <div className="flex items-center gap-2">
                   <button onClick={(e) => { e.stopPropagation(); openEdit(mfg); }}
+                    title="Editar fabricante"
                     className="p-2 rounded-lg hover:bg-slate-100 bg-transparent border-none cursor-pointer text-slate-400 hover:text-[#6a9a04] transition-colors">
                     <Edit3 size={16} />
+                  </button>
+                  <button
+                    type="button"
+                    disabled={sendingWelcomeId === mfg.id}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      handleSendPortalAccess(mfg);
+                    }}
+                    title={mfg.email ? `Enviar acceso a ${mfg.email}` : 'Captura un email primero'}
+                    className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold border-none cursor-pointer transition-colors disabled:opacity-50 ${
+                      mfg.user_id
+                        ? 'bg-emerald-50 text-emerald-700 hover:bg-emerald-100'
+                        : 'bg-indigo-50 text-indigo-700 hover:bg-indigo-100'
+                    }`}
+                  >
+                    {sendingWelcomeId === mfg.id ? (
+                      <Loader2 size={14} className="animate-spin" />
+                    ) : (
+                      <Mail size={14} />
+                    )}
+                    {sendingWelcomeId === mfg.id
+                      ? 'Enviando...'
+                      : mfg.user_id
+                      ? 'Reenviar Acceso'
+                      : 'Dar Acceso al Portal'}
                   </button>
                   <Link href="/dashboard/cobertura/nuevo-pedido" onClick={(e) => e.stopPropagation()}
                     className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#6a9a04]/10 text-[#6a9a04] text-xs font-bold hover:bg-[#6a9a04]/20 transition-colors no-underline">
