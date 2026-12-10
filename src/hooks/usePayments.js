@@ -1,4 +1,5 @@
 'use client';
+import { fetchAllById, fetchDistributorOrderBalances } from '@/lib/distributor-order-balances';
 import { todayMX } from '@/utils/formatters';
 
 import { createClient } from '@/utils/supabase/client';
@@ -108,39 +109,28 @@ export function usePayments() {
       .order('created_at', { ascending: false });
     if (payData) setPayments(payData);
 
-    const { data: distribs } = await supabase
-      .from('profiles')
-      .select('id, full_name, client_number')
-      .eq('role', 'distributor');
-
-    if (distribs && payData) {
-      const { data: ordersData } = await supabase
-        .from('orders')
-        .select('id, order_number, distributor_id, total_amount, status')
-        .neq('status', 'cancelled')
-        .neq('status', 'rejected');
-
-      // Build order lookup map for resolving UUIDs to order numbers
-      if (ordersData) {
-        const map = {};
-        ordersData.forEach(o => { map[o.id] = { order_number: o.order_number, total_amount: o.total_amount }; });
-        setOrderMap(map);
-      }
-
-      // Use order_payments as single source of truth for paid amounts
-      // (approved distributor_payments are already inserted into order_payments by handleApprove)
-      const { data: orderPaymentsData } = await supabase
-        .from('order_payments')
-        .select('order_id, amount, payment_date');
-
-      const bals = distribs.map(d => {
-        const dOrders = (ordersData || []).filter(o => o.distributor_id === d.id);
-        const totalOrders = dOrders.reduce((s, o) => s + Number(o.total_amount), 0);
-        const dOrderIds = dOrders.map(o => o.id);
-        const totalPaid = (orderPaymentsData || []).filter(p => dOrderIds.includes(p.order_id)).reduce((s, p) => s + Number(p.amount), 0);
-        return { ...d, total_orders: totalOrders, total_paid: totalPaid, balance: totalOrders - totalPaid };
-      });
-      setBalances(bals);
+    try {
+      const [distributors, { balances: orderBalances, orderNumbers }] = await Promise.all([
+        fetchAllById(() => supabase
+          .from('profiles')
+          .select('id, full_name, client_number')
+          .eq('role', 'distributor')),
+        fetchDistributorOrderBalances(supabase),
+      ]);
+      setOrderMap(orderNumbers);
+      setBalances(distributors.map(distributor => {
+        const orderBalance = orderBalances.get(distributor.id);
+        const totalOrders = orderBalance?.totalOrders ?? 0;
+        const totalPaid = orderBalance?.totalPaid ?? 0;
+        return {
+          ...distributor,
+          total_orders: totalOrders,
+          total_paid: totalPaid,
+          balance: totalOrders - totalPaid,
+        };
+      }));
+    } catch (error) {
+      console.error('Error al cargar saldos por distribuidor:', error);
     }
 
     // Fetch unmatched bank movements
