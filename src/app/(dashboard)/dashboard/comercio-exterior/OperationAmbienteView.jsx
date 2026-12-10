@@ -55,6 +55,11 @@ import {
   classifyShippingDocumentSlot,
   filterDocsForShipment,
   buildShipmentDocStoragePath,
+  getDocShipmentId,
+  groupShipmentsByOperation,
+  matchReceptionToOperationGroup,
+  buildDraftReceptionPatchForGroup,
+  embedShipmentIdInReceptionNotes,
 } from '@/lib/comercio-exterior/operation-ambiente.mjs';
 import { downloadOfficialCustomsLetterPdf } from '@/lib/comercio-exterior/export-letters-pdf.mjs';
 import { calculateTerminalStorageStatus } from '@/lib/comercio-exterior/customs-clearance.mjs';
@@ -732,42 +737,99 @@ export default function OperationAmbienteView({
     showToast(`Importados ${parsed.length} contenedor(es) desde Excel`);
   };
 
+  // Per-Operation Pre-Reception Sync (1 Op# = 1 Independent Draft Reception)
+  // NEVER touches completed receptions and NEVER overwrites a draft where items are already captured.
   const syncDraftReceptionHeader = async (poId, shipmentsArr = []) => {
     if (!poId || !Array.isArray(shipmentsArr) || shipmentsArr.length === 0) return;
     try {
-      const uniqueOps = Array.from(
-        new Set(shipmentsArr.map((s) => String(s.operationNumber || '').trim()).filter(Boolean))
-      );
-      const uniqueContainers = Array.from(
-        new Set(
-          shipmentsArr
-            .flatMap((s) => (s.containers || []).map((c) => String(c.containerNumber || '').trim()))
-            .filter(Boolean)
-        )
-      );
-      const uniqueBls = Array.from(
-        new Set(shipmentsArr.map((s) => String(s.blNumber || '').trim()).filter(Boolean))
-      );
-      const uniqueBrokerRefs = Array.from(
-        new Set(shipmentsArr.map((s) => String(s.customsBrokerRef || '').trim()).filter(Boolean))
-      );
-      const uniquePedimentos = Array.from(
-        new Set(shipmentsArr.map((s) => String(s.mve?.pedimentoNumber || '').trim()).filter(Boolean))
-      );
-      const patch = {};
-      if (uniqueOps.length > 0) patch.operation_number = uniqueOps.join(' / ');
-      if (uniqueContainers.length > 0) patch.container_label = uniqueContainers.join(' / ');
-      if (uniqueBls.length > 0) patch.bl_number = uniqueBls.join(' / ');
-      if (uniqueBrokerRefs.length > 0) patch.customs_broker_ref = uniqueBrokerRefs.join(' / ');
-      if (uniquePedimentos.length > 0) patch.pedimento_number = uniquePedimentos.join(' / ');
-      if (Object.keys(patch).length === 0) return;
-      await supabase
+      const opGroups = groupShipmentsByOperation(shipmentsArr);
+      if (opGroups.length === 0) return;
+
+      const { data: existingRecs } = await supabase
         .from('container_receptions')
-        .update(patch)
+        .select('id, status, supplier_id, warehouse_id, operation_number, container_label, bl_number, notes, items:container_reception_items(id), docs:reception_documents(id, storage_path)')
         .eq('purchase_order_id', poId)
-        .eq('status', 'draft');
+        .order('created_at', { ascending: true });
+
+      const recs = existingRecs || [];
+      if (recs.length === 0) return; // Only sync/split once a PO vault/draft exists
+
+      const { data: { user } } = await supabase.auth.getUser();
+      const matchedRecIds = new Set();
+
+      // Pass 1: Match groups to already-tagged / already-matched receptions
+      const groupRecMap = new Map();
+      for (const rec of recs) {
+        const grp = matchReceptionToOperationGroup(rec, opGroups);
+        if (grp && !groupRecMap.has(grp.groupKey)) {
+          groupRecMap.set(grp.groupKey, rec);
+          matchedRecIds.add(rec.id);
+        }
+      }
+
+      // Pass 2: Claim any untagged legacy draft (0 saved items) for the first unmatched group (e.g. Op49)
+      const untaggedLegacyDraft = recs.find(
+        (r) => r.status === 'draft' && !matchedRecIds.has(r.id) && (r.items || []).length === 0
+      );
+      if (untaggedLegacyDraft) {
+        const firstUnmatched = opGroups.find((g) => !groupRecMap.has(g.groupKey));
+        if (firstUnmatched) {
+          groupRecMap.set(firstUnmatched.groupKey, untaggedLegacyDraft);
+          matchedRecIds.add(untaggedLegacyDraft.id);
+        }
+      }
+
+      const templateRec = recs[0];
+      for (const grp of opGroups) {
+        const existingRec = groupRecMap.get(grp.groupKey);
+        const patch = buildDraftReceptionPatchForGroup(grp, existingRec?.notes || '');
+
+        if (existingRec) {
+          // Only update blank pre-reception drafts (0 captured items) so user-captured drafts are never clobbered
+          if (existingRec.status === 'draft' && (existingRec.items || []).length === 0) {
+            await supabase
+              .from('container_receptions')
+              .update(patch)
+              .eq('id', existingRec.id)
+              .eq('status', 'draft');
+          }
+        } else if (grp.operationNumber || grp.containerLabel || grp.blNumber) {
+          // Create an independent draft pre-reception for this operation (e.g. Op50)
+          const { data: created } = await supabase
+            .from('container_receptions')
+            .insert({
+              purchase_order_id: poId,
+              supplier_id: templateRec?.supplier_id || selectedPO?.supplier_id || null,
+              warehouse_id: templateRec?.warehouse_id,
+              status: 'draft',
+              created_by: user?.id || null,
+              ...patch,
+            })
+            .select('id')
+            .single();
+
+          if (created?.id) {
+            // Reassign any documents whose storage_path belongs to this group's shipmentId(s) (zero file copy!)
+            const groupShSet = new Set(grp.shipmentIds);
+            const docsToMove = recs
+              .flatMap((r) => r.docs || [])
+              .filter((d) => {
+                const docSh = getDocShipmentId(d);
+                return docSh && groupShSet.has(docSh);
+              })
+              .map((d) => d.id)
+              .filter(Boolean);
+            if (docsToMove.length > 0) {
+              await supabase
+                .from('reception_documents')
+                .update({ reception_id: created.id })
+                .in('id', docsToMove);
+            }
+          }
+        }
+      }
     } catch {
-      // Non-blocking best-effort sync to draft pre-reception
+      // Non-blocking best-effort sync to per-operation draft pre-receptions
     }
   };
 
@@ -899,9 +961,25 @@ export default function OperationAmbienteView({
       const {
         data: { user },
       } = await supabase.auth.getUser();
-      // Find or create a draft container_receptions row linked to this PO to store reception_documents
-      let rec = (receptions || []).find((r) => r.purchase_order_id === selectedPO.id);
-      let receptionId = rec?.id;
+      // Find or create a per-operation draft container_receptions row for THIS shipment's Op#
+      const activeShId = ambiente?.shipmentId || selectedShipmentId || 'emb-1';
+      const opGroups = groupShipmentsByOperation(
+        shipmentsList.length > 0 ? shipmentsList : [ambiente]
+      );
+      const activeGroup =
+        opGroups.find((g) => g.shipmentIds.includes(activeShId)) ||
+        groupShipmentsByOperation([ambiente])[0];
+
+      const { data: livePoRecs } = await supabase
+        .from('container_receptions')
+        .select('id, status, operation_number, bl_number, notes')
+        .eq('purchase_order_id', selectedPO.id)
+        .order('created_at', { ascending: true });
+
+      const matchedRec = (livePoRecs || []).find(
+        (r) => matchReceptionToOperationGroup(r, opGroups)?.groupKey === activeGroup?.groupKey
+      );
+      let receptionId = matchedRec?.id;
 
       if (!receptionId) {
         const { data: whs } = await supabase
@@ -912,22 +990,29 @@ export default function OperationAmbienteView({
         const defaultWhId = whs?.[0]?.id;
         if (!defaultWhId) throw new Error('No se encontró bodega activa para crear expediente');
 
-        const containerLabelStr = (ambiente.containers || [])
-          .map((c) => String(c.containerNumber || '').trim())
-          .filter(Boolean)
-          .join(' / ');
+        const headerPatch = activeGroup
+          ? buildDraftReceptionPatchForGroup(activeGroup, '')
+          : {
+              operation_number: ambiente.operationNumber || null,
+              container_label:
+                (ambiente.containers || [])
+                  .map((c) => String(c.containerNumber || '').trim())
+                  .filter(Boolean)
+                  .join(' / ') || null,
+              customs_broker_ref: ambiente.customsBrokerRef || null,
+              bl_number: ambiente.blNumber || null,
+              notes: embedShipmentIdInReceptionNotes('', activeShId),
+            };
+
         const { data: newRec, error: recErr } = await supabase
           .from('container_receptions')
           .insert({
             purchase_order_id: selectedPO.id,
             supplier_id: selectedPO.supplier_id || null,
             warehouse_id: defaultWhId,
-            operation_number: ambiente.operationNumber || null,
-            container_label: containerLabelStr || null,
-            customs_broker_ref: ambiente.customsBrokerRef || null,
-            bl_number: ambiente.blNumber || null,
             status: 'draft',
             created_by: user?.id || null,
+            ...headerPatch,
           })
           .select('id')
           .single();
@@ -935,7 +1020,6 @@ export default function OperationAmbienteView({
         receptionId = newRec.id;
       }
 
-      const activeShId = ambiente?.shipmentId || selectedShipmentId || 'emb-1';
       // Replace any previous identical (file_type, file_name) in this same shipment so re-uploads never create duplicates
       const existingSameFile = (currentPoDocs || []).filter(
         (d) =>

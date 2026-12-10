@@ -7,6 +7,10 @@ import * as XLSX from 'xlsx';
 import {
   extractShipmentsFromPO,
   OPERATION_STAGES,
+  groupShipmentsByOperation,
+  matchReceptionToOperationGroup,
+  buildDraftReceptionPatchForGroup,
+  getDocShipmentId,
 } from '@/lib/comercio-exterior/operation-ambiente.mjs';
 import { computeReceptionFreightMetrics } from '@/lib/comercio-exterior/freight-analytics.mjs';
 
@@ -42,6 +46,9 @@ export function getReceptionWarehousesInfo(r, whList = []) {
 }
 
 const STATUS_LABELS = { completed: 'Completada', draft: 'Borrador', cancelled: 'Cancelada' };
+
+// Module-level lock prevents React StrictMode double-mount from inserting duplicate split drafts
+let reconcileInFlightPromise = null;
 
 export function useRecepcionesList() {
   const [receptions, setReceptions] = useState([]);
@@ -83,8 +90,7 @@ export function useRecepcionesList() {
         return;
       }
 
-      const [{ data: whsData }, { data: recsData, error }] = await Promise.all([
-        supabase.from('warehouses').select('id, name, is_active').order('name'),
+      const fetchAllReceptions = () =>
         supabase
           .from('container_receptions')
           .select(`
@@ -92,11 +98,127 @@ export function useRecepcionesList() {
             warehouse:warehouses(id, name),
             distributor:profiles!container_receptions_distributor_id_fkey(full_name, client_number),
             po:purchase_orders(po_number, notes, items:purchase_order_items(quantity)),
-            items:container_reception_items(id, quantity, product_id, unit_origin_cost, unit_landed_cost, unit_pro_price, warehouse_id, product:products(name, sku))
+            items:container_reception_items(id, quantity, product_id, unit_origin_cost, unit_landed_cost, unit_pro_price, warehouse_id, product:products(name, sku)),
+            docs:reception_documents(id, storage_path)
           `)
-          .order('created_at', { ascending: false }),
+          .order('created_at', { ascending: false });
+
+      // If another StrictMode mount is already reconciling drafts, await it first before querying
+      if (reconcileInFlightPromise) {
+        try { await reconcileInFlightPromise; } catch {}
+      }
+
+      const [{ data: whsData }, { data: initialRecsData, error }] = await Promise.all([
+        supabase.from('warehouses').select('id, name, is_active').order('name'),
+        fetchAllReceptions(),
       ]);
       if (error) throw error;
+
+      // One-time automatic reconciliation: if a PO has 2+ distinct operations (e.g. Op49 + Op50)
+      // still collapsed into 1 legacy draft row (with 0 saved items), split into 1 independent draft per Op#
+      // and move each Op's reception_documents (/sh_<shipmentId>/) without copying any files in Storage.
+      let recsData = initialRecsData || [];
+      let didSplitAny = false;
+      if (!reconcileInFlightPromise) {
+        let releaseLock;
+        reconcileInFlightPromise = new Promise(resolve => { releaseLock = resolve; });
+        try {
+          const byPo = new Map();
+          for (const r of recsData) {
+            if (!r.purchase_order_id || isProTransferCredit(r)) continue;
+            const list = byPo.get(r.purchase_order_id) || [];
+            list.push(r);
+            byPo.set(r.purchase_order_id, list);
+          }
+
+          for (const [poId, poRecs] of byPo.entries()) {
+            const poObj = poRecs.find(r => r.po?.notes && String(r.po.notes).includes('FT_AMBIENTE:'))?.po;
+            if (!poObj) continue;
+            const shipments = extractShipmentsFromPO(poObj);
+            const opGroups = groupShipmentsByOperation(shipments);
+            if (opGroups.length <= 1) continue;
+
+            // Match existing receptions to their groups
+            const groupRecMap = new Map();
+            const matchedRecIds = new Set();
+            for (const rec of poRecs) {
+              const grp = matchReceptionToOperationGroup(rec, opGroups);
+              if (grp && !groupRecMap.has(grp.groupKey)) {
+                groupRecMap.set(grp.groupKey, rec);
+                matchedRecIds.add(rec.id);
+              }
+            }
+
+            // Check if there is an untagged legacy empty draft (0 items) that needs to be claimed & split
+            const legacyEmptyDraft = poRecs.find(
+              r => r.status === 'draft' && !matchedRecIds.has(r.id) && (r.items || []).length === 0
+            );
+            if (legacyEmptyDraft) {
+              const firstUnmatched = opGroups.find(g => !groupRecMap.has(g.groupKey));
+              if (firstUnmatched) {
+                const patch = buildDraftReceptionPatchForGroup(firstUnmatched, legacyEmptyDraft.notes || '');
+                await supabase
+                  .from('container_receptions')
+                  .update(patch)
+                  .eq('id', legacyEmptyDraft.id)
+                  .eq('status', 'draft');
+                groupRecMap.set(firstUnmatched.groupKey, legacyEmptyDraft);
+                matchedRecIds.add(legacyEmptyDraft.id);
+                didSplitAny = true;
+              }
+            }
+
+            // Create independent draft rows for any remaining unmatched Operation Groups (e.g. Op50)
+            const templateRec = legacyEmptyDraft || poRecs[0];
+            for (const grp of opGroups) {
+              if (groupRecMap.has(grp.groupKey)) continue;
+              if (!grp.operationNumber && !grp.containerLabel && !grp.blNumber) continue;
+              const patch = buildDraftReceptionPatchForGroup(grp, '');
+              const { data: created } = await supabase
+                .from('container_receptions')
+                .insert({
+                  purchase_order_id: poId,
+                  supplier_id: templateRec?.supplier_id || null,
+                  warehouse_id: templateRec?.warehouse_id,
+                  status: 'draft',
+                  created_by: user.id,
+                  ...patch,
+                })
+                .select('id')
+                .single();
+
+              if (created?.id) {
+                didSplitAny = true;
+                const groupShSet = new Set(grp.shipmentIds);
+                const docsToMove = poRecs
+                  .flatMap(r => r.docs || [])
+                  .filter(d => {
+                    const docSh = getDocShipmentId(d);
+                    return docSh && groupShSet.has(docSh);
+                  })
+                  .map(d => d.id)
+                  .filter(Boolean);
+                if (docsToMove.length > 0) {
+                  await supabase
+                    .from('reception_documents')
+                    .update({ reception_id: created.id })
+                    .in('id', docsToMove);
+                }
+              }
+            }
+          }
+
+          if (didSplitAny) {
+            const { data: refreshedRecs } = await fetchAllReceptions();
+            if (refreshedRecs) recsData = refreshedRecs;
+          }
+        } catch (reconcileErr) {
+          console.warn('Multi-operation pre-reception reconciliation warning:', reconcileErr);
+        } finally {
+          reconcileInFlightPromise = null;
+          releaseLock();
+        }
+      }
 
       setWarehouses(whsData || []);
       setReceptions((recsData || []).filter(r => !isProTransferCredit(r)));
@@ -128,28 +250,33 @@ export function useRecepcionesList() {
       if (r.status === 'draft' && r.po?.notes && String(r.po.notes).includes('FT_AMBIENTE:')) {
         try {
           const shipments = extractShipmentsFromPO(r.po);
+          const opGroups = groupShipmentsByOperation(shipments);
+          const matchedGroup = matchReceptionToOperationGroup(r, opGroups);
+
+          // Scope enrichment STRICTLY to this reception's own Operation Group (never merge Op49 + Op50!)
+          const scopedShipments = matchedGroup ? matchedGroup.shipments : shipments;
           const uniqueOps = Array.from(
-            new Set(shipments.map(s => String(s.operationNumber || '').trim()).filter(Boolean))
+            new Set(scopedShipments.map(s => String(s.operationNumber || '').trim()).filter(Boolean))
           );
           const uniqueContainers = Array.from(
             new Set(
-              shipments
+              scopedShipments
                 .flatMap(s => (s.containers || []).map(c => String(c.containerNumber || '').trim()))
                 .filter(Boolean)
             )
           );
           const uniqueBls = Array.from(
-            new Set(shipments.map(s => String(s.blNumber || '').trim()).filter(Boolean))
+            new Set(scopedShipments.map(s => String(s.blNumber || '').trim()).filter(Boolean))
           );
           const uniqueInvoices = Array.from(
-            new Set(shipments.map(s => String(s.invoiceNumber || '').trim()).filter(Boolean))
+            new Set(scopedShipments.map(s => String(s.invoiceNumber || '').trim()).filter(Boolean))
           );
           const uniquePedimentos = Array.from(
-            new Set(shipments.map(s => String(s.mve?.pedimentoNumber || '').trim()).filter(Boolean))
+            new Set(scopedShipments.map(s => String(s.mve?.pedimentoNumber || '').trim()).filter(Boolean))
           );
-          const primarySh = shipments[0] || {};
+          const primarySh = scopedShipments[0] || {};
           const stageObj = OPERATION_STAGES.find(st => st.id === primarySh.stage);
-          const containerPkgs = shipments.reduce(
+          const containerPkgs = scopedShipments.reduce(
             (sum, s) => sum + (s.containers || []).reduce((cs, c) => cs + (Number(c.packages) || 0), 0),
             0
           );
@@ -171,7 +298,7 @@ export function useRecepcionesList() {
               isPreReception: (r.items || []).length === 0,
               stageLabel: stageObj?.label || 'En Comercio Exterior',
               containerCount: uniqueContainers.length,
-              expectedUnits: containerPkgs > 0 ? containerPkgs : poOrderedUnits,
+              expectedUnits: containerPkgs > 0 ? containerPkgs : opGroups.length > 1 ? 0 : poOrderedUnits,
               invoiceNumbers: uniqueInvoices,
             },
           };

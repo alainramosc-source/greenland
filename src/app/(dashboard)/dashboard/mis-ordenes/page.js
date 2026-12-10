@@ -49,6 +49,10 @@ import {
   classifyShippingDocumentSlot,
   filterDocsForShipment,
   buildShipmentDocStoragePath,
+  groupShipmentsByOperation,
+  matchReceptionToOperationGroup,
+  buildDraftReceptionPatchForGroup,
+  embedShipmentIdInReceptionNotes,
 } from '@/lib/comercio-exterior/operation-ambiente.mjs';
 
 const STATUS_CONFIG = {
@@ -223,12 +227,12 @@ export default function SupplierOrdersPage() {
     setValidationErrors([]);
     setShowContainerPanel((active.containers || []).length > 0);
     async function loadDocs() {
-      const { data: rec } = await supabase
+      const { data: recs } = await supabase
         .from('container_receptions')
         .select('id, docs:reception_documents(*)')
-        .eq('purchase_order_id', selectedPO.id)
-        .maybeSingle();
-      setPoDocs(rec?.docs || []);
+        .eq('purchase_order_id', selectedPO.id);
+      const allDocs = (recs || []).flatMap((r) => r.docs || []);
+      setPoDocs(allDocs);
     }
     loadDocs();
   }, [selectedPO?.id, supplierRecord, supplierPorts, importerBrands]);
@@ -527,13 +531,26 @@ export default function SupplierOrdersPage() {
       const {
         data: { user },
       } = await supabase.auth.getUser();
-      let { data: rec } = await supabase
-        .from('container_receptions')
-        .select('id')
-        .eq('purchase_order_id', selectedPO.id)
-        .maybeSingle();
+      const activeAmb = latestAmbienteRef.current || ambiente;
+      const activeShId = activeAmb?.shipmentId || selectedShipmentId || 'emb-1';
+      const isFirstSh = (activeAmb?.shipmentIndex || 1) === 1;
+      const opGroups = groupShipmentsByOperation(
+        shipmentsList.length > 0 ? shipmentsList : [activeAmb]
+      );
+      const activeGroup =
+        opGroups.find((g) => g.shipmentIds.includes(activeShId)) ||
+        groupShipmentsByOperation([activeAmb])[0];
 
-      let receptionId = rec?.id;
+      const { data: poRecs } = await supabase
+        .from('container_receptions')
+        .select('id, status, operation_number, bl_number, notes')
+        .eq('purchase_order_id', selectedPO.id)
+        .order('created_at', { ascending: true });
+
+      const matchedRec = (poRecs || []).find(
+        (r) => matchReceptionToOperationGroup(r, opGroups)?.groupKey === activeGroup?.groupKey
+      );
+      let receptionId = matchedRec?.id;
       if (!receptionId) {
         const { data: whs } = await supabase
           .from('warehouses')
@@ -541,6 +558,9 @@ export default function SupplierOrdersPage() {
           .eq('is_active', true)
           .limit(1);
         const defaultWhId = whs?.[0]?.id;
+        const headerPatch = activeGroup
+          ? buildDraftReceptionPatchForGroup(activeGroup, '')
+          : { notes: embedShipmentIdInReceptionNotes('', activeShId) };
         const { data: newRec, error: recErr } = await supabase
           .from('container_receptions')
           .insert({
@@ -549,6 +569,7 @@ export default function SupplierOrdersPage() {
             warehouse_id: defaultWhId,
             status: 'draft',
             created_by: user?.id || null,
+            ...headerPatch,
           })
           .select('id')
           .single();
@@ -557,9 +578,6 @@ export default function SupplierOrdersPage() {
       }
 
       // Overwrite/replace previous versions ONLY within the active shipment (never touch other partial shipments!)
-      const activeAmb = latestAmbienteRef.current || ambiente;
-      const activeShId = activeAmb?.shipmentId || selectedShipmentId || 'emb-1';
-      const isFirstSh = (activeAmb?.shipmentIndex || 1) === 1;
       const currentShipmentDocs = filterDocsForShipment(
         latestPoDocsRef.current || poDocs,
         activeShId,

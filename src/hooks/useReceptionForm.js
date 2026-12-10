@@ -7,7 +7,14 @@ import {
   buildDynamicInlandTariffs,
   computeInlandFiscalSummary,
 } from '@/lib/comercio-exterior/inland-freight.mjs';
-import { extractShipmentsFromPO } from '@/lib/comercio-exterior/operation-ambiente.mjs';
+import {
+  extractShipmentsFromPO,
+  groupShipmentsByOperation,
+  matchReceptionToOperationGroup,
+  extractShipmentIdFromReceptionNotes,
+  embedShipmentIdInReceptionNotes,
+  extractSkuQtyMapFromContainers,
+} from '@/lib/comercio-exterior/operation-ambiente.mjs';
 
 export const cleanOperationNumber = (rawOp) => {
   if (!rawOp) return '';
@@ -53,7 +60,41 @@ const stripTechnicalTags = (notes) =>
     .replace(/\[ITEM_WAREHOUSES:[^\]]*\]/g, '')
     .replace(/\[BODEGAS:[^\]]*\]/g, '')
     .replace(/\[Full - POs vinculadas:[^\]]*\]/g, '')
+    .replace(/\[FT_SHIPMENT:[^\]]*\]/g, '')
     .trim();
+
+// Scopes PO items strictly to the SKUs & quantities shipped in a matched Operation Group (e.g. Op49 only, not Op50).
+// Falls back to the full poItems list when the shipment has no container SKU breakdown captured yet.
+const scopeItemsToOperationGroup = (poItems = [], matchedGroup = null) => {
+  if (!matchedGroup || !Array.isArray(matchedGroup.shipments) || matchedGroup.shipments.length === 0) {
+    return poItems;
+  }
+  const skuQtyMap = {};
+  for (const sh of matchedGroup.shipments) {
+    const shMap = extractSkuQtyMapFromContainers(sh.containers || [], poItems);
+    for (const [sku, qty] of Object.entries(shMap || {})) {
+      const k = String(sku || '').trim().toUpperCase();
+      if (k && Number(qty) > 0) {
+        skuQtyMap[k] = (skuQtyMap[k] || 0) + Number(qty);
+      }
+    }
+  }
+  if (Object.keys(skuQtyMap).length === 0) return poItems;
+
+  const remainingBySku = { ...skuQtyMap };
+  const scoped = [];
+  for (const item of poItems) {
+    const skuKey = String(item.sku || '').trim().toUpperCase();
+    const avail = Number(remainingBySku[skuKey] || 0);
+    if (avail <= 0) continue;
+    const take = Math.min(avail, Number(item.quantity) || avail);
+    if (take > 0) {
+      scoped.push({ ...item, quantity: take });
+      remainingBySku[skuKey] = avail - take;
+    }
+  }
+  return scoped.length > 0 ? scoped : poItems;
+};
 
 const toNum = (v) => Number(v) || 0;
 const today = () => todayMX();
@@ -123,6 +164,7 @@ export function useReceptionForm() {
   const [receptionId, setReceptionId] = useState(editId);
   const pendingReceptionIdRef = useRef(editId);
   const receptionWriteRef = useRef(false);
+  const ftShipmentIdRef = useRef(null);
   const [documents, setDocuments] = useState([]);
   const [uploadingDoc, setUploadingDoc] = useState(false);
 
@@ -248,6 +290,8 @@ export function useReceptionForm() {
         }
         if (resolvedLinkedPOs.length > 0) setLinkedPOs(resolvedLinkedPOs);
 
+        ftShipmentIdRef.current = extractShipmentIdFromReceptionNotes(reception.notes);
+
         setForm({
           supplier_id: reception.supplier_id || '',
           purchase_order_id: reception.purchase_order_id || '',
@@ -297,9 +341,10 @@ export function useReceptionForm() {
           })));
         } else if (reception.status === 'draft' && resolvedLinkedPOs.length > 0) {
           // Draft pre-reception created from Foreign Trade with 0 saved items:
-          // Auto-preload items from linked PO(s) (+ any Multi-PO consolidated linkedPoIds) WITHOUT touching any header/cost/doc field!
+          // Auto-preload items scoped STRICTLY to this reception's matched Operation Group (e.g. Op49 only, NOT Op50)
+          // WITHOUT touching any header/cost/doc field already captured!
           const poIdsToLoad = resolvedLinkedPOs.map(p => p.id);
-          // Also check if primary PO has consolidated Multi-PO secondary IDs in FT_AMBIENTE
+          let matchedOpGroup = null;
           try {
             const { data: hostPoRow } = await supabase
               .from('purchase_orders')
@@ -308,9 +353,15 @@ export function useReceptionForm() {
               .maybeSingle();
             if (hostPoRow?.notes && String(hostPoRow.notes).includes('FT_AMBIENTE:')) {
               const ftShipments = extractShipmentsFromPO(hostPoRow);
+              const opGroups = groupShipmentsByOperation(ftShipments);
+              matchedOpGroup = matchReceptionToOperationGroup(reception, opGroups);
+              if (matchedOpGroup && !ftShipmentIdRef.current) {
+                ftShipmentIdRef.current = matchedOpGroup.primaryShipmentId;
+              }
+              const scopedShipments = matchedOpGroup ? matchedOpGroup.shipments : ftShipments;
               const extraConsolidatedIds = Array.from(
                 new Set(
-                  ftShipments
+                  scopedShipments
                     .flatMap(sh => Array.isArray(sh.linkedPoIds) ? sh.linkedPoIds : [])
                     .map(String)
                     .filter(id => id && !poIdsToLoad.map(String).includes(id))
@@ -330,10 +381,10 @@ export function useReceptionForm() {
               }
             }
           } catch {
-            // Best-effort Multi-PO detection
+            // Best-effort Multi-PO / Operation Group detection
           }
 
-          const preloadedItems = [];
+          const rawPreloadedItems = [];
           const fallbackAllItems = [];
           for (const pid of poIdsToLoad) {
             try {
@@ -343,17 +394,20 @@ export function useReceptionForm() {
                 allWarehouses,
                 { productsCatalog: productsRes.data || [] }
               );
-              preloadedItems.push(...fetchedPoItems);
+              rawPreloadedItems.push(...fetchedPoItems);
               fallbackAllItems.push(...fetchedAllItems);
             } catch (preloadErr) {
               console.warn('Auto-preload PO items failed for', pid, preloadErr);
             }
           }
+          const preloadedItems = scopeItemsToOperationGroup(rawPreloadedItems, matchedOpGroup);
           setItems(preloadedItems);
           if (preloadedItems.length > 0) {
             setPoLoadFeedback({
               type: 'success',
-              text: `Se precargaron ${preloadedItems.length} partidas desde la(s) PO(s) vinculadas sin modificar tus datos capturados.`,
+              text: matchedOpGroup?.operationNumber
+                ? `Se precargaron ${preloadedItems.length} partidas exclusivas de ${matchedOpGroup.operationNumber} sin modificar tus datos capturados.`
+                : `Se precargaron ${preloadedItems.length} partidas desde la(s) PO(s) vinculadas sin modificar tus datos capturados.`,
             });
           } else if (fallbackAllItems.length > 0) {
             setPoLoadFeedback({
@@ -555,8 +609,9 @@ export function useReceptionForm() {
     setLoadingPoItems(true);
     setPoLoadFeedback(null);
     try {
-      // Best-effort: detect Multi-PO consolidated IDs from primary PO FT_AMBIENTE without touching form
+      // Best-effort: detect this reception's matched Operation Group (e.g. Op49 only) and Multi-PO consolidated IDs
       const expandedPoIds = [...targetPoIds];
+      let matchedOpGroup = null;
       try {
         const { data: hostPoRow } = await supabase
           .from('purchase_orders')
@@ -565,9 +620,19 @@ export function useReceptionForm() {
           .maybeSingle();
         if (hostPoRow?.notes && String(hostPoRow.notes).includes('FT_AMBIENTE:')) {
           const ftShipments = extractShipmentsFromPO(hostPoRow);
+          const opGroups = groupShipmentsByOperation(ftShipments);
+          matchedOpGroup = matchReceptionToOperationGroup(
+            {
+              operation_number: form.operation_number,
+              bl_number: form.bl_number,
+              notes: ftShipmentIdRef.current ? `[FT_SHIPMENT:${ftShipmentIdRef.current}]` : '',
+            },
+            opGroups
+          );
+          const scopedShipments = matchedOpGroup ? matchedOpGroup.shipments : ftShipments;
           const extraIds = Array.from(
             new Set(
-              ftShipments
+              scopedShipments
                 .flatMap(sh => Array.isArray(sh.linkedPoIds) ? sh.linkedPoIds : [])
                 .map(String)
                 .filter(id => id && !expandedPoIds.map(String).includes(id))
@@ -592,15 +657,15 @@ export function useReceptionForm() {
           }
         }
       } catch {
-        // Ignore Multi-PO lookup error
+        // Ignore Multi-PO / Operation Group lookup error
       }
 
       const existingKeys = new Set(
         items.map(i => `${i.purchase_order_id || form.purchase_order_id || ''}::${i.product_id}`)
       );
 
-      const newRemaining = [];
-      const newAllFallback = [];
+      const rawRemaining = [];
+      const rawAllFallback = [];
       let totalFoundInDb = 0;
 
       for (const pid of expandedPoIds) {
@@ -608,15 +673,18 @@ export function useReceptionForm() {
           productsCatalog: products,
         });
         totalFoundInDb += res.allItems.length;
-        for (const row of res.remainingItems) {
-          const key = `${row.purchase_order_id || ''}::${row.product_id}`;
-          if (!existingKeys.has(key)) newRemaining.push(row);
-        }
-        for (const row of res.allItems) {
-          const key = `${row.purchase_order_id || ''}::${row.product_id}`;
-          if (!existingKeys.has(key)) newAllFallback.push(row);
-        }
+        rawRemaining.push(...res.remainingItems);
+        rawAllFallback.push(...res.allItems);
       }
+
+      const scopedRemaining = scopeItemsToOperationGroup(rawRemaining, matchedOpGroup);
+      const scopedAllFallback = scopeItemsToOperationGroup(rawAllFallback, matchedOpGroup);
+      const newRemaining = scopedRemaining.filter(
+        row => !existingKeys.has(`${row.purchase_order_id || ''}::${row.product_id}`)
+      );
+      const newAllFallback = scopedAllFallback.filter(
+        row => !existingKeys.has(`${row.purchase_order_id || ''}::${row.product_id}`)
+      );
 
       if (newRemaining.length > 0) {
         setItems(prev => [...prev, ...newRemaining]);
@@ -740,8 +808,20 @@ export function useReceptionForm() {
   };
 
   const handleWarehouseChange = (whId) => {
+    const prevWhId = form.warehouse_id;
     const matchDist = distributors.find(d => d.assigned_warehouse_id === whId);
     setForm(f => ({ ...f, warehouse_id: whId, distributor_id: matchDist?.id || '' }));
+    // Keep all items that followed the previous header warehouse (or had no warehouse) synced with the new header warehouse,
+    // while preserving any row where the user explicitly selected a different branch (multibodega).
+    if (form.status !== 'completed') {
+      setItems(prev =>
+        prev.map(item =>
+          !item.warehouse_id || item.warehouse_id === prevWhId
+            ? { ...item, warehouse_id: whId }
+            : item
+        )
+      );
+    }
   };
 
   const handleProductSearch = (q) => {
@@ -1008,6 +1088,9 @@ export function useReceptionForm() {
     if (linkedPOs.length > 1) {
       const poListTag = `[Full - POs vinculadas: ${linkedPOs.map(p => p.po_number).join(' / ')}]`;
       notes = notes ? `${poListTag}\n${notes}` : poListTag;
+    }
+    if (ftShipmentIdRef.current) {
+      notes = embedShipmentIdInReceptionNotes(notes, ftShipmentIdRef.current) || '';
     }
     return notes || null;
   };

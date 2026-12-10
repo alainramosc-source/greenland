@@ -5,6 +5,18 @@ const concepts = ['DTA', 'IGI', 'IVA de importación', 'PRV', 'IVA de PRV'];
 const standardRates = { DTA: '8', 'IVA de importación': '16', 'IVA de PRV': '16' };
 const toCents = (value) => Math.round(Number(value) * 100);
 
+// Real 2026 CFDI concept template for new Costing / Quoter sheets (exact BSL & Terminal SAT descriptions)
+export const REAL_2026_AGENCY_EXPENSE_TEMPLATE = [
+  { id: 'maniobras_terminal', name: 'MANIOBRAS TERMINAL (Descarga, Entrega, Ctrl Doc, Muellaje, ISPS)', amount: '0', basis: 'cbm' },
+  { id: 'entrega_vacio', name: 'ENTREGA DE CONTENEDOR VACÍO EN PATIO (CIMA/Impala/Patio)', amount: '0', basis: 'cbm' },
+  { id: 'honorarios', name: 'HONORARIOS', amount: '0', basis: 'value' },
+  { id: 'serv_comp', name: 'SERVICIO COMPLEMENTARIO', amount: '0', basis: 'value' },
+  { id: 'val_ped', name: 'VALIDACION Y PEDIMENTO', amount: '0', basis: 'value' },
+  { id: 'cove', name: 'COVE', amount: '0', basis: 'value' },
+  { id: 'digitalizacion', name: 'DIGITALIZACION', amount: '0', basis: 'value' },
+  { id: 'cnt', name: 'CNT', amount: '0', basis: 'value' },
+];
+
 export const DEFAULT_AGENCY_EXPENSES = [
   { id: 'recep_1', name: 'RECEP CNTR (Contenedor 1)', amount: '3714.81', basis: 'cbm' },
   { id: 'recep_2', name: 'RECEP CNTR (Contenedor 2)', amount: '3714.81', basis: 'cbm' },

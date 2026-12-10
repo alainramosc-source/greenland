@@ -189,18 +189,46 @@ export function getDefaultImporterProfile(overrides = {}) {
   if (!Array.isArray(merged.terminalTariffs) || merged.terminalTariffs.length === 0) {
     merged.terminalTariffs = DEFAULT_TERMINAL_TARIFFS;
   } else {
-    // Auto-migrate legacy pre-SEMAR-2026 placeholder terminal tariffs (missing storageAdminControlFee)
+    // Auto-migrate legacy placeholder tariffs (TIMSA & APM LZC) to real 2026 CFDI values,
+    // keep Contecon & SSA SEMAR 2026 tariffs intact (only filling missing emptyReturnPerContainer),
+    // and ensure Hutchison LCT (lct_lzc) is available in the selector.
     const defaultById = new Map(DEFAULT_TERMINAL_TARIFFS.map((t) => [t.id, t]));
     merged.terminalTariffs = merged.terminalTariffs.map((t) => {
       const official = defaultById.get(t?.id);
-      if (official && t.storageAdminControlFee === undefined) {
+      if (!official) return t;
+      const isLegacyTimsaPlaceholder =
+        t?.id === 'timsa_mzo' &&
+        (Number(t.baseHandlingPerContainer) === 9800 ||
+          (Number(t.storageAdminControlFee) === 4800 &&
+            Number(t.storageBrackets?.[0]?.dailyRate) === 3050));
+      const isLegacyApmLzcPlaceholder =
+        t?.id === 'apm_lzc' &&
+        Number(t.storageAdminControlFee) === 4600 &&
+        Number(t.baseHandlingPerContainer) === 9600;
+      if (
+        t.storageAdminControlFee === undefined ||
+        isLegacyTimsaPlaceholder ||
+        isLegacyApmLzcPlaceholder
+      ) {
         return {
           ...official,
           storageBrackets: official.storageBrackets.map((b) => ({ ...b })),
         };
       }
+      if (t.emptyReturnPerContainer === undefined && official.emptyReturnPerContainer != null) {
+        return { ...t, emptyReturnPerContainer: official.emptyReturnPerContainer };
+      }
       return t;
     });
+    if (!merged.terminalTariffs.some((t) => t?.id === 'lct_lzc')) {
+      const lctDef = defaultById.get('lct_lzc');
+      if (lctDef) {
+        merged.terminalTariffs = [
+          ...merged.terminalTariffs,
+          { ...lctDef, storageBrackets: lctDef.storageBrackets.map((b) => ({ ...b })) },
+        ];
+      }
+    }
   }
   return merged;
 }
@@ -2692,4 +2720,148 @@ export function buildShipmentDocStoragePath(receptionId, shipmentId, slotType, e
   const cleanExt = String(ext || 'pdf').replace(/[^A-Za-z0-9]/g, '') || 'pdf';
   const uniq = `${Date.now()}${String(Math.floor(Math.random() * 1000)).padStart(3, '0')}`;
   return `${receptionId}/sh_${safeSh}/${slotType}_${uniq}.${cleanExt}`;
+}
+
+// ─── Per-Operation Pre-Reception Isolation (1 Op# = 1 Independent Reception) ──────────
+const RECEPTION_SHIPMENT_TAG_REGEX = /\[FT_SHIPMENT:([A-Za-z0-9_-]+)\]/;
+const RECEPTION_SHIPMENT_TAG_GLOBAL = /\s*\[FT_SHIPMENT:[^\]]*\]/g;
+
+function normalizeOpKey(rawOp = '') {
+  const s = String(rawOp || '').trim();
+  if (!s) return '';
+  return s.replace(/^op\s*/i, 'op').replace(/\s+/g, '').toLowerCase();
+}
+
+export function extractShipmentIdFromReceptionNotes(notes = '') {
+  const m = String(notes || '').match(RECEPTION_SHIPMENT_TAG_REGEX);
+  return m ? m[1] : null;
+}
+
+export function stripShipmentTagFromReceptionNotes(notes = '') {
+  return String(notes || '').replace(RECEPTION_SHIPMENT_TAG_GLOBAL, '').trim();
+}
+
+export function embedShipmentIdInReceptionNotes(notes = '', shipmentId = '') {
+  const cleanNotes = stripShipmentTagFromReceptionNotes(notes);
+  const safeSh = String(shipmentId || '').replace(/[^A-Za-z0-9_-]/g, '');
+  if (!safeSh) return cleanNotes || null;
+  const tag = `[FT_SHIPMENT:${safeSh}]`;
+  return cleanNotes ? `${cleanNotes}\n${tag}` : tag;
+}
+
+/**
+ * Groups shipments of a PO by operational arrival (1 Op# = 1 Reception):
+ * - Same operationNumber (e.g. Op47 split into -00 / -01 dispatches) -> stay together in 1 reception
+ * - Different operationNumber (e.g. Op49 vs Op50) or different BL -> separate independent receptions!
+ */
+export function groupShipmentsByOperation(shipments = []) {
+  const list = Array.isArray(shipments) ? shipments : [];
+  const groupsMap = new Map();
+
+  for (const sh of list) {
+    if (!sh) continue;
+    const shId = String(sh.shipmentId || 'emb-1');
+    const opNorm = normalizeOpKey(sh.operationNumber);
+    const blNorm = String(sh.blNumber || '').trim().toLowerCase();
+    const key = opNorm ? `op:${opNorm}` : blNorm ? `bl:${blNorm}` : `sh:${shId}`;
+
+    let grp = groupsMap.get(key);
+    if (!grp) {
+      grp = {
+        groupKey: key,
+        primaryShipmentId: shId,
+        shipmentIds: [],
+        shipments: [],
+      };
+      groupsMap.set(key, grp);
+    }
+    if (!grp.shipmentIds.includes(shId)) grp.shipmentIds.push(shId);
+    grp.shipments.push(sh);
+  }
+
+  return Array.from(groupsMap.values()).map((grp) => {
+    const ops = Array.from(
+      new Set(grp.shipments.map((s) => String(s.operationNumber || '').trim()).filter(Boolean))
+    );
+    const containers = Array.from(
+      new Set(
+        grp.shipments
+          .flatMap((s) => (s.containers || []).map((c) => String(c.containerNumber || '').trim()))
+          .filter(Boolean)
+      )
+    );
+    const bls = Array.from(
+      new Set(grp.shipments.map((s) => String(s.blNumber || '').trim()).filter(Boolean))
+    );
+    const brokerRefs = Array.from(
+      new Set(grp.shipments.map((s) => String(s.customsBrokerRef || '').trim()).filter(Boolean))
+    );
+    const pedimentos = Array.from(
+      new Set(grp.shipments.map((s) => String(s.mve?.pedimentoNumber || '').trim()).filter(Boolean))
+    );
+    const invoices = Array.from(
+      new Set(grp.shipments.map((s) => String(s.invoiceNumber || '').trim()).filter(Boolean))
+    );
+    const totalContainerPackages = grp.shipments.reduce(
+      (sum, s) => sum + (s.containers || []).reduce((cs, c) => cs + (Number(c.packages) || 0), 0),
+      0
+    );
+    const primarySh = grp.shipments[0] || {};
+    return {
+      ...grp,
+      operationNumber: ops.join(' / ') || null,
+      containerNumbers: containers,
+      containerLabel: containers.join(' / ') || null,
+      blNumber: bls.join(' / ') || null,
+      customsBrokerRef: brokerRefs.join(' / ') || null,
+      pedimentoNumber: pedimentos.join(' / ') || null,
+      invoiceNumbers: invoices,
+      totalContainerPackages,
+      stage: primarySh.stage || null,
+    };
+  });
+}
+
+/**
+ * Matches a container_receptions row to its specific Operation Group within a PO.
+ */
+export function matchReceptionToOperationGroup(reception = {}, groups = []) {
+  const list = Array.isArray(groups) ? groups : [];
+  if (list.length === 0) return null;
+
+  const taggedShId = extractShipmentIdFromReceptionNotes(reception?.notes);
+  if (taggedShId) {
+    const byTag = list.find((g) => g.shipmentIds.includes(taggedShId));
+    if (byTag) return byTag;
+  }
+
+  const recOp = normalizeOpKey(reception?.operation_number);
+  if (recOp && !recOp.includes('/')) {
+    const byOp = list.find((g) => normalizeOpKey(g.operationNumber) === recOp);
+    if (byOp) return byOp;
+  }
+
+  const recBl = String(reception?.bl_number || '').trim().toLowerCase();
+  if (recBl && !recBl.includes('/')) {
+    const byBl = list.find((g) => String(g.blNumber || '').trim().toLowerCase() === recBl);
+    if (byBl) return byBl;
+  }
+
+  if (list.length === 1) return list[0];
+  return null;
+}
+
+/**
+ * Builds the scoped draft header patch for a single Operation Group (never mixes sibling Ops!).
+ */
+export function buildDraftReceptionPatchForGroup(group = {}, existingNotes = '') {
+  const patch = {
+    notes: embedShipmentIdInReceptionNotes(existingNotes, group.primaryShipmentId),
+  };
+  if (group.operationNumber) patch.operation_number = group.operationNumber;
+  if (group.containerLabel) patch.container_label = group.containerLabel;
+  if (group.blNumber) patch.bl_number = group.blNumber;
+  if (group.customsBrokerRef) patch.customs_broker_ref = group.customsBrokerRef;
+  if (group.pedimentoNumber) patch.pedimento_number = group.pedimentoNumber;
+  return patch;
 }

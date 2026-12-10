@@ -62,7 +62,7 @@ export default async function ForeignTradePage() {
       .order('created_at', { ascending: false }),
     supabase
       .from('container_receptions')
-      .select('id, purchase_order_id, operation_number, customs_broker_ref, bl_number, status, docs:reception_documents(*)')
+      .select('id, purchase_order_id, operation_number, customs_broker_ref, bl_number, notes, status, docs:reception_documents(*)')
       .order('created_at', { ascending: false }),
   ]);
 

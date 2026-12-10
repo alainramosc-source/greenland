@@ -9,6 +9,7 @@ import {
 import {
   PRESET_SCENARIOS,
   DEFAULT_AGENCY_EXPENSES,
+  REAL_2026_AGENCY_EXPENSE_TEMPLATE,
   calculateExcelWorkbookModel,
   inferProductFamily,
 } from '@/lib/comercio-exterior/pedimento-review.mjs';
@@ -29,6 +30,11 @@ import {
   computeMveSummary,
   crossAuditMveAgainstProforma,
 } from '@/lib/comercio-exterior/mve.mjs';
+import {
+  DEFAULT_TERMINAL_TARIFFS,
+  buildRealisticBrokerExpenseLines,
+} from '@/lib/comercio-exterior/customs-clearance.mjs';
+import { countContainersFromLabel } from '@/lib/comercio-exterior/freight-analytics.mjs';
 import { createClient } from '@/utils/supabase/client';
 import OperationAmbienteView from './OperationAmbienteView';
 import ImporterProfileSettingsView from './ImporterProfileSettingsView';
@@ -164,7 +170,7 @@ function createBlankSheet(id, operationRef = '') {
     ivaRatePct: '16',
     allocationMode: 'hybrid_cbm',
     lines: [],
-    agencyExpenses: DEFAULT_AGENCY_EXPENSES.map((e) => ({ ...e, amount: '0' })),
+    agencyExpenses: REAL_2026_AGENCY_EXPENSE_TEMPLATE.map((e) => ({ ...e, amount: '0' })),
   };
 }
 
@@ -203,6 +209,8 @@ export default function ImportCostingForm({
   const [exportingExcel, setExportingExcel] = useState(false);
   const [showPasteProforma, setShowPasteProforma] = useState(false);
   const [proformaPasteText, setProformaPasteText] = useState('');
+  const [budgetTerminalId, setBudgetTerminalId] = useState('timsa_mzo');
+  const [budgetContainerCount, setBudgetContainerCount] = useState('');
 
   const scenario = useMemo(
     () => sheets.find((s) => s.id === activeSheetId) || sheets[0],
@@ -3498,6 +3506,68 @@ export default function ImportCostingForm({
                     <Plus className="w-3.5 h-3.5" /> Agregar concepto
                   </button>
                 </div>
+              </div>
+
+              {/* 1-Click Real 2026 Broker Advance Budgeter (Terminal + Empty Container Return + BSL) */}
+              <div className="p-2.5 rounded-xl bg-emerald-50/70 border border-emerald-200/80 flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="font-extrabold text-emerald-950">
+                    Presupuesto Real 2026 (Terminal + Vacíos + BSL):
+                  </span>
+                  <select
+                    aria-label="Terminal para presupuesto de gastos reales"
+                    value={budgetTerminalId}
+                    onChange={(e) => setBudgetTerminalId(e.target.value)}
+                    className="px-2 py-1 rounded-lg border border-emerald-300 bg-white text-[11px] font-bold text-slate-800"
+                  >
+                    {(importerProfile?.terminalTariffs || DEFAULT_TERMINAL_TARIFFS).map((t) => (
+                      <option key={t.id} value={t.id}>
+                        {t.name}
+                      </option>
+                    ))}
+                  </select>
+                  <label className="inline-flex items-center gap-1 font-bold text-emerald-900">
+                    <span>Ctrs:</span>
+                    <input
+                      type="number"
+                      min="1"
+                      max="20"
+                      value={
+                        budgetContainerCount !== ''
+                          ? budgetContainerCount
+                          : String(Math.max(1, countContainersFromLabel(scenario.containers).count || 2))
+                      }
+                      onChange={(e) => setBudgetContainerCount(e.target.value)}
+                      className="w-12 px-1.5 py-1 rounded-lg border border-emerald-300 bg-white font-mono font-black text-center text-[11px]"
+                    />
+                  </label>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const ctrs = Math.max(
+                      1,
+                      Number(
+                        budgetContainerCount !== ''
+                          ? budgetContainerCount
+                          : countContainersFromLabel(scenario.containers).count || 2
+                      ) || 2
+                    );
+                    const lines = buildRealisticBrokerExpenseLines({
+                      terminalId: budgetTerminalId,
+                      terminalTariffs: importerProfile?.terminalTariffs || DEFAULT_TERMINAL_TARIFFS,
+                      containerCount: ctrs,
+                      includeVat: model.agencyExpensesIncludeVat,
+                    });
+                    setField('agencyExpenses', lines);
+                    showToast(
+                      `Presupuesto 2026 cargado (${ctrs} cnt · incluye maniobras terminal, entrega de vacíos en patio y BSL)`
+                    );
+                  }}
+                  className="px-2.5 py-1 rounded-lg bg-[#6a9a04] hover:bg-[#5c8603] text-white text-[11px] font-extrabold border-none cursor-pointer"
+                >
+                  Precargar Fondos AA
+                </button>
               </div>
 
               <div className="border border-slate-200 rounded-xl divide-y divide-slate-100 max-h-72 overflow-y-auto">

@@ -15,6 +15,10 @@ import {
   Sparkles,
   FileText,
   Scale,
+  Code2,
+  Archive,
+  KeyRound,
+  Eye,
 } from 'lucide-react';
 import {
   MVE_VALUATION_METHODS,
@@ -28,6 +32,12 @@ import {
   buildVucemE2CaptureText,
   downloadMveFormatoE2Pdf,
 } from '@/lib/comercio-exterior/mve.mjs';
+import {
+  validateMveForVucemXml,
+  buildVucemMveSoapXml,
+  computeMveArchiveCompliance,
+  buildMveArchiveManifest,
+} from '@/lib/comercio-exterior/mve-vucem.mjs';
 
 const fmtMxn = (v) =>
   `$${Number(v || 0).toLocaleString('es-MX', {
@@ -108,7 +118,10 @@ export default function MvePanel({
 }) {
   const [expanded, setExpanded] = useState(false);
   const [copiedVucem, setCopiedVucem] = useState(false);
+  const [copiedCadena, setCopiedCadena] = useState(false);
+  const [showXmlPreview, setShowXmlPreview] = useState(false);
   const [exportingPdf, setExportingPdf] = useState(false);
+  const [exportingArchive, setExportingArchive] = useState(false);
   const [convertingVucem, setConvertingVucem] = useState(false);
   const [vucemAuditResult, setVucemAuditResult] = useState(null);
 
@@ -138,6 +151,40 @@ export default function MvePanel({
   const readiness = useMemo(
     () =>
       evaluateMveArt81Readiness({
+        ambiente,
+        mveSummary: summary,
+        shipmentDocs,
+        supplierContract,
+      }),
+    [ambiente, summary, shipmentDocs, supplierContract]
+  );
+
+  const xmlValidation = useMemo(
+    () =>
+      validateMveForVucemXml({
+        ambiente,
+        mveSummary: summary,
+        importerProfile,
+        broker: brokerObj,
+      }),
+    [ambiente, summary, importerProfile, brokerObj]
+  );
+
+  const soapPayload = useMemo(
+    () =>
+      buildVucemMveSoapXml({
+        po,
+        ambiente,
+        mveSummary: summary,
+        importerProfile,
+        broker: brokerObj,
+      }),
+    [po, ambiente, summary, importerProfile, brokerObj]
+  );
+
+  const archiveCompliance = useMemo(
+    () =>
+      computeMveArchiveCompliance({
         ambiente,
         mveSummary: summary,
         shipmentDocs,
@@ -229,6 +276,67 @@ export default function MvePanel({
       onNotify?.('Error al generar PDF E2: ' + (err?.message || 'Error'));
     } finally {
       setExportingPdf(false);
+    }
+  };
+
+  const handleDownloadVucemXml = () => {
+    const safeRef = String(ambiente.operationNumber || ambiente.invoiceNumber || po.po_number || 'MVE')
+      .replace(/[^A-Za-z0-9_-]/g, '_');
+    const fileName = `MVE_VUCEM_SOAP_E2_${safeRef}.xml`;
+    const blob = new Blob([soapPayload.xml], { type: 'application/xml;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = fileName;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 4000);
+    onNotify?.(
+      xmlValidation.isValidForXml
+        ? `XML VUCEM Formato E2 descargado: ${fileName}`
+        : `XML borrador descargado (${fileName}) — corrige las observaciones antes de firmar en VUCEM`
+    );
+  };
+
+  const handleCopyCadenaOriginal = async () => {
+    try {
+      await navigator.clipboard.writeText(soapPayload.cadenaOriginal);
+      setCopiedCadena(true);
+      setTimeout(() => setCopiedCadena(false), 2500);
+      onNotify?.('Cadena Original (||...||) copiada — lista para sellar con e.firma RSA-SHA256');
+    } catch {
+      onNotify?.('No se pudo copiar la Cadena Original');
+    }
+  };
+
+  const handleDownloadArchiveManifest = async () => {
+    setExportingArchive(true);
+    try {
+      const manifest = await buildMveArchiveManifest({
+        po,
+        ambiente,
+        supplier,
+        importerProfile,
+        broker: brokerObj,
+        shipmentDocs,
+        supplierContract,
+      });
+      const safeRef = String(ambiente.operationNumber || ambiente.invoiceNumber || po.po_number || 'MVE')
+        .replace(/[^A-Za-z0-9_-]/g, '_');
+      const fileName = `MVE_Expediente_5Anos_${safeRef}.json`;
+      const blob = new Blob([JSON.stringify(manifest, null, 2)], {
+        type: 'application/json;charset=utf-8',
+      });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = fileName;
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(url), 4000);
+      onNotify?.(`Manifiesto digital 5 años descargado con huella SHA-256: ${fileName}`);
+    } catch (err) {
+      onNotify?.('Error al generar manifiesto de archivo: ' + (err?.message || 'Error'));
+    } finally {
+      setExportingArchive(false);
     }
   };
 
@@ -1250,6 +1358,177 @@ export default function MvePanel({
                   </div>
                 )}
               </div>
+            </div>
+          </div>
+
+          {/* 5. MVE FASE 2: XML Oficial VUCEM (SOAP / e.firma) y Archivo Digital 5 Años (Art. 59 III LA · Art. 30 CFF) */}
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 pt-2 border-t border-slate-200">
+            {/* Left 7 cols: Official VUCEM SOAP XML + Cadena Original + e.firma prep */}
+            <div className="lg:col-span-7 p-4 rounded-xl bg-slate-900 text-slate-100 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <Code2 className="w-4 h-4 text-[#a3e635]" />
+                  <span className="text-[11px] font-black uppercase tracking-wider text-white">
+                    5. Fase 2 · XML Oficial VUCEM (SOAP E2 · e.firma)
+                  </span>
+                </div>
+                <span
+                  className={`px-2 py-0.5 rounded-full text-[10px] font-black ${
+                    xmlValidation.isValidForXml
+                      ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40'
+                      : 'bg-amber-500/20 text-amber-200 border border-amber-500/40'
+                  }`}
+                >
+                  {xmlValidation.isValidForXml
+                    ? '✓ Esquema VUCEM válido'
+                    : `${xmlValidation.errors.length} campo(s) pendiente(s)`}
+                </span>
+              </div>
+
+              <p className="text-[11px] text-slate-300 m-0 leading-relaxed">
+                Genera el sobre <strong>SOAP 1.1 (IngresoManifestacionService)</strong> con la{' '}
+                <strong className="text-white">Cadena Original</strong> pre-calculada en formato oficial{' '}
+                <code>||...||</code> y catálogos VUCEM (<code>VALADU</code>, <code>FORPAG</code>,{' '}
+                <code>INCRE</code>, <code>TIPINC</code>). Por seguridad fiscal, tus llaves privadas{' '}
+                <strong>e.firma (.key) nunca se suben al servidor</strong>.
+              </p>
+
+              {/* Blocking Validation Errors / Warnings */}
+              {xmlValidation.errors.length > 0 && (
+                <div className="p-2.5 rounded-lg bg-rose-950/60 border border-rose-500/40 text-[11px] text-rose-200 space-y-1">
+                  <div className="font-black text-rose-300 flex items-center gap-1">
+                    <AlertTriangle className="w-3.5 h-3.5" />
+                    <span>Requisitos faltantes antes de firmar en VUCEM:</span>
+                  </div>
+                  <ul className="m-0 pl-4 space-y-0.5">
+                    {xmlValidation.errors.map((err, idx) => (
+                      <li key={idx}>{err}</li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+
+              {xmlValidation.warnings.length > 0 && (
+                <div className="p-2 rounded-lg bg-amber-950/50 border border-amber-500/30 text-[10px] text-amber-200 space-y-0.5">
+                  {xmlValidation.warnings.map((w, idx) => (
+                    <div key={idx}>• {w}</div>
+                  ))}
+                </div>
+              )}
+
+              {/* Action Buttons */}
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={handleDownloadVucemXml}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#6a9a04] hover:bg-[#5c8603] text-white text-xs font-extrabold border-none cursor-pointer"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  Descargar XML VUCEM (SOAP E2)
+                </button>
+                <button
+                  type="button"
+                  onClick={handleCopyCadenaOriginal}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-100 border border-slate-600 text-xs font-bold cursor-pointer"
+                >
+                  <KeyRound className="w-3.5 h-3.5 text-[#a3e635]" />
+                  {copiedCadena ? '✓ Cadena Original copiada' : 'Copiar Cadena Original (e.firma)'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setShowXmlPreview((v) => !v)}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-600 text-xs font-bold cursor-pointer"
+                >
+                  <Eye className="w-3.5 h-3.5" />
+                  {showXmlPreview ? 'Ocultar XML' : 'Vista Previa XML'}
+                </button>
+              </div>
+
+              {/* Cadena Original Preview */}
+              <div className="p-2 rounded-lg bg-slate-950 border border-slate-800 font-mono text-[10px] text-emerald-300 break-all max-h-20 overflow-y-auto">
+                {soapPayload.cadenaOriginal}
+              </div>
+
+              {/* Expandable Full SOAP XML Preview */}
+              {showXmlPreview && (
+                <pre className="p-3 rounded-lg bg-slate-950 border border-slate-700 font-mono text-[10px] text-sky-200 overflow-x-auto max-h-64 m-0 whitespace-pre">
+                  {soapPayload.xml}
+                </pre>
+              )}
+            </div>
+
+            {/* Right 5 cols: 5-Year Digital Archive Compliance (Art. 59 III LA · Art. 30 CFF) */}
+            <div className="lg:col-span-5 p-4 rounded-xl bg-emerald-50/70 border border-emerald-200 space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5">
+                  <Archive className="w-4 h-4 text-emerald-700" />
+                  <span className="text-[11px] font-black uppercase tracking-wider text-emerald-950">
+                    Archivo Digital 5 Años (Art. 59 LA · Art. 30 CFF)
+                  </span>
+                </div>
+                <span className="px-2 py-0.5 rounded-full bg-white border border-emerald-300 text-[10px] font-mono font-black text-emerald-800">
+                  {archiveCompliance.completedPillars}/{archiveCompliance.totalPillars} pilares
+                </span>
+              </div>
+
+              <div className="grid grid-cols-2 gap-2 text-xs">
+                <div>
+                  <label className="block text-[10px] font-bold text-emerald-900 mb-0.5">
+                    Fecha Transmisión VUCEM
+                  </label>
+                  <input
+                    type="date"
+                    value={mve.transmittedAt || ''}
+                    onChange={(e) => patchMve({ transmittedAt: e.target.value })}
+                    className="w-full px-2 py-1.5 rounded-lg border border-emerald-300 bg-white font-mono text-[11px] text-slate-800"
+                  />
+                </div>
+                <div className="p-2 rounded-lg bg-white border border-emerald-200 flex flex-col justify-center">
+                  <span className="text-[9px] font-bold uppercase text-slate-500">
+                    Resguardo Obligatorio Hasta
+                  </span>
+                  <span className="font-mono font-black text-xs text-emerald-900">
+                    {archiveCompliance.retentionUntilDate || 'Captura fecha'}
+                  </span>
+                  {archiveCompliance.daysRemaining != null && archiveCompliance.daysRemaining > 0 && (
+                    <span className="text-[10px] text-emerald-700 font-semibold">
+                      {archiveCompliance.daysRemaining.toLocaleString('es-MX')} días restantes
+                    </span>
+                  )}
+                </div>
+              </div>
+
+              <div className="divide-y divide-emerald-200/70 bg-white border border-emerald-200 rounded-lg overflow-hidden text-[11px]">
+                {archiveCompliance.pillars.map((p) => (
+                  <div key={p.id} className="px-2.5 py-1.5 flex items-center justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="font-bold text-slate-800">{p.label}</div>
+                      <div className="text-[10px] text-slate-500 truncate">{p.detail}</div>
+                    </div>
+                    <span
+                      className={`shrink-0 px-1.5 py-0.5 rounded text-[10px] font-black ${
+                        p.ok
+                          ? 'bg-emerald-100 text-emerald-800'
+                          : 'bg-amber-100 text-amber-900'
+                      }`}
+                    >
+                      {p.ok ? '✓ OK' : 'Falta'}
+                    </span>
+                  </div>
+                ))}
+              </div>
+
+              <button
+                type="button"
+                onClick={handleDownloadArchiveManifest}
+                disabled={exportingArchive}
+                className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-extrabold border-none cursor-pointer disabled:opacity-60"
+              >
+                <Archive className="w-3.5 h-3.5" />
+                {exportingArchive
+                  ? 'Sellando huella SHA-256...'
+                  : 'Descargar Manifiesto Archivo 5 Años (.json + SHA-256)'}
+              </button>
             </div>
           </div>
         </div>

@@ -1850,3 +1850,276 @@ describe('Consolidación Multi-PO (2+ POs en 1 Factura/BL + Parciales + Despacho
     expect(letterNoPrevio.containerList).toBe('WHSU5777319 y WHSU6822794');
   });
 });
+
+describe('MVE Phase 2 · VUCEM Official E2 SOAP XML, Cadena Original & 5-Year Digital Archive', () => {
+  test('validates VUCEM E2 schema, builds deterministic ||cadenaOriginal|| + SOAP XML, and computes 5-year Art. 30 CFF archive manifest with SHA-256', async () => {
+    const {
+      validateMveForVucemXml,
+      buildVucemCadenaOriginal,
+      buildVucemMveSoapXml,
+      computeMveArchiveCompliance,
+      buildMveArchiveManifest,
+    } = await import('@/lib/comercio-exterior/mve-vucem.mjs');
+
+    const importerProfile = {
+      rfc: 'GPR230911971',
+      name: 'GREENLAND PRODUCTS, S.A. DE C.V.',
+    };
+    const broker = {
+      rfc: 'RGR780101AA1',
+      name: 'ROBERTO ROCHA GONZALEZ',
+      agency: 'BSL Manzanillo',
+      patent: '3904',
+    };
+
+    const ambiente = {
+      operationNumber: 'Op51',
+      invoiceNumber: 'CI2026910F3-10O7',
+      invoiceDate: '2026-09-10',
+      etdDate: '2026-09-15',
+      blNumber: '025G868639',
+      incoterm: 'FOB',
+      vinculacion: 'NO',
+      customsOfficeCode: '510',
+      brokerPatent: '3772',
+      finalInvoiceTotalUsd: '49162.73',
+      oceanFreightPureUsd: '12000.00',
+      oceanCarrierChargesUsd: '250.00',
+      insuranceUsd: '101.00',
+      mve: {
+        coveNumber: 'COVE269X77M12',
+        mnvaFolio: 'MNVA260912345',
+        transmittedAt: '2026-12-09',
+        pedimentoNumber: '26 51 3772 6012345',
+        exchangeRate: '20.0000',
+        valuationMethod: '1',
+        noIndirectPaymentsConfirmed: true,
+        paidEntries: [
+          {
+            id: 'p1',
+            date: '2026-09-03',
+            amount: '14748.82',
+            currency: 'USD',
+            exchangeRate: '20.0000',
+            paymentForm: 'TE',
+            swiftRef: 'SWIFT-30PCT',
+          },
+        ],
+        payableEntries: [
+          {
+            id: 'pp1',
+            expectedDate: '2026-10-05',
+            amount: '34413.91',
+            currency: 'USD',
+            exchangeRate: '20.0000',
+            paymentForm: 'TE',
+            paymentMoment: '70% contra copia de BL',
+          },
+        ],
+        compensations: [
+          // Commercial discount (NOT an indirect payment per BSL048/2025 -> excluded from compensoPago XML)
+          {
+            id: 'comp-commercial',
+            subtype: 'commercial_quality_discount',
+            date: '2026-09-12',
+            amount: '300.00',
+            currency: 'USD',
+            paymentForm: 'CO',
+            reason: 'Descuento por cajas dañadas',
+          },
+        ],
+        eDocuments: [
+          { id: 'ed1', folio: '0170260088123', docType: 'SWIFT', description: 'Anticipo 30%' },
+        ],
+      },
+    };
+
+    // 1. Validation passes cleanly on complete payload
+    const validRes = validateMveForVucemXml({ ambiente, importerProfile, broker });
+    expect(validRes.isValidForXml).toBe(true);
+    expect(validRes.errors).toEqual([]);
+
+    // 2. Validation blocks missing RFC/COVE
+    const badRes = validateMveForVucemXml({
+      ambiente: { ...ambiente, mve: { ...ambiente.mve, coveNumber: '' } },
+      importerProfile: { rfc: 'BAD' },
+      broker,
+    });
+    expect(badRes.isValidForXml).toBe(false);
+    expect(badRes.errors.length).toBeGreaterThanOrEqual(2);
+
+    // 3. Deterministic cadenaOriginal & official SOAP 1.1 XML
+    const { cadenaOriginal } = buildVucemCadenaOriginal({ ambiente, importerProfile, broker });
+    expect(cadenaOriginal.startsWith('||GPR230911971|RGR780101AA1|TIPFIG.AA|0170260088123|COVE269X77M12|TIPINC.FOB|0|VALADU.VTM|')).toBe(true);
+    expect(cadenaOriginal.endsWith('||')).toBe(true);
+    expect(cadenaOriginal).toContain('INCRE.GS');
+    expect(cadenaOriginal).toContain('INCRE.SG');
+    expect(cadenaOriginal).not.toContain('Descuento por cajas dañadas');
+
+    const soap = buildVucemMveSoapXml({
+      po: { po_number: 'PO-20260903-14' },
+      ambiente,
+      importerProfile,
+      broker,
+    });
+    expect(soap.xml).toContain('<soapenv:Envelope');
+    expect(soap.xml).toContain('<ing:registroManifestacion>');
+    expect(soap.xml).toContain('<ing:cove>COVE269X77M12</ing:cove>');
+    expect(soap.xml).toContain('<ing:eDocument>0170260088123</ing:eDocument>');
+    expect(soap.xml).toContain(`<ing:cadenaOriginal>${cadenaOriginal}</ing:cadenaOriginal>`);
+    // Valor en Aduana MXN = (49162.73 + 12000 + 250 + 101) * 20 = 61513.73 * 20 = 1230274.60
+    expect(soap.xml).toContain('<ing:totalValorAduana>1230274.60</ing:totalValorAduana>');
+    expect(soap.xml).not.toContain('<ing:compensoPago>');
+
+    // 4. 5-Year Archive Compliance (Art. 59 III LA · Art. 30 CFF) + SHA-256 Manifest
+    const completeVaultDocs = [
+      { id: 'd1', file_type: 'invoice', file_name: 'CI.pdf', storage_path: 'rec/ci.pdf' },
+      { id: 'd2', file_type: 'bl', file_name: 'BL.pdf', storage_path: 'rec/bl.pdf' },
+      { id: 'd3', file_type: 'packing_list', file_name: 'PL.pdf', storage_path: 'rec/pl.pdf' },
+      { id: 'd4', file_type: 'swift_payment', file_name: 'SWIFT.pdf', storage_path: 'rec/swift.pdf' },
+      { id: 'd5', file_type: 'debit_note', file_name: 'DN.pdf', storage_path: 'rec/dn.pdf' },
+      { id: 'd6', file_type: 'pi_confirmation', file_name: 'PI.pdf', storage_path: 'rec/pi.pdf' },
+      { id: 'd7', file_type: 'mve_acuse', file_name: 'MVE_Acuse.pdf', storage_path: 'rec/mve.pdf' },
+      { id: 'd8', file_type: 'pedimento', file_name: 'Pedimento.pdf', storage_path: 'rec/ped.pdf' },
+    ];
+    const archive = computeMveArchiveCompliance({
+      ambiente,
+      shipmentDocs: completeVaultDocs,
+      referenceToday: '2026-12-09',
+    });
+    expect(archive.status).toBe('archived_compliant');
+    expect(archive.isArchiveComplete).toBe(true);
+    expect(archive.retentionUntilDate).toBe('2031-12-09');
+    expect(archive.daysRemaining).toBe(1826);
+
+    const manifest = await buildMveArchiveManifest({
+      po: { po_number: 'PO-20260903-14' },
+      ambiente,
+      supplier: { name: 'Guangdong Freeman Outdoor Co., Ltd.', taxId: '91441900684402018R' },
+      importerProfile,
+      broker,
+      shipmentDocs: completeVaultDocs,
+    });
+    expect(manifest.schemaVersion).toBe('greenland-mve-archive-v2');
+    expect(manifest.vucem.soapXmlSha256).toMatch(/^[a-f0-9]{64}$/);
+    expect(manifest.vucem.cadenaOriginalSha256).toMatch(/^[a-f0-9]{64}$/);
+    expect(manifest.retention5Years.retentionUntilDate).toBe('2031-12-09');
+    expect(manifest.vaultDocumentsIndex).toHaveLength(8);
+  });
+
+  test('Per-Operation Pre-Reception Isolation: splits Op49 & Op50 on same PO into 2 independent receptions while keeping Op47 multi-dispatch tabs grouped in 1', async () => {
+    const {
+      groupShipmentsByOperation,
+      matchReceptionToOperationGroup,
+      buildDraftReceptionPatchForGroup,
+      extractShipmentIdFromReceptionNotes,
+      stripShipmentTagFromReceptionNotes,
+    } = await import('@/lib/comercio-exterior/operation-ambiente.mjs');
+
+    // Case 1: PO-20260903-56 has 2 distinct operations (Op49 arrived, Op50 still in Manzanillo)
+    const groups56 = groupShipmentsByOperation([
+      {
+        shipmentId: 'emb-1',
+        operationNumber: 'Op49',
+        blNumber: 'BL-OP49',
+        containers: [
+          { containerNumber: 'WHSU6958796', packages: 900 },
+          { containerNumber: 'HPCU5348463', packages: 900 },
+        ],
+      },
+      {
+        shipmentId: 'emb-2',
+        operationNumber: 'Op50',
+        blNumber: 'BL-OP50',
+        containers: [
+          { containerNumber: 'WHSU6629759', packages: 850 },
+          { containerNumber: 'WHSU8647659', packages: 850 },
+        ],
+      },
+    ]);
+    expect(groups56).toHaveLength(2);
+    expect(groups56[0].operationNumber).toBe('Op49');
+    expect(groups56[0].containerLabel).toBe('WHSU6958796 / HPCU5348463');
+    expect(groups56[0].totalContainerPackages).toBe(1800);
+    expect(groups56[1].operationNumber).toBe('Op50');
+    expect(groups56[1].containerLabel).toBe('WHSU6629759 / WHSU8647659');
+    expect(groups56[1].totalContainerPackages).toBe(1700);
+
+    const patch50 = buildDraftReceptionPatchForGroup(groups56[1], 'Nota usuario');
+    expect(patch50.operation_number).toBe('Op50');
+    expect(patch50.container_label).toBe('WHSU6629759 / WHSU8647659');
+    expect(extractShipmentIdFromReceptionNotes(patch50.notes)).toBe('emb-2');
+    expect(stripShipmentTagFromReceptionNotes(patch50.notes)).toBe('Nota usuario');
+
+    const matched50 = matchReceptionToOperationGroup({ notes: patch50.notes }, groups56);
+    expect(matched50.operationNumber).toBe('Op50');
+
+    // Case 2: Op47 split into 2 dispatch tabs (-00 and -01) under the SAME Op47 -> stays 1 reception!
+    const groups47 = groupShipmentsByOperation([
+      {
+        shipmentId: 'emb-1',
+        operationNumber: 'Op47',
+        blNumber: 'ONEYNB6BI3968900',
+        containers: [{ containerNumber: 'ONEU4822727', packages: 500 }],
+      },
+      {
+        shipmentId: 'emb-2',
+        operationNumber: 'Op47',
+        blNumber: 'ONEYNB6BI3968900',
+        containers: [{ containerNumber: 'TCNU6894371', packages: 500 }],
+      },
+    ]);
+    expect(groups47).toHaveLength(1);
+    expect(groups47[0].operationNumber).toBe('Op47');
+    expect(groups47[0].containerLabel).toBe('ONEU4822727 / TCNU6894371');
+    expect(groups47[0].shipmentIds).toEqual(['emb-1', 'emb-2']);
+  });
+
+  test('Calibrated 2026 Terminal Tariffs (TIMSA, APM LZC, Hutchison LCT) + Realistic Broker Advance Budget with Empty Container Return', async () => {
+    const {
+      DEFAULT_TERMINAL_TARIFFS,
+      buildRealisticBrokerExpenseLines,
+    } = await import('@/lib/comercio-exterior/customs-clearance.mjs');
+
+    const byId = Object.fromEntries(DEFAULT_TERMINAL_TARIFFS.map((t) => [t.id, t]));
+    // Contecon & SSA remain untouched per official 2026 SEMAR schedules
+    expect(byId.contecon_mzo.storageAdminControlFee).toBe(5367.11);
+    expect(byId.ssa_mzo.storageAdminControlFee).toBe(4869.92);
+    // TIMSA, APM LZC, and Hutchison LCT charge $0 Admin & Control
+    expect(byId.timsa_mzo.storageAdminControlFee).toBe(0);
+    expect(byId.timsa_mzo.baseHandlingPerContainer).toBe(9176.58);
+    expect(byId.apm_lzc.storageAdminControlFee).toBe(0);
+    expect(byId.apm_lzc.baseHandlingPerContainer).toBe(7877.79);
+    expect(byId.lct_lzc.storageAdminControlFee).toBe(0);
+    expect(byId.lct_lzc.baseHandlingPerContainer).toBe(9563.79);
+
+    // Full 2 ctrs on TIMSA (SIN IVA): Terminal (18,353.16) + Vacíos MZO (10,600) + BSL real 2026 Full (10,000 + 3,000 + 500 + 500 + 300 + 50 = 14,350) = 43,303.16
+    const timsaLines = buildRealisticBrokerExpenseLines({
+      terminalId: 'timsa_mzo',
+      containerCount: 2,
+      includeVat: false,
+    });
+    const timsaSum = Math.round(timsaLines.reduce((s, r) => s + Number(r.amount), 0) * 100) / 100;
+    expect(timsaLines.some((r) => r.id === 'entrega_vacio' && Number(r.amount) === 10600)).toBe(true);
+    expect(timsaLines.some((r) => r.id === 'serv_comp' && Number(r.amount) === 3000)).toBe(true);
+    expect(timsaLines.some((r) => r.id === 'val_ped' && r.name === 'VALIDACION Y PEDIMENTO')).toBe(true);
+    expect(timsaSum).toBe(43303.16);
+
+    // 1-container Sencillo on APM LZC (SIN IVA): Terminal (7,877.79) + Vacío (2,149) + BSL Sencillo (5,000 + 1,500 + 500 + 500 + 300 + 50 = 7,850) = 17,876.79
+    const apmSingle = buildRealisticBrokerExpenseLines({
+      terminalId: 'apm_lzc',
+      containerCount: 1,
+      includeVat: false,
+    });
+    expect(apmSingle.some((r) => r.id === 'honorarios' && Number(r.amount) === 5000)).toBe(true);
+    expect(apmSingle.some((r) => r.id === 'serv_comp' && Number(r.amount) === 1500)).toBe(true);
+
+    // Full 2 ctrs on APM LZC (con 16% IVA for exact cash wire to BSL):
+    const apmLinesVat = buildRealisticBrokerExpenseLines({
+      terminalId: 'apm_lzc',
+      containerCount: 2,
+      includeVat: true,
+    });
+    expect(apmLinesVat.some((r) => r.id === 'entrega_vacio' && Number(r.amount) === 4985.68)).toBe(true);
+  });
+});

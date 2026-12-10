@@ -88,6 +88,7 @@ export const DEFAULT_TERMINAL_TARIFFS = [
     freeDays: 7,
     ivaRate: 0.16,
     baseHandlingPerContainer: 9959.47, // 3.1 Muelle-Patio 4632.82 + 4.1 Entrega SPF 4052.38 + Muellaje 40ft 289.26 + 12.18 Ctrl Doc 858.01 + 12.21 Trazab 127.00
+    emptyReturnPerContainer: 5300, // Mediana 2026 patios Manzanillo (CIMA $5,500 / Impala $5,300 / Express Port & PTD $5,000 SIN IVA)
     previoPerContainer: 3746.12, // 7.1 Previo ocular (7.2 Previo en ruta: 3405.39)
     rojoInspectionPerContainer: 7730.78, // 7.5 Desconsolidación y consolidación
     storageAdminControlFee: 5367.11, // 6.1 Servicio de Administración y Control (cargo único por contenedor al exceder 7 días libres)
@@ -100,18 +101,19 @@ export const DEFAULT_TERMINAL_TARIFFS = [
     name: 'TIMSA Manzanillo',
     portCode: '160',
     portLabel: 'Manzanillo (160)',
-    tariffYear: '2026',
+    tariffYear: '2026 (CFDI TIMSA)',
     currency: 'MXN',
     freeDays: 7,
     ivaRate: 0.16,
-    baseHandlingPerContainer: 9800,
+    baseHandlingPerContainer: 9176.58, // CFDI 2026 (15 ops / 49 ctrs): Carga camión $3,685 + Descarga patio $2,400 + Acarreo $1,750 + Ctrl info $1,000 + Seg $163.79 + ASIPONA $177.79
+    emptyReturnPerContainer: 5300, // Mediana 2026 patios Manzanillo (CIMA / Impala / Express Port / PTD SIN IVA)
     previoPerContainer: 3800,
     rojoInspectionPerContainer: 7600,
-    storageAdminControlFee: 4800,
+    storageAdminControlFee: 0, // TIMSA NO cobra "Admón y Control" aparte — su concepto 200050 ya incluye manejo y custodia
     storageBrackets: [
-      { label: 'Días 8 a 10', fromDay: 8, toDay: 10, dailyRate: 3050 },
-      { label: 'Días 11 a 15', fromDay: 11, toDay: 15, dailyRate: 3950 },
-      { label: 'Día 16 en adelante', fromDay: 16, toDay: 999, dailyRate: 4500 },
+      { label: 'Días 8 a 10 (1–3 almac.)', fromDay: 8, toDay: 10, dailyRate: 2650 }, // CFDI TIMSA 2026 clave 200050: $2,650.00/día
+      { label: 'Días 11 a 15 (4–8 almac.)', fromDay: 11, toDay: 15, dailyRate: 2750 }, // CFDI TIMSA 2026 clave 200050: $2,750.00/día
+      { label: 'Día 16 en adelante', fromDay: 16, toDay: 999, dailyRate: 3500 },
     ],
   },
   {
@@ -124,6 +126,7 @@ export const DEFAULT_TERMINAL_TARIFFS = [
     freeDays: 7,
     ivaRate: 0.16,
     baseHandlingPerContainer: 10007.43, // 1.2 Costado-Patio 4600.45 + 3.1 Entrega SPF 4010.97 + 31 Muellaje 40ft 340.23 + 32 Ctrl Doc 950.00 + 7.1 Monitoreo 105.78
+    emptyReturnPerContainer: 5300, // Mediana 2026 patios Manzanillo (SSA/CIMA/Impala SIN IVA)
     previoPerContainer: 3896.6, // 4.5 Previo ocular (4.6 Previo en ruta: 3251.70)
     rojoInspectionPerContainer: 7913.46, // 4.1 Desconsolidación y consolidación
     storageAdminControlFee: 4869.92, // 6. Servicio de Administración y Control (cargo único por contenedor al exceder 7 días libres)
@@ -135,21 +138,38 @@ export const DEFAULT_TERMINAL_TARIFFS = [
   },
   {
     id: 'apm_lzc',
-    name: 'APM Terminals / Hutchison LCT (Lázaro Cárdenas)',
+    name: 'APM Terminals (Lázaro Cárdenas)',
     portCode: '510',
     portLabel: 'Lázaro Cárdenas (510)',
-    tariffYear: '2026',
+    tariffYear: '2026 (CFDI APM LZC)',
     currency: 'MXN',
     freeDays: 7,
     ivaRate: 0.16,
-    baseHandlingPerContainer: 9600,
+    baseHandlingPerContainer: 7877.79, // CFDI 2026 (5 ops / 13 ctrs): Costado-Patio $3,971 + Entrega SPF $3,011 + Ctrl Doc $500 + Muellaje $232 + ISPS $163.79
+    emptyReturnPerContainer: 2149, // CFDI 2026 APM LZC: Descarga camión 40HC vacío $2,149 SIN IVA
     previoPerContainer: 3800,
     rojoInspectionPerContainer: 7500,
-    storageAdminControlFee: 4600,
+    storageAdminControlFee: 0, // APM Lázaro Cárdenas NO cobra "Admón y Control" aparte
     storageBrackets: [
-      { label: 'Días 8 a 15', fromDay: 8, toDay: 15, dailyRate: 2800 },
-      { label: 'Días 16 a 30', fromDay: 16, toDay: 30, dailyRate: 3600 },
-      { label: 'Día 31 en adelante', fromDay: 31, toDay: 999, dailyRate: 4200 },
+      { label: 'Día 8 en adelante (40HC)', fromDay: 8, toDay: 999, dailyRate: 2340 }, // CFDI 2026 APM LZC: $2,181–$2,499 (med. $2,340/día)
+    ],
+  },
+  {
+    id: 'lct_lzc',
+    name: 'Hutchison LCT (Lázaro Cárdenas)',
+    portCode: '510',
+    portLabel: 'Lázaro Cárdenas (510)',
+    tariffYear: '2026 (CFDI LCT)',
+    currency: 'MXN',
+    freeDays: 7,
+    ivaRate: 0.16,
+    baseHandlingPerContainer: 9563.79, // CFDI 2026 (7 ops / 14 ctrs): SERV A $8,217 + Ctrl Electrónico $922 + Muellaje $261 + ISPS $163.79
+    emptyReturnPerContainer: 2684, // CFDI 2026 LCT: Descarga contenedor vacío camión $2,367–$3,000 (med. $2,684 SIN IVA)
+    previoPerContainer: 3800,
+    rojoInspectionPerContainer: 17523, // CFDI 2026 LCT: SERV C-DESYCON CAMION ($14,725–$17,523)
+    storageAdminControlFee: 0, // Hutchison LCT NO cobra "Admón y Control" aparte
+    storageBrackets: [
+      { label: 'Día 8 en adelante (40ft)', fromDay: 8, toDay: 999, dailyRate: 2647 }, // CFDI 2026 LCT: Almacenaje $2,647/día
     ],
   },
 ];
@@ -424,5 +444,92 @@ export function computeControlTowerStats(rows = []) {
     pendingFundsCount,
     pendingApptCount,
   };
+}
+
+/**
+ * Builds realistic 2026 broker/port cash-advance lines for the Costing Simulator (ImportCostingForm)
+ * using the EXACT literal concept names from 2026 Terminal & BSL CFDIs:
+ * - Terminal Base Handling (Descarga, Entrega a camión, Control Doc, Muellaje, Seguridad ISPS) × N containers
+ * - Empty Container Return in Yard (Manzanillo $5,300 / APM LZC $2,149 / LCT $2,684 SIN IVA) × N containers
+ * - BSL Nuevo Laredo real 2026 formula: HONORARIOS ($5,000 × N), SERVICIO COMPLEMENTARIO ($1,500 × N),
+ *   VALIDACION Y PEDIMENTO ($500), COVE ($500), DIGITALIZACION ($300), CNT ($50) — no legacy CCP!
+ */
+export function buildRealisticBrokerExpenseLines({
+  terminalId = 'timsa_mzo',
+  terminalTariffs = DEFAULT_TERMINAL_TARIFFS,
+  containerCount = 2,
+  includeVat = true,
+} = {}) {
+  const tariffs =
+    Array.isArray(terminalTariffs) && terminalTariffs.length > 0
+      ? terminalTariffs
+      : DEFAULT_TERMINAL_TARIFFS;
+  const term =
+    tariffs.find((t) => t.id === terminalId) ||
+    DEFAULT_TERMINAL_TARIFFS.find((t) => t.id === terminalId) ||
+    tariffs[0];
+
+  const ctrs = Math.max(1, Number(containerCount) || 1);
+  const vatMult = includeVat ? 1 + (Number(term?.ivaRate) || 0.16) : 1;
+  const fmtVal = (sinIva) => String(Math.round(Number(sinIva || 0) * vatMult * 100) / 100);
+
+  const basePerCtr = Number(term?.baseHandlingPerContainer) || 9176.58;
+  const emptyPerCtr =
+    Number(term?.emptyReturnPerContainer) ||
+    (String(term?.portCode || '') === '510' ? 2400 : 5300);
+
+  const shortTermName = String(term?.name || 'Terminal').split('(')[0].trim();
+  const portLabel = String(term?.portCode || '') === '510' ? 'LZC' : 'MZO';
+
+  return [
+    {
+      id: 'maniobras_terminal',
+      name: `MANIOBRAS TERMINAL ${shortTermName.toUpperCase()} (${ctrs} cnt · Descarga, Entrega, Ctrl Doc, Muellaje, ISPS)`,
+      amount: fmtVal(basePerCtr * ctrs),
+      basis: 'cbm',
+    },
+    {
+      id: 'entrega_vacio',
+      name: `ENTREGA DE CONTENEDOR VACÍO EN PATIO ${portLabel} (${ctrs} cnt · CIMA/Impala/Patio)`,
+      amount: fmtVal(emptyPerCtr * ctrs),
+      basis: 'cbm',
+    },
+    {
+      id: 'honorarios',
+      name: `HONORARIOS (${ctrs} cnt × $5,000)`,
+      amount: fmtVal(5000 * ctrs),
+      basis: 'value',
+    },
+    {
+      id: 'serv_comp',
+      name: `SERVICIO COMPLEMENTARIO (${ctrs} cnt × $1,500)`,
+      amount: fmtVal(1500 * ctrs),
+      basis: 'value',
+    },
+    {
+      id: 'val_ped',
+      name: 'VALIDACION Y PEDIMENTO',
+      amount: fmtVal(500),
+      basis: 'value',
+    },
+    {
+      id: 'cove',
+      name: 'COVE',
+      amount: fmtVal(500),
+      basis: 'value',
+    },
+    {
+      id: 'digitalizacion',
+      name: 'DIGITALIZACION',
+      amount: fmtVal(300),
+      basis: 'value',
+    },
+    {
+      id: 'cnt',
+      name: 'CNT',
+      amount: fmtVal(50),
+      basis: 'value',
+    },
+  ];
 }
 
