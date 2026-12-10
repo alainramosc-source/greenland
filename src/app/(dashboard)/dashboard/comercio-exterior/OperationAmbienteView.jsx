@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useState, useMemo, useEffect, useRef } from 'react';
+import React, { useState, useMemo, useEffect, useLayoutEffect, useRef } from 'react';
 import {
   FolderOpen,
   FileText,
@@ -61,12 +61,478 @@ import {
   buildDraftReceptionPatchForGroup,
   embedShipmentIdInReceptionNotes,
 } from '@/lib/comercio-exterior/operation-ambiente.mjs';
-import { downloadOfficialCustomsLetterPdf } from '@/lib/comercio-exterior/export-letters-pdf.mjs';
+import {
+  downloadOfficialCustomsLetterPdf,
+  detectLetterheadSafeZones,
+  DEFAULT_CUSTOM_LETTERHEAD_SAFE_ZONES,
+  DEFAULT_CORPORATE_SAFE_ZONES,
+} from '@/lib/comercio-exterior/export-letters-pdf.mjs';
 import { calculateTerminalStorageStatus } from '@/lib/comercio-exterior/customs-clearance.mjs';
 import CustomsClearanceTracker from './CustomsClearanceTracker';
 import ShipmentControlTower from './ShipmentControlTower';
 import SendBrokerPackageModal from './SendBrokerPackageModal';
 import MvePanel from './MvePanel';
+
+const LETTER_PAGE_W = 612; // 8.5 in at 72 DPI (1px === 1pt)
+const LETTER_PAGE_H = 792; // 11 in at 72 DPI
+const LETTER_MARGIN_X = 56.7; // 20 mm matching export-letters-pdf.mjs
+
+function CustomsLetterSheetPreview({
+  letterModel,
+  generatedLetter,
+  activeLetterType,
+  normalizedImporter,
+}) {
+  const outerRef = useRef(null);
+  const contentRef = useRef(null);
+  const hasCustomBg = Boolean(normalizedImporter?.letterheadBgDataUrl);
+
+  const [containerWidth, setContainerWidth] = useState(540);
+  const [safeZones, setSafeZones] = useState(() =>
+    hasCustomBg ? DEFAULT_CUSTOM_LETTERHEAD_SAFE_ZONES : DEFAULT_CORPORATE_SAFE_ZONES
+  );
+  const [fitMeta, setFitMeta] = useState({ scale: 1, multiPage: false });
+
+  useEffect(() => {
+    let active = true;
+    if (!hasCustomBg) {
+      setSafeZones(DEFAULT_CORPORATE_SAFE_ZONES);
+      return;
+    }
+    detectLetterheadSafeZones(normalizedImporter.letterheadBgDataUrl).then((zones) => {
+      if (active && zones) setSafeZones(zones);
+    });
+    return () => {
+      active = false;
+    };
+  }, [hasCustomBg, normalizedImporter?.letterheadBgDataUrl]);
+
+  useEffect(() => {
+    const el = outerRef.current;
+    if (!el) return;
+    const measure = () => {
+      const w = Math.max(260, el.clientWidth - 16);
+      setContainerWidth(w);
+    };
+    measure();
+    if (typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(measure);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+
+  const topSafePx = Math.round(safeZones.topRatio * LETTER_PAGE_H);
+  const bottomSafePx = Math.round((1 - safeZones.bottomRatio) * LETTER_PAGE_H);
+  const safeHeightPx = Math.max(220, LETTER_PAGE_H - topSafePx - bottomSafePx);
+
+  const parsedLetter = useMemo(() => {
+    const repName = String(letterModel?.importer?.legalRepName || '').trim();
+    const repRfc = String(letterModel?.importer?.legalRepRfc || '').trim();
+    const lines = String(generatedLetter || '').split('\n');
+    let cutIdx = lines.length;
+    for (let i = lines.length - 1; i >= Math.max(0, lines.length - 12); i--) {
+      const t = lines[i].trim();
+      if (
+        t === '' ||
+        /^atentamente[,.:]?$/i.test(t) ||
+        t === repName ||
+        (repRfc && t === repRfc) ||
+        t.startsWith('Representante Legal de ') ||
+        /^_{4,}$/.test(t)
+      ) {
+        cutIdx = i;
+      } else {
+        break;
+      }
+    }
+
+    const bodyLines = lines.slice(0, cutIdx);
+    let idx = 0;
+    let centeredTitle = '';
+    let rightDateLine = '';
+
+    if (
+      activeLetterType === 'aclaratoria' &&
+      bodyLines[idx] &&
+      bodyLines[idx].trim().toUpperCase() === 'CARTA ACLARATORIA'
+    ) {
+      centeredTitle = bodyLines[idx].trim();
+      idx++;
+    }
+
+    while (idx < bodyLines.length && bodyLines[idx].trim() === '') idx++;
+    if (bodyLines[idx] && bodyLines[idx].trim() === String(letterModel?.dateLine || '').trim()) {
+      rightDateLine = bodyLines[idx].trim();
+      idx++;
+    }
+    while (idx < bodyLines.length && bodyLines[idx].trim() === '') idx++;
+
+    const remainingLines = bodyLines.slice(idx);
+
+    const tableStartIdx =
+      activeLetterType === 'no_previo'
+        ? remainingLines.findIndex((l) => l.trim().startsWith('| FACTURA |'))
+        : -1;
+    let tableEndIdx = -1;
+    if (tableStartIdx >= 0) {
+      tableEndIdx = tableStartIdx;
+      while (
+        tableEndIdx + 1 < remainingLines.length &&
+        remainingLines[tableEndIdx + 1].trim().startsWith('|')
+      ) {
+        tableEndIdx++;
+      }
+    }
+
+    const beforeTable =
+      tableStartIdx >= 0
+        ? remainingLines.slice(0, tableStartIdx).join('\n').trimEnd()
+        : remainingLines.join('\n').trimEnd();
+    const afterTable =
+      tableStartIdx >= 0
+        ? remainingLines.slice(tableEndIdx + 1).join('\n').trimStart()
+        : '';
+
+    return {
+      centeredTitle,
+      rightDateLine,
+      beforeTable,
+      afterTable,
+      showAtentamente: activeLetterType === 'no_previo' || activeLetterType === 'aclaratoria',
+      showLine: activeLetterType === 'no_previo',
+      showRepRfc:
+        activeLetterType === 'no_previo' && Boolean(letterModel?.importer?.legalRepRfc),
+      compact: activeLetterType === 'no_previo',
+    };
+  }, [generatedLetter, activeLetterType, letterModel]);
+
+  // Synchronously fit content inside the exact letterhead safe box (mirroring PDF 2-pass auto-fit)
+  useLayoutEffect(() => {
+    const el = contentRef.current;
+    if (!el) return;
+
+    const applyScale = (s) => {
+      if (s >= 0.999) {
+        el.style.transform = 'none';
+        el.style.width = '100%';
+      } else {
+        el.style.transform = `scale(${s})`;
+        el.style.transformOrigin = 'top left';
+        el.style.width = `${(100 / s).toFixed(3)}%`;
+      }
+    };
+
+    applyScale(1);
+    const naturalH = el.scrollHeight;
+    if (naturalH <= safeHeightPx) {
+      setFitMeta((prev) =>
+        prev.scale === 1 && !prev.multiPage ? prev : { scale: 1, multiPage: false }
+      );
+      return;
+    }
+
+    // Binary search largest crisp scale in [0.72, 0.98] that stays strictly above the footer
+    let lo = 0.72;
+    let hi = 0.98;
+    let best = null;
+    for (let iter = 0; iter < 6; iter++) {
+      const mid = Number(((lo + hi) / 2).toFixed(3));
+      applyScale(mid);
+      if (el.scrollHeight * mid <= safeHeightPx - 2) {
+        best = mid;
+        lo = mid;
+      } else {
+        hi = mid;
+      }
+    }
+
+    if (best !== null) {
+      applyScale(best);
+      const rounded = Number(best.toFixed(2));
+      setFitMeta((prev) =>
+        prev.scale === rounded && !prev.multiPage ? prev : { scale: rounded, multiPage: false }
+      );
+    } else {
+      // Truly multi-page letter: keep crisp readable 100% scale & scroll smoothly inside the safe white box only
+      applyScale(1);
+      setFitMeta((prev) =>
+        prev.scale === 1 && prev.multiPage ? prev : { scale: 1, multiPage: true }
+      );
+    }
+  }, [parsedLetter, safeHeightPx, activeLetterType, normalizedImporter?.signatureDataUrl]);
+
+  const sheetScale = Math.min(1, containerWidth / LETTER_PAGE_W);
+  const scaledHeight = Math.round(LETTER_PAGE_H * sheetScale);
+  const baseFontPx = activeLetterType === 'no_previo' ? 8.2 : 9.3;
+  const baseLineHeight = activeLetterType === 'no_previo' ? 1.35 : 1.38;
+
+  return (
+    <div className="border border-slate-300 rounded-xl bg-slate-100/90 shadow-inner overflow-hidden">
+      {/* Barra informativa de encuadre proporcional */}
+      <div className="px-3 py-1.5 bg-white/90 border-b border-slate-200 flex items-center justify-between gap-2 text-[10px]">
+        <span className="font-bold text-slate-600">
+          Vista previa proporcional · Hoja Carta (215.9 × 279.4 mm)
+        </span>
+        {fitMeta.multiPage ? (
+          <span className="px-2 py-0.5 rounded-full bg-indigo-50 text-indigo-700 font-bold border border-indigo-200">
+            Carta extensa · 2+ págs. en PDF (desplaza dentro del área segura)
+          </span>
+        ) : (
+          <span className="px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 font-bold border border-emerald-200">
+            1 pág. · Sin empalme con membrete
+            {fitMeta.scale < 0.99 ? ` (Auto-ajuste ${Math.round(fitMeta.scale * 100)}%)` : ''}
+          </span>
+        )}
+      </div>
+
+      {/* Escritorio con hoja Carta real escalada proporcionalmente */}
+      <div
+        ref={outerRef}
+        className="p-2 overflow-y-auto max-h-[600px] flex justify-center"
+      >
+        <div
+          style={{
+            width: `${Math.round(LETTER_PAGE_W * sheetScale)}px`,
+            height: `${scaledHeight}px`,
+            position: 'relative',
+            flexShrink: 0,
+          }}
+        >
+          <div
+            className="bg-white shadow-md border border-slate-200 relative select-text"
+            style={{
+              width: `${LETTER_PAGE_W}px`,
+              height: `${LETTER_PAGE_H}px`,
+              transform: `scale(${sheetScale})`,
+              transformOrigin: 'top left',
+              overflow: 'hidden',
+            }}
+          >
+            {/* Hoja membretada completa (100% × 100%, idéntica al PDF oficial) */}
+            {hasCustomBg ? (
+              <img
+                src={normalizedImporter.letterheadBgDataUrl}
+                alt="Hoja membretada"
+                className="absolute inset-0 w-full h-full object-fill pointer-events-none select-none"
+              />
+            ) : (
+              <>
+                {/* Encabezado corporativo automático cuando no hay hoja membretada */}
+                <div
+                  className="absolute flex items-center justify-between gap-3 pb-2 border-b-2 border-[#6a9a04]"
+                  style={{
+                    top: '28px',
+                    left: `${LETTER_MARGIN_X}px`,
+                    right: `${LETTER_MARGIN_X}px`,
+                  }}
+                >
+                  {normalizedImporter.letterheadLogoUrl ? (
+                    <img
+                      src={normalizedImporter.letterheadLogoUrl}
+                      alt={normalizedImporter.name}
+                      className="h-9 object-contain"
+                    />
+                  ) : (
+                    <span className="font-black text-[#6a9a04] text-sm">
+                      {normalizedImporter.name}
+                    </span>
+                  )}
+                  <div className="text-right text-[8px] text-slate-500 leading-tight">
+                    <div className="font-black text-slate-800 text-[8.5px]">
+                      {normalizedImporter.name}
+                    </div>
+                    <div>RFC: {normalizedImporter.rfc}</div>
+                    <div>
+                      {[normalizedImporter.phone, normalizedImporter.email]
+                        .filter(Boolean)
+                        .join(' · ')}
+                    </div>
+                  </div>
+                </div>
+                {/* Pie corporativo automático */}
+                <div
+                  className="absolute pt-1.5 border-t border-slate-200 text-center text-[7px] text-slate-500 leading-tight"
+                  style={{
+                    bottom: '22px',
+                    left: `${LETTER_MARGIN_X}px`,
+                    right: `${LETTER_MARGIN_X}px`,
+                  }}
+                >
+                  {normalizedImporter.name} · RFC {normalizedImporter.rfc} ·{' '}
+                  {normalizedImporter.address}
+                </div>
+              </>
+            )}
+
+            {/* Zona segura estrictamente acotada entre encabezado y pie del membrete */}
+            <div
+              style={{
+                position: 'absolute',
+                top: `${topSafePx}px`,
+                bottom: `${bottomSafePx}px`,
+                left: `${LETTER_MARGIN_X}px`,
+                right: `${LETTER_MARGIN_X}px`,
+                overflowY: fitMeta.multiPage ? 'auto' : 'hidden',
+                overflowX: 'hidden',
+              }}
+            >
+              <div
+                ref={contentRef}
+                className="font-sans text-slate-900"
+                style={{
+                  fontSize: `${baseFontPx}px`,
+                  lineHeight: baseLineHeight,
+                }}
+              >
+                {parsedLetter.centeredTitle && (
+                  <div
+                    className="text-center font-bold text-slate-900 mb-1"
+                    style={{ fontSize: '11.8px' }}
+                  >
+                    {parsedLetter.centeredTitle}
+                  </div>
+                )}
+
+                {parsedLetter.rightDateLine && (
+                  <div className="text-right text-slate-900 mb-2">
+                    {parsedLetter.rightDateLine}
+                  </div>
+                )}
+
+                <div className="whitespace-pre-wrap text-justify">
+                  {parsedLetter.beforeTable}
+                </div>
+
+                {activeLetterType === 'no_previo' &&
+                  (letterModel?.noPrevioRows || []).length > 0 && (
+                    <div className="my-2">
+                      <table
+                        className="w-full border-collapse font-sans"
+                        style={{ fontSize: '7.6px', lineHeight: 1.28 }}
+                      >
+                        <thead>
+                          <tr>
+                            <th
+                              className="border border-slate-700 px-1.5 py-1 text-center font-bold bg-slate-50/80"
+                              style={{ width: '21%' }}
+                            >
+                              FACTURA
+                            </th>
+                            <th className="border border-slate-700 px-1.5 py-1 text-center font-bold bg-slate-50/80">
+                              DESCRIPCION
+                            </th>
+                            <th
+                              className="border border-slate-700 px-1.5 py-1 text-center font-bold bg-slate-50/80"
+                              style={{ width: '23%' }}
+                            >
+                              VALOR USD
+                            </th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {letterModel.noPrevioRows.map((row, rIdx) => (
+                            <tr key={rIdx}>
+                              <td className="border border-slate-700 px-1.5 py-1 text-center font-mono">
+                                {row.factura}
+                              </td>
+                              <td className="border border-slate-700 px-1.5 py-1 text-left">
+                                {row.descripcion}
+                              </td>
+                              <td className="border border-slate-700 px-1.5 py-1 text-center font-mono whitespace-nowrap">
+                                $
+                                {Number(row.valorUsd || 0).toLocaleString('en-US', {
+                                  minimumFractionDigits: 2,
+                                  maximumFractionDigits: 2,
+                                })}
+                              </td>
+                            </tr>
+                          ))}
+                          <tr>
+                            <td colSpan={2} className="border-none" />
+                            <td className="border border-slate-700 px-1.5 py-1 text-center font-bold whitespace-nowrap">
+                              TOTAL: $
+                              {Number(letterModel.noPrevioTotalUsd || 0).toLocaleString('en-US', {
+                                minimumFractionDigits: 2,
+                                maximumFractionDigits: 2,
+                              })}{' '}
+                              USD
+                            </td>
+                          </tr>
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+
+                {parsedLetter.afterTable && (
+                  <div className="whitespace-pre-wrap text-justify">
+                    {parsedLetter.afterTable}
+                  </div>
+                )}
+
+                {/* Bloque de Firma Centrado (idéntico al PDF oficial en las 3 cartas) */}
+                <div
+                  className="flex flex-col items-center text-center"
+                  style={{ marginTop: parsedLetter.compact ? '6px' : '10px' }}
+                >
+                  {parsedLetter.showAtentamente && (
+                    <div
+                      className="font-bold text-slate-900"
+                      style={{
+                        fontSize: parsedLetter.compact ? '8.5px' : '9.2px',
+                        marginBottom: '2px',
+                      }}
+                    >
+                      ATENTAMENTE
+                    </div>
+                  )}
+                  {normalizedImporter?.signatureDataUrl ? (
+                    <img
+                      src={normalizedImporter.signatureDataUrl}
+                      alt="Firma digitalizada"
+                      className="object-contain"
+                      style={{
+                        height: parsedLetter.compact ? '40px' : '48px',
+                        mixBlendMode: 'multiply',
+                      }}
+                    />
+                  ) : (
+                    <div style={{ height: parsedLetter.compact ? '26px' : '32px' }} />
+                  )}
+                  {parsedLetter.showLine && (
+                    <div
+                      className="border-b border-slate-600"
+                      style={{ width: '190px', marginTop: '2px', marginBottom: '4px' }}
+                    />
+                  )}
+                  <div
+                    className="font-bold text-slate-900 leading-tight"
+                    style={{ fontSize: parsedLetter.compact ? '8.8px' : '9.2px' }}
+                  >
+                    {letterModel?.importer?.legalRepName}
+                  </div>
+                  {parsedLetter.showRepRfc && (
+                    <div
+                      className="text-slate-800 leading-tight"
+                      style={{ fontSize: parsedLetter.compact ? '8.2px' : '8.8px' }}
+                    >
+                      {letterModel?.importer?.legalRepRfc}
+                    </div>
+                  )}
+                  <div
+                    className="text-slate-800 leading-tight"
+                    style={{ fontSize: parsedLetter.compact ? '8.2px' : '8.8px' }}
+                  >
+                    Representante Legal de {letterModel?.importer?.name}
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
 
 export default function OperationAmbienteView({
   purchaseOrders = [],
@@ -3472,197 +3938,13 @@ export default function OperationAmbienteView({
                 </div>
               )}
 
-              {/* Vista Previa Real en Hoja Membretada */}
-              <div
-                className="border border-slate-300 rounded-xl bg-white shadow-inner overflow-y-auto max-h-[500px] text-slate-900 text-[11.5px] leading-relaxed"
-                style={
-                  normalizedImporter.letterheadBgDataUrl
-                    ? {
-                        backgroundImage: `url(${normalizedImporter.letterheadBgDataUrl})`,
-                        backgroundSize: '100% auto',
-                        backgroundRepeat: 'no-repeat',
-                        backgroundPosition: 'top center',
-                        backgroundAttachment: 'local',
-                        paddingTop: '118px',
-                        paddingBottom: '64px',
-                        paddingLeft: '36px',
-                        paddingRight: '36px',
-                      }
-                    : { padding: '24px' }
-                }
-              >
-                {/* Solo mostrar encabezado automático con logo si NO hay hoja membretada completa */}
-                {!normalizedImporter.letterheadBgDataUrl && (
-                  <div className="flex items-center justify-between gap-3 pb-3 mb-4 border-b-2 border-[#6a9a04]">
-                    {normalizedImporter.letterheadLogoUrl ? (
-                      <img
-                        src={normalizedImporter.letterheadLogoUrl}
-                        alt={normalizedImporter.name}
-                        className="h-10 object-contain"
-                      />
-                    ) : (
-                      <span className="font-black text-[#6a9a04] text-sm">
-                        {normalizedImporter.name}
-                      </span>
-                    )}
-                    <div className="text-right text-[10px] text-slate-500 leading-tight">
-                      <div className="font-black text-slate-800">{normalizedImporter.name}</div>
-                      <div>RFC: {normalizedImporter.rfc}</div>
-                      <div>
-                        {[normalizedImporter.phone, normalizedImporter.email]
-                          .filter(Boolean)
-                          .join(' · ')}
-                      </div>
-                    </div>
-                  </div>
-                )}
-
-                {/* Cuerpo de la carta (sin bloque de firma al final, el cual se renderiza centrado abajo) */}
-                {(() => {
-                  const repName = String(letterModel.importer.legalRepName || '').trim();
-                  const lines = String(generatedLetter || '').split('\n');
-                  let cutIdx = lines.length;
-                  for (let i = lines.length - 1; i >= Math.max(0, lines.length - 10); i--) {
-                    const t = lines[i].trim();
-                    if (
-                      t === '' ||
-                      t === 'ATENTAMENTE' ||
-                      t === repName ||
-                      t === String(letterModel.importer.legalRepRfc || '').trim() ||
-                      t.startsWith('Representante Legal de ') ||
-                      /^_{4,}$/.test(t)
-                    ) {
-                      cutIdx = i;
-                    } else {
-                      break;
-                    }
-                  }
-                  const bodyLines = lines.slice(0, cutIdx);
-                  const showAtentamente = activeLetterType === 'no_previo' || activeLetterType === 'aclaratoria';
-                  const showLine = activeLetterType === 'no_previo';
-                  const showRepRfc = activeLetterType === 'no_previo' && Boolean(letterModel.importer.legalRepRfc);
-
-                  // For Carta de No Previo, replace the pipe-delimited text rows with a real crisp HTML table matching the official PDF
-                  const tableStartIdx =
-                    activeLetterType === 'no_previo'
-                      ? bodyLines.findIndex((l) => l.trim().startsWith('| FACTURA |'))
-                      : -1;
-                  let tableEndIdx = -1;
-                  if (tableStartIdx >= 0) {
-                    tableEndIdx = tableStartIdx;
-                    while (
-                      tableEndIdx + 1 < bodyLines.length &&
-                      bodyLines[tableEndIdx + 1].trim().startsWith('|')
-                    ) {
-                      tableEndIdx++;
-                    }
-                  }
-
-                  const beforeTable =
-                    tableStartIdx >= 0
-                      ? bodyLines.slice(0, tableStartIdx).join('\n').trimEnd()
-                      : bodyLines.join('\n').trimEnd();
-                  const afterTable =
-                    tableStartIdx >= 0
-                      ? bodyLines.slice(tableEndIdx + 1).join('\n').trimStart()
-                      : '';
-
-                  return (
-                    <>
-                      <div className="whitespace-pre-wrap font-sans text-[11.5px] text-slate-900">
-                        {beforeTable}
-                      </div>
-
-                      {activeLetterType === 'no_previo' && letterModel.noPrevioRows.length > 0 && (
-                        <div className="my-3 overflow-x-auto">
-                          <table className="w-full border-collapse text-[11px] font-sans">
-                            <thead>
-                              <tr>
-                                <th className="border border-slate-700 px-2.5 py-1.5 text-center font-bold bg-slate-50/70">
-                                  FACTURA
-                                </th>
-                                <th className="border border-slate-700 px-2.5 py-1.5 text-center font-bold bg-slate-50/70">
-                                  DESCRIPCION
-                                </th>
-                                <th className="border border-slate-700 px-2.5 py-1.5 text-center font-bold bg-slate-50/70">
-                                  VALOR USD
-                                </th>
-                              </tr>
-                            </thead>
-                            <tbody>
-                              {letterModel.noPrevioRows.map((row, rIdx) => (
-                                <tr key={rIdx}>
-                                  <td className="border border-slate-700 px-2.5 py-1.5 text-center font-mono text-[10.5px]">
-                                    {row.factura}
-                                  </td>
-                                  <td className="border border-slate-700 px-2.5 py-1.5 text-left">
-                                    {row.descripcion}
-                                  </td>
-                                  <td className="border border-slate-700 px-2.5 py-1.5 text-center font-mono">
-                                    $
-                                    {Number(row.valorUsd || 0).toLocaleString('en-US', {
-                                      minimumFractionDigits: 2,
-                                      maximumFractionDigits: 2,
-                                    })}
-                                  </td>
-                                </tr>
-                              ))}
-                              <tr>
-                                <td colSpan={2} className="border-none" />
-                                <td className="border border-slate-700 px-2.5 py-1.5 text-center font-bold whitespace-nowrap">
-                                  TOTAL: $
-                                  {Number(letterModel.noPrevioTotalUsd || 0).toLocaleString('en-US', {
-                                    minimumFractionDigits: 2,
-                                    maximumFractionDigits: 2,
-                                  })}{' '}
-                                  USD
-                                </td>
-                              </tr>
-                            </tbody>
-                          </table>
-                        </div>
-                      )}
-
-                      {afterTable && (
-                        <div className="whitespace-pre-wrap font-sans text-[11.5px] text-slate-900">
-                          {afterTable}
-                        </div>
-                      )}
-
-                      {/* Bloque de Firma Centrado (idéntico al PDF oficial en las 3 cartas) */}
-                      <div className="mt-5 flex flex-col items-center text-center">
-                        {showAtentamente && (
-                          <div className="font-bold text-[11px] text-slate-900 mb-1">
-                            ATENTAMENTE
-                          </div>
-                        )}
-                        {normalizedImporter.signatureDataUrl ? (
-                          <img
-                            src={normalizedImporter.signatureDataUrl}
-                            alt="Firma digitalizada"
-                            className="h-14 object-contain"
-                            style={{ mixBlendMode: 'multiply' }}
-                          />
-                        ) : (
-                          <div className="h-10" />
-                        )}
-                        {showLine && <div className="w-48 border-b border-slate-500 mt-1 mb-1.5" />}
-                        <div className="font-bold text-[11.5px] text-slate-900 leading-tight">
-                          {letterModel.importer.legalRepName}
-                        </div>
-                        {showRepRfc && (
-                          <div className="text-[11px] text-slate-700 leading-tight">
-                            {letterModel.importer.legalRepRfc}
-                          </div>
-                        )}
-                        <div className="text-[11px] text-slate-700 leading-tight">
-                          Representante Legal de {letterModel.importer.name}
-                        </div>
-                      </div>
-                    </>
-                  );
-                })()}
-              </div>
+              {/* Vista Previa Real en Hoja Membretada (Proporcional Carta 1:1 con PDF y Zona Segura Automática) */}
+              <CustomsLetterSheetPreview
+                letterModel={letterModel}
+                generatedLetter={generatedLetter}
+                activeLetterType={activeLetterType}
+                normalizedImporter={normalizedImporter}
+              />
             </section>
           </div>
 

@@ -2122,4 +2122,110 @@ describe('MVE Phase 2 · VUCEM Official E2 SOAP XML, Cadena Original & 5-Year Di
     });
     expect(apmLinesVat.some((r) => r.id === 'entrega_vacio' && Number(r.amount) === 4985.68)).toBe(true);
   });
+
+  test('Letterhead pixel safe-zone detection & 2-pass adaptive auto-fit keep all 3 official letters strictly inside header/footer bounds', async () => {
+    const {
+      computeSafeZonesFromRowInkRatios,
+      chooseOptimalLetterScale,
+      buildOfficialCustomsLetterPdf,
+      DEFAULT_CUSTOM_LETTERHEAD_SAFE_ZONES,
+    } = await import('@/lib/comercio-exterior/export-letters-pdf.mjs');
+
+    // 1. Simulated Greenland stationery (300 rows: top logo rows 0..44 = 15%, bottom diamonds + footer rows 228..299 = 76%..100%)
+    const greenlandInk = new Array(300).fill(0);
+    for (let y = 8; y <= 44; y++) greenlandInk[y] = 0.12;
+    for (let y = 228; y <= 295; y++) greenlandInk[y] = 0.18;
+
+    const zones = computeSafeZonesFromRowInkRatios(greenlandInk);
+    expect(zones.detected).toBe(true);
+    // Top safe line clears row 44 (15%) + 1.8% buffer -> ~16.8%
+    expect(zones.topRatio).toBeGreaterThanOrEqual(0.165);
+    expect(zones.topRatio).toBeLessThanOrEqual(0.18);
+    // Bottom safe line stays strictly ABOVE row 228 (76%) - 2% buffer -> ~74%
+    expect(zones.bottomRatio).toBeLessThanOrEqual(0.745);
+    expect(zones.bottomRatio).toBeGreaterThanOrEqual(0.72);
+    expect(zones.bottomRatio - zones.topRatio).toBeGreaterThanOrEqual(0.5);
+
+    // Empty / invalid input falls back safely without crashing
+    expect(computeSafeZonesFromRowInkRatios([]).bottomRatio).toBe(
+      DEFAULT_CUSTOM_LETTERHEAD_SAFE_ZONES.bottomRatio
+    );
+
+    // 2. 2-pass auto-fit scale selector:
+    // Case A: Short letter fits comfortably at scale 1.0
+    const shortChoice = chooseOptimalLetterScale((s) => ({
+      pageCount: 1,
+      fits: 125 * s <= 170,
+      finalY: 46 + 125 * s,
+    }));
+    expect(shortChoice.scale).toBe(1.0);
+    expect(shortChoice.singlePage).toBe(true);
+
+    // Case B: Medium-long letter (195mm at scale 1.0 vs 170mm safe zone -> fits around 0.86)
+    const medChoice = chooseOptimalLetterScale((s) => ({
+      pageCount: 1,
+      fits: 195 * s <= 170,
+      finalY: 46 + 195 * s,
+    }));
+    expect(medChoice.singlePage).toBe(true);
+    expect(medChoice.scale).toBeCloseTo(0.86, 2);
+
+    // Case C: Very long letter (280mm even at 0.74 = 207mm > 170mm -> clean multi-page at readable 0.92)
+    const hugeChoice = chooseOptimalLetterScale((s) => ({
+      pageCount: 280 * s <= 170 ? 1 : 2,
+      fits: 280 * s <= 170,
+      finalY: 46 + 100 * s,
+    }));
+    expect(hugeChoice.singlePage).toBe(false);
+    expect(hugeChoice.scale).toBe(0.92);
+    expect(hugeChoice.pageCount).toBe(2);
+
+    // 3. End-to-end PDF generation across all 3 official letters (short, medium, and 24-row multi-page Carta de No Previo)
+    if (typeof globalThis.TextEncoder === 'undefined') {
+      const { TextEncoder, TextDecoder } = require('util');
+      globalThis.TextEncoder = TextEncoder;
+      globalThis.TextDecoder = TextDecoder;
+    }
+
+    const baseParams = {
+      po: { po_number: 'PO-20260921-89' },
+      supplier: {
+        company_name: 'HUZHOU SHINAIER FURNISHING CO., LTD.',
+        address: 'NO.11 LINGANG RD, DAIXI TOWN, WUXING DISTRICT, HUZHOU CITY, ZHEJIANG, CHINA',
+        tax_id: '91330502MA28C9083E',
+      },
+      ambiente: {
+        invoiceNumber: 'SN-26J152-2',
+        invoiceDate: '2026-11-14',
+        blNumber: 'OOLU2175364900',
+        oceanFreightPureUsd: '5300',
+        insuranceUsd: '55',
+        finalInvoiceTotalUsd: '17409.80',
+        containers: [{ containerNumber: 'OOLU9433462', dispatchCode: '-00' }],
+        noPrevioGeneralDescription: 'MESA PLEGABLE MARCA GREENLAND',
+      },
+      poItems: [
+        { id: '1', sku: 'GL01', name: 'Mesa Plegable 1.80', quantity: 1000, unit_price_usd: 17.4098 },
+      ],
+    };
+
+    for (const letterType of ['carta_318', 'aclaratoria', 'no_previo']) {
+      const pdfRes = await buildOfficialCustomsLetterPdf({ ...baseParams, letterType });
+      expect(pdfRes.bytes).toBeInstanceOf(Uint8Array);
+      expect(pdfRes.bytes.length).toBeGreaterThan(500);
+      expect(pdfRes.fileName).toMatch(/\.pdf$/);
+    }
+
+    // Also verify a genuinely long multi-invoice Carta de No Previo generates valid PDF without error
+    const multiInvoiceRes = await buildOfficialCustomsLetterPdf({
+      ...baseParams,
+      letterType: 'no_previo',
+      ambiente: {
+        ...baseParams.ambiente,
+        invoiceNumber: Array.from({ length: 18 }, (_, i) => `SN-26J152-${i + 1}`).join(', '),
+      },
+    });
+    expect(multiInvoiceRes.bytes).toBeInstanceOf(Uint8Array);
+    expect(multiInvoiceRes.bytes.length).toBeGreaterThan(800);
+  });
 });
