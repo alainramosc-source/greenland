@@ -11,6 +11,7 @@ export default function DashboardLayout({ children }) {
   const [subRole, setSubRole] = useState(null);
   const [actualRole, setActualRole] = useState(null);
   const [userName, setUserName] = useState(null);
+  const [isManufacturer, setIsManufacturer] = useState(false);
   const [loading, setLoading] = useState(true);
   const router = useRouter();
   const pathname = usePathname();
@@ -49,10 +50,12 @@ export default function DashboardLayout({ children }) {
           setActualRole(profile.role);
           setSubRole(profile.sub_role);
           const testRole = typeof window !== 'undefined' ? sessionStorage.getItem('test_view_role') : null;
+          const testMfgId = typeof window !== 'undefined' ? sessionStorage.getItem('test_view_manufacturer_id') : null;
+          let resolvedRole = profile.role;
           if (profile.sub_role === 'super_admin' && testRole === 'distributor') {
-            setUserRole('distributor');
+            resolvedRole = 'distributor';
           } else if (profile.sub_role === 'super_admin' && testRole === 'supplier') {
-            setUserRole('supplier');
+            resolvedRole = 'supplier';
           } else {
             // Not a super_admin or no impersonation active — clear any stale data
             if (testRole) {
@@ -61,8 +64,25 @@ export default function DashboardLayout({ children }) {
               sessionStorage.removeItem('test_distributor_name');
               sessionStorage.removeItem('test_view_manufacturer_id');
             }
-            setUserRole(profile.role);
+            resolvedRole = profile.role;
           }
+          setUserRole(resolvedRole);
+
+          if (resolvedRole === 'supplier') {
+            if (profile.sub_role === 'super_admin' && testMfgId) {
+              setIsManufacturer(true);
+            } else {
+              const { data: supRow } = await supabase
+                .from('suppliers')
+                .select('type')
+                .eq('user_id', user.id)
+                .maybeSingle();
+              setIsManufacturer(supRow?.type === 'manufacturer');
+            }
+          } else {
+            setIsManufacturer(false);
+          }
+
           setUserName(profile.full_name || user.email.split('@')[0]);
         }
       }
@@ -107,12 +127,14 @@ export default function DashboardLayout({ children }) {
         userRole={userRole}
         actualRole={actualRole}
         subRole={subRole}
+        isManufacturer={isManufacturer}
       />
       <div className="dashboard-content-wrapper flex flex-col min-h-screen overflow-hidden relative">
         <DashboardTopBar
           onMenuClick={() => setSidebarOpen(true)}
           userRole={userRole}
           userName={userName}
+          isManufacturer={isManufacturer}
         />
         <main className="dashboard-main flex-1 p-3 md:p-5 overflow-y-auto relative z-0">
           <div className="absolute top-[-10%] right-[-10%] w-[40rem] h-[40rem] bg-[#dee24b]/10 blur-[120px] rounded-full -z-10 pointer-events-none"></div>
@@ -125,9 +147,13 @@ export default function DashboardLayout({ children }) {
           <div className="relative z-0 w-full max-w-[1650px] mx-auto mt-12 pt-4 border-t border-slate-200/50 flex flex-wrap justify-center gap-3 text-xs text-slate-400 pb-4">
             <span>© {new Date().getFullYear()} GreenLand Products</span>
             <span>·</span>
-            <a href="/aviso-de-privacidad" target="_blank" className="hover:text-[#6a9a04] transition-colors no-underline text-slate-400">Aviso de Privacidad</a>
+            <a href="/aviso-de-privacidad" target="_blank" className="hover:text-[#6a9a04] transition-colors no-underline text-slate-400">
+              {isManufacturer ? 'Privacy Policy' : 'Aviso de Privacidad'}
+            </a>
             <span>·</span>
-            <a href="/terminos-de-uso" target="_blank" className="hover:text-[#6a9a04] transition-colors no-underline text-slate-400">Términos de Uso</a>
+            <a href="/terminos-de-uso" target="_blank" className="hover:text-[#6a9a04] transition-colors no-underline text-slate-400">
+              {isManufacturer ? 'Terms of Use' : 'Términos de Uso'}
+            </a>
           </div>
         </main>
       </div>

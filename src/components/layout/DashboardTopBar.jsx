@@ -5,7 +5,7 @@ import { Menu, Bell, X, ExternalLink, LogOut, Settings } from 'lucide-react';
 import { createClient } from '@/utils/supabase/client';
 import { useRouter } from 'next/navigation';
 
-const DashboardTopBar = ({ onMenuClick, userRole, userName }) => {
+const DashboardTopBar = ({ onMenuClick, userRole, userName, isManufacturer = false }) => {
   const [notifications, setNotifications] = useState([]);
   const [showPanel, setShowPanel] = useState(false);
   const panelRef = useRef(null);
@@ -199,9 +199,13 @@ const DashboardTopBar = ({ onMenuClick, userRole, userName }) => {
               </div>
             </div>
             <div className="text-right hidden sm:block">
-              <p className="text-sm font-bold text-slate-800 leading-none">{userName || 'Usuario'}</p>
+              <p className="text-sm font-bold text-slate-800 leading-none">{userName || (isManufacturer ? 'Manufacturer' : 'Usuario')}</p>
               <p className="text-[10px] uppercase tracking-widest text-[#6a9a04] font-black mt-1">
-                {userRole === 'admin' ? 'Administrador' : userRole === 'supplier' ? 'Proveedor' : 'Distribuidor'}
+                {userRole === 'admin'
+                  ? 'Administrador'
+                  : userRole === 'supplier'
+                    ? (isManufacturer ? 'Manufacturer' : 'Proveedor')
+                    : 'Distribuidor'}
               </p>
             </div>
           </div>
@@ -211,7 +215,7 @@ const DashboardTopBar = ({ onMenuClick, userRole, userName }) => {
                 onClick={handleLogout}
                 className="w-full flex items-center gap-3 px-4 py-3 text-sm font-semibold text-red-600 hover:bg-red-50 transition-colors bg-transparent border-none cursor-pointer"
               >
-                <LogOut size={16} /> Cerrar Sesión
+                <LogOut size={16} /> {userRole === 'supplier' && isManufacturer ? 'Sign Out' : 'Cerrar Sesión'}
               </button>
             </div>
           )}

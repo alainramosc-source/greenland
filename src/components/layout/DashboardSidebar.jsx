@@ -6,7 +6,7 @@ import { useState, useEffect } from 'react';
 import { LayoutDashboard, ShoppingCart, Package, FileText, Users, LogOut, BarChart3, Grid, Shield, ShieldCheck, MapPin, DollarSign, CreditCard, ScrollText, ClipboardCheck, Eye, EyeOff, ArrowLeft, MessageSquare, Truck, FileBox, FolderOpen, Globe, Factory, Box, Container, ShoppingBag, Tag, FileSpreadsheet, Recycle, Wallet, TrendingUp } from 'lucide-react';
 import { createClient } from '@/utils/supabase/client';
 
-const DashboardSidebar = ({ isOpen, onClose, userRole, actualRole, subRole }) => {
+const DashboardSidebar = ({ isOpen, onClose, userRole, actualRole, subRole, isManufacturer = false }) => {
   const pathname = usePathname();
   const router = useRouter();
   const supabase = createClient();
@@ -127,11 +127,15 @@ const DashboardSidebar = ({ isOpen, onClose, userRole, actualRole, subRole }) =>
       { name: 'Pedidos', href: '/dashboard/pedidos', icon: ShoppingCart },
     ]
     : userRole === 'supplier'
-    ? [
-      { name: 'Tablero', href: '/dashboard', icon: LayoutDashboard },
-      { name: 'Mis Órdenes', href: '/dashboard/mis-ordenes', icon: FileBox },
-      { name: 'Mis Contratos', href: '/dashboard/mis-contratos', icon: FolderOpen },
-    ]
+    ? isManufacturer
+      ? [
+        { name: 'My Purchase Orders', href: '/dashboard/mis-ordenes', icon: FileBox },
+      ]
+      : [
+        { name: 'Tablero', href: '/dashboard', icon: LayoutDashboard },
+        { name: 'Mis Órdenes', href: '/dashboard/mis-ordenes', icon: FileBox },
+        { name: 'Mis Contratos', href: '/dashboard/mis-contratos', icon: FolderOpen },
+      ]
     : [...baseDistributorItems, ...proItems];
 
   const allAdminItems = [
@@ -194,13 +198,19 @@ const DashboardSidebar = ({ isOpen, onClose, userRole, actualRole, subRole }) =>
           <div className="flex flex-col items-center justify-center mb-8">
             <img src="/logo-new.jpg" alt="GreenLand Products" className="h-16 w-auto object-contain mb-2" style={{ mixBlendMode: 'multiply' }} />
             <span className="text-[10px] font-bold uppercase tracking-[0.2em] text-[#6a9a04]">
-              {userRole === 'supplier' ? 'Portal de Proveedores' : 'Portal de Distribuidores'}
+              {userRole === 'supplier'
+                ? isManufacturer
+                  ? 'Manufacturer Portal'
+                  : 'Portal de Proveedores'
+                : 'Portal de Distribuidores'}
             </span>
           </div>
 
           <nav className="space-y-2">
             <div className="mb-2 px-4 flex items-center gap-2">
-              <span className="text-[10px] font-black uppercase text-slate-400 tracking-widest">Menú Principal</span>
+              <span className="text-[10px] font-black uppercase text-slate-400 tracking-widest">
+                {userRole === 'supplier' && isManufacturer ? 'Main Menu' : 'Menú Principal'}
+              </span>
             </div>
 
             {navItems.map((item) => {
@@ -302,7 +312,9 @@ const DashboardSidebar = ({ isOpen, onClose, userRole, actualRole, subRole }) =>
           <div className="p-6">
             <button onClick={handleLogout} className="flex w-full items-center gap-3 px-4 py-3 text-red-500 hover:bg-red-50 rounded-xl transition-all">
               <LogOut size={20} />
-              <span className="font-bold text-sm">Cerrar Sesión</span>
+              <span className="font-bold text-sm">
+                {userRole === 'supplier' && isManufacturer ? 'Sign Out' : 'Cerrar Sesión'}
+              </span>
             </button>
             <div className="text-center mt-3">
               <p className="text-[10px] font-bold text-slate-400 uppercase tracking-widest">
@@ -312,7 +324,8 @@ const DashboardSidebar = ({ isOpen, onClose, userRole, actualRole, subRole }) =>
                       : subRole === 'accountant' ? 'Contabilidad'
                         : subRole === 'viewer' ? 'Solo Lectura'
                           : 'Administrador')
-                  : userRole === 'supplier' ? 'Proveedor'
+                  : userRole === 'supplier'
+                    ? (isManufacturer ? 'Manufacturer' : 'Proveedor')
                   : 'Distribuidor'}
               </p>
             </div>
