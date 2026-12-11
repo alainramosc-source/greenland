@@ -130,6 +130,7 @@ const DashboardSidebar = ({ isOpen, onClose, userRole, actualRole, subRole, isMa
     ? isManufacturer
       ? [
         { name: 'My Purchase Orders', href: '/dashboard/mis-ordenes', icon: FileBox },
+        { name: 'My Contracts', href: '/dashboard/mis-contratos', icon: FolderOpen },
       ]
       : [
         { name: 'Tablero', href: '/dashboard', icon: LayoutDashboard },

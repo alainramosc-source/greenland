@@ -2750,16 +2750,16 @@ describe('MVE Phase 2 · VUCEM Official E2 SOAP XML, Cadena Original & 5-Year Di
   test('Supplier/Manufacturer route isolation: blocks /dashboard/productos and all admin/other routes while allowing /dashboard/mis-ordenes', async () => {
     const { isAllowedDashboardPathForSupplier } = await import('@/lib/comercio-exterior/api-auth.mjs');
 
-    // International Manufacturer: ONLY /dashboard/mis-ordenes (and subpaths)
+    // International Manufacturer: ONLY /dashboard/mis-ordenes & /dashboard/mis-contratos (and subpaths)
     expect(isAllowedDashboardPathForSupplier('/dashboard/mis-ordenes', { isManufacturer: true })).toBe(true);
     expect(isAllowedDashboardPathForSupplier('/dashboard/mis-ordenes/123', { isManufacturer: true })).toBe(true);
+    expect(isAllowedDashboardPathForSupplier('/dashboard/mis-contratos', { isManufacturer: true })).toBe(true);
     expect(isAllowedDashboardPathForSupplier('/dashboard/productos', { isManufacturer: true })).toBe(false);
     expect(isAllowedDashboardPathForSupplier('/dashboard/precios', { isManufacturer: true })).toBe(false);
     expect(isAllowedDashboardPathForSupplier('/dashboard/inventarios', { isManufacturer: true })).toBe(false);
     expect(isAllowedDashboardPathForSupplier('/dashboard/comercio-exterior', { isManufacturer: true })).toBe(false);
     expect(isAllowedDashboardPathForSupplier('/dashboard/recepciones', { isManufacturer: true })).toBe(false);
     expect(isAllowedDashboardPathForSupplier('/dashboard/usuarios', { isManufacturer: true })).toBe(false);
-    expect(isAllowedDashboardPathForSupplier('/dashboard/mis-contratos', { isManufacturer: true })).toBe(false);
     expect(isAllowedDashboardPathForSupplier('/dashboard', { isManufacturer: true })).toBe(false);
 
     // Mexican Service Supplier: ONLY /dashboard, /dashboard/mis-ordenes, /dashboard/mis-contratos

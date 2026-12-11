@@ -94,6 +94,7 @@ export default function SupplierOrdersPage() {
   const [excelPasteText, setExcelPasteText] = useState('');
   const [uploadingSlot, setUploadingSlot] = useState(null);
   const [validationErrors, setValidationErrors] = useState([]);
+  const [poLoadError, setPoLoadError] = useState('');
   const [toast, setToast] = useState(null);
   const [profileForm, setProfileForm] = useState({
     company_name: '',
@@ -178,6 +179,12 @@ export default function SupplierOrdersPage() {
             .eq('supplier_id', mfg.id),
         ]);
 
+        if (posRes.error) {
+          console.error('[ManufacturerPortal] purchase_orders query error:', posRes.error);
+          setPoLoadError(posRes.error.message || 'Unable to load Purchase Orders');
+        } else {
+          setPoLoadError('');
+        }
         const list = posRes.data || [];
         const maps = (skuMapRes.data || []).map((row) => ({
           product_id: row.product_id,
@@ -1166,7 +1173,11 @@ export default function SupplierOrdersPage() {
             </h2>
           </div>
 
-          {purchaseOrders.length === 0 ? (
+          {poLoadError ? (
+            <div className="p-4 rounded-xl bg-rose-50 border border-rose-200 text-rose-800 text-xs font-semibold">
+              Unable to load Purchase Orders: {poLoadError}
+            </div>
+          ) : purchaseOrders.length === 0 ? (
             <div className="p-8 text-center text-slate-400">
               No Purchase Orders assigned to this manufacturer yet.
             </div>
