@@ -36,6 +36,7 @@ export default function ManufacturersPage() {
   const [newMappingProduct, setNewMappingProduct] = useState('');
   const [newMappingSku, setNewMappingSku] = useState('');
   const [sendingWelcomeId, setSendingWelcomeId] = useState(null);
+  const [issuedAccess, setIssuedAccess] = useState(null);
 
   const showToast = (msg, type = 'success') => {
     setToast({ msg, type });
@@ -67,6 +68,14 @@ export default function ManufacturersPage() {
       if (!res.ok || !data?.success) {
         showToast(data?.error || 'No se pudo enviar el correo de acceso.', 'error');
         return;
+      }
+      if (data.tempPassword) {
+        setIssuedAccess({
+          companyName: mfg.short_name || mfg.company_name,
+          email: data.email || mfg.email,
+          tempPassword: data.tempPassword,
+          portalUrl: data.portalUrl || '/portal-proveedores',
+        });
       }
       showToast(`Acceso al portal enviado a ${mfg.email}`);
       await fetchAll();
@@ -278,6 +287,49 @@ export default function ManufacturersPage() {
       {toast && (
         <div className={`fixed top-20 right-6 z-50 px-5 py-3 rounded-xl flex items-center gap-2 text-sm font-bold shadow-xl backdrop-blur-md border ${toast.type === 'error' ? 'bg-red-50 text-red-700 border-red-200' : 'bg-green-50 text-green-700 border-green-200'}`}>
           <CheckCircle size={16} /> {toast.msg}
+        </div>
+      )}
+
+      {issuedAccess && (
+        <div className="bg-emerald-50 border border-emerald-200 rounded-2xl p-4 shadow-sm flex flex-wrap items-center justify-between gap-4">
+          <div className="space-y-1 text-xs text-emerald-950">
+            <div className="font-black text-sm text-emerald-900">
+              Acceso generado y enviado para {issuedAccess.companyName}
+            </div>
+            <div>
+              <span className="font-bold">Usuario (Email):</span>{' '}
+              <span className="font-mono font-bold">{issuedAccess.email}</span>
+              {' · '}
+              <span className="font-bold">Contraseña temporal:</span>{' '}
+              <span className="font-mono font-black bg-white px-2 py-0.5 rounded border border-emerald-300">
+                {issuedAccess.tempPassword}
+              </span>
+            </div>
+            <div className="text-[11px] text-emerald-800">
+              Portal: <span className="font-mono">{issuedAccess.portalUrl}</span> (si tu proveedor de correo tarda o filtra el email, puedes copiar estas credenciales directamente).
+            </div>
+          </div>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                navigator.clipboard?.writeText(
+                  `Portal: ${issuedAccess.portalUrl}\nEmail: ${issuedAccess.email}\nPassword: ${issuedAccess.tempPassword}`
+                );
+                showToast('Credenciales copiadas al portapapeles');
+              }}
+              className="px-3 py-1.5 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-bold border-none cursor-pointer"
+            >
+              Copiar credenciales
+            </button>
+            <button
+              type="button"
+              onClick={() => setIssuedAccess(null)}
+              className="p-1.5 rounded-lg bg-white hover:bg-emerald-100 text-emerald-700 border border-emerald-200 cursor-pointer"
+            >
+              <X size={14} />
+            </button>
+          </div>
         </div>
       )}
 

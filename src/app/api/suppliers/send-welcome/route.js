@@ -6,9 +6,67 @@ import { Resend } from 'resend';
 let _resend;
 function getResend() {
   if (!_resend) {
-    _resend = new Resend(process.env.RESEND_API_KEY || 're_dummy');
+    _resend = new Resend((process.env.RESEND_API_KEY || '').trim() || 're_dummy');
   }
   return _resend;
+}
+
+const FROM_EMAIL = 'Greenland Products <pedidos@greenland-products.com.mx>';
+
+function buildManufacturerWelcomeEmail({ companyName, contactName, portalUrl, email, tempPassword }) {
+  return `
+<!DOCTYPE html>
+<html>
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"></head>
+<body style="margin:0;padding:0;background:#f4f4f5;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;">
+  <div style="max-width:600px;margin:0 auto;padding:24px;">
+    <div style="background:#fff;border-radius:16px;overflow:hidden;box-shadow:0 1px 3px rgba(0,0,0,0.08);">
+      <div style="background:linear-gradient(135deg,#365314,#6a9a04);padding:32px 24px;text-align:center;">
+        <h1 style="color:#fff;font-size:24px;margin:0;font-weight:800;">Greenland Manufacturer Portal</h1>
+        <p style="color:rgba(255,255,255,0.9);font-size:13px;margin:10px 0 0;line-height:1.5;">Welcome to the<br/><strong>Greenland Products Foreign Trade &amp; PO Portal</strong></p>
+      </div>
+      <div style="padding:28px 24px;">
+        <div style="background:#f7fee7;border-radius:12px;padding:16px;margin-bottom:20px;border:1px solid #d9f99d;">
+          <p style="margin:0;font-size:13px;color:#365314;line-height:1.6;">Dear ${contactName || companyName} team,<br/><br/><strong>Greenland Products S.A. de C.V.</strong> has enabled your Manufacturer Portal access where you can:<br/><br/>
+          • View and confirm assigned Purchase Orders (PO)<br/>
+          • Upload Proforma Invoices (PI), Commercial Invoices &amp; Packing Lists<br/>
+          • Capture container breakdown &amp; partial shipments<br/>
+          • Keep your factory fiscal profile &amp; annual supply contract up to date</p>
+        </div>
+        <div style="background:#f8fafc;border-radius:12px;padding:16px;margin-bottom:20px;border:1px solid #e2e8f0;">
+          <p style="margin:0 0 4px;font-size:12px;color:#94a3b8;text-transform:uppercase;font-weight:700;">Login Credentials</p>
+          <table style="width:100%;margin-top:12px;" cellpadding="0" cellspacing="0">
+            <tr>
+              <td style="padding:8px 0;border-bottom:1px solid #e2e8f0;">
+                <span style="font-size:11px;color:#94a3b8;font-weight:700;text-transform:uppercase;">Email</span><br/>
+                <span style="font-size:15px;color:#1e293b;font-weight:700;">${email}</span>
+              </td>
+            </tr>
+            <tr>
+              <td style="padding:8px 0;border-bottom:1px solid #e2e8f0;">
+                <span style="font-size:11px;color:#94a3b8;font-weight:700;text-transform:uppercase;">Temporary Password</span><br/>
+                <span style="font-size:15px;color:#1e293b;font-weight:700;font-family:monospace;letter-spacing:1px;">${tempPassword}</span>
+              </td>
+            </tr>
+            <tr>
+              <td style="padding:8px 0;">
+                <span style="font-size:11px;color:#94a3b8;font-weight:700;text-transform:uppercase;">Portal URL</span><br/>
+                <a href="${portalUrl}" style="font-size:14px;color:#6a9a04;font-weight:600;text-decoration:none;">${portalUrl}</a>
+              </td>
+            </tr>
+          </table>
+        </div>
+        <div style="text-align:center;margin:24px 0;">
+          <a href="${portalUrl}" style="display:inline-block;background:#6a9a04;color:#fff;font-size:14px;font-weight:700;padding:14px 32px;border-radius:12px;text-decoration:none;">Open Manufacturer Portal</a>
+        </div>
+      </div>
+      <div style="background:#f8fafc;padding:16px 24px;text-align:center;border-top:1px solid #e2e8f0;">
+        <p style="margin:0;font-size:11px;color:#94a3b8;">Greenland Products S.A. de C.V. — greenland-products.com.mx</p>
+      </div>
+    </div>
+  </div>
+</body>
+</html>`;
 }
 
 function buildSupplierWelcomeEmail({ companyName, contactName, portalUrl, email, tempPassword }) {
@@ -120,15 +178,24 @@ export async function POST(request) {
 
     const tempPassword = 'GL-' + crypto.randomUUID().slice(0, 8).toUpperCase();
     const portalUrl = `${process.env.NEXT_PUBLIC_APP_URL || 'https://greenland-products.com.mx'}/portal-proveedores`;
+    const isManufacturer = supplier.type === 'manufacturer';
 
     // Build email first
-    const html = buildSupplierWelcomeEmail({
-      companyName: supplier.company_name,
-      contactName: supplier.contact_name,
-      email: supplier.email,
-      tempPassword,
-      portalUrl,
-    });
+    const html = isManufacturer
+      ? buildManufacturerWelcomeEmail({
+          companyName: supplier.company_name || supplier.short_name,
+          contactName: supplier.contact_name,
+          email: supplier.email,
+          tempPassword,
+          portalUrl,
+        })
+      : buildSupplierWelcomeEmail({
+          companyName: supplier.company_name,
+          contactName: supplier.contact_name,
+          email: supplier.email,
+          tempPassword,
+          portalUrl,
+        });
 
     let createdUserId = null;
 
@@ -144,11 +211,13 @@ export async function POST(request) {
       createdUserId = authData.user.id;
     }
 
-    // Enviar el correo ANTES de sobrescribir la contraseña de una cuenta ya existente
-    const { error: emailError } = await getResend().emails.send({
-      from: 'Greenland Products <portal@greenland-products.com.mx>',
-      to: supplier.email,
-      subject: `🚛 Bienvenido al Portal de Proveedores — ${supplier.company_name}`,
+    // Enviar el correo usando el remitente verificado (pedidos@greenland-products.com.mx)
+    const { data: emailData, error: emailError } = await getResend().emails.send({
+      from: FROM_EMAIL,
+      to: [supplier.email],
+      subject: isManufacturer
+        ? `Greenland Manufacturer Portal Access — ${supplier.company_name || supplier.short_name}`
+        : `🚛 Bienvenido al Portal de Proveedores — ${supplier.company_name}`,
       html,
     });
 
@@ -163,11 +232,17 @@ export async function POST(request) {
     }
 
     if (supplier.user_id) {
-      // Correo enviado con éxito: actualizar contraseña temporal de la cuenta existente
+      // Correo enviado con éxito: actualizar email (si cambió) y contraseña temporal de la cuenta existente
       const { error: updateErr } = await supabaseAdmin.auth.admin.updateUserById(supplier.user_id, {
+        email: supplier.email,
+        email_confirm: true,
         password: tempPassword,
       });
-      if (updateErr) return NextResponse.json({ error: 'Error actualizando contraseña: ' + updateErr.message }, { status: 500 });
+      if (updateErr) return NextResponse.json({ error: 'Error actualizando credenciales: ' + updateErr.message }, { status: 500 });
+      await supabaseAdmin
+        .from('profiles')
+        .update({ role: 'supplier', is_active: true })
+        .eq('id', supplier.user_id);
     } else if (createdUserId) {
       await supabaseAdmin
         .from('profiles')
@@ -176,7 +251,14 @@ export async function POST(request) {
       await supabaseAdmin.from('suppliers').update({ user_id: createdUserId }).eq('id', supplier.id);
     }
 
-    return NextResponse.json({ success: true, message: 'Email de bienvenida enviado a ' + supplier.email });
+    return NextResponse.json({
+      success: true,
+      email: supplier.email,
+      tempPassword,
+      portalUrl,
+      resendId: emailData?.id || null,
+      message: 'Email de bienvenida enviado a ' + supplier.email,
+    });
   } catch (err) {
     return NextResponse.json({ error: 'Error interno: ' + err.message }, { status: 500 });
   }
