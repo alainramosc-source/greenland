@@ -1,5 +1,6 @@
 import { createServerClient } from '@supabase/ssr'
 import { NextResponse } from 'next/server'
+import { isAllowedDashboardPathForSupplier } from '@/lib/comercio-exterior/api-auth.mjs'
 
 export async function middleware(request) {
     let response = NextResponse.next({
@@ -40,6 +41,33 @@ export async function middleware(request) {
     const path = request.nextUrl.pathname
     if ((path.startsWith('/dashboard') || path.startsWith('/chofer')) && !user) {
         return NextResponse.redirect(new URL(path.startsWith('/dashboard/inbox') ? '/login?next=%2Fdashboard%2Finbox' : '/login', request.url))
+    }
+
+    // Server-side route isolation for authenticated supplier/manufacturer accounts:
+    // prevents direct URL access to /dashboard/productos, /dashboard/precios, /dashboard/inventarios, etc.
+    if (user && (path.startsWith('/dashboard') || path.startsWith('/chofer') || path.startsWith('/login'))) {
+        const { data: profile } = await supabase
+            .from('profiles')
+            .select('role')
+            .eq('id', user.id)
+            .maybeSingle()
+
+        if (profile?.role === 'supplier') {
+            const { data: supRow } = await supabase
+                .from('suppliers')
+                .select('type')
+                .eq('user_id', user.id)
+                .maybeSingle()
+            const isManufacturer = supRow?.type === 'manufacturer'
+
+            if (path.startsWith('/login') || path.startsWith('/chofer')) {
+                return NextResponse.redirect(new URL('/dashboard/mis-ordenes', request.url))
+            }
+            if (path.startsWith('/dashboard') && !isAllowedDashboardPathForSupplier(path, { isManufacturer })) {
+                return NextResponse.redirect(new URL('/dashboard/mis-ordenes', request.url))
+            }
+            return response
+        }
     }
 
     // Redirect /login to /dashboard if already logged in

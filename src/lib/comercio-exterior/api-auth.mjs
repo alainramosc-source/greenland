@@ -84,3 +84,28 @@ export function validateForeignTradeUpload({
 
   return { ok: true };
 }
+
+/**
+ * Route-level allowlist for `role === 'supplier'` accounts under `/dashboard`.
+ * - International manufacturers (`isManufacturer === true`) may ONLY access `/dashboard/mis-ordenes`.
+ * - Service suppliers (`isManufacturer === false`) may ONLY access `/dashboard`, `/dashboard/mis-ordenes`,
+ *   and `/dashboard/mis-contratos`.
+ * Blocks direct URL navigation to `/dashboard/productos`, `/dashboard/precios`, `/dashboard/inventarios`,
+ * `/dashboard/comercio-exterior`, `/dashboard/usuarios`, `/dashboard/pagos`, etc.
+ */
+export function isAllowedDashboardPathForSupplier(pathname = '', { isManufacturer = false } = {}) {
+  const cleanPath = String(pathname || '').replace(/\/+$/, '') || '/';
+  if (cleanPath === '/dashboard/mis-ordenes' || cleanPath.startsWith('/dashboard/mis-ordenes/')) {
+    return true;
+  }
+  if (!isManufacturer) {
+    if (
+      cleanPath === '/dashboard' ||
+      cleanPath === '/dashboard/mis-contratos' ||
+      cleanPath.startsWith('/dashboard/mis-contratos/')
+    ) {
+      return true;
+    }
+  }
+  return false;
+}

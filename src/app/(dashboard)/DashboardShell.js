@@ -4,6 +4,7 @@ import DashboardSidebar from '@/components/layout/DashboardSidebar';
 import DashboardTopBar from '@/components/layout/DashboardTopBar';
 import { createClient } from '@/utils/supabase/client';
 import { useRouter, usePathname } from 'next/navigation';
+import { isAllowedDashboardPathForSupplier } from '@/lib/comercio-exterior/api-auth.mjs';
 
 export default function DashboardLayout({ children }) {
   const [sidebarOpen, setSidebarOpen] = useState(false);
@@ -91,7 +92,18 @@ export default function DashboardLayout({ children }) {
     getUser();
   }, []);
 
-  if (loading) {
+  const isBlockedSupplierRoute =
+    !loading &&
+    userRole === 'supplier' &&
+    !isAllowedDashboardPathForSupplier(pathname, { isManufacturer });
+
+  useEffect(() => {
+    if (isBlockedSupplierRoute) {
+      router.replace('/dashboard/mis-ordenes');
+    }
+  }, [isBlockedSupplierRoute, router]);
+
+  if (loading || isBlockedSupplierRoute) {
     return <div className="loading-screen">
       <div className="w-10 h-10 border-4 border-slate-200 border-t-[#6a9a04] rounded-full animate-spin"></div>
     </div>;
