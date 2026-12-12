@@ -2773,10 +2773,15 @@ describe('MVE Phase 2 · VUCEM Official E2 SOAP XML, Cadena Original & 5-Year Di
   test('PO documentation status classifier: pending (white), partial/in-progress (amber), complete (green) & consolidated (indigo)', async () => {
     const { classifyPoDocumentationStatus } = await import('@/lib/comercio-exterior/operation-ambiente.mjs');
 
-    // 1. Blank PO (even if historical) -> pending (white)
+    // 1. Blank PO (even if historical sent/received with default stage 'closed' or 'in_production') -> stays pending (white)
     expect(
       classifyPoDocumentationStatus({
-        shipments: [{ shipmentId: 'emb-1', invoiceNumber: '', containers: [], stage: 'po_issued' }],
+        shipments: [{ shipmentId: 'emb-1', invoiceNumber: '', containers: [], stage: 'closed' }],
+      })
+    ).toMatchObject({ status: 'pending', bucket: 'pending' });
+    expect(
+      classifyPoDocumentationStatus({
+        shipments: [{ shipmentId: 'emb-1', invoiceNumber: '', containers: [], stage: 'in_production' }],
       })
     ).toMatchObject({ status: 'pending', bucket: 'pending' });
 

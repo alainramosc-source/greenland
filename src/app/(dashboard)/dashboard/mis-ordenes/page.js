@@ -96,7 +96,7 @@ export default function SupplierOrdersPage() {
   const [uploadingSlot, setUploadingSlot] = useState(null);
   const [validationErrors, setValidationErrors] = useState([]);
   const [poLoadError, setPoLoadError] = useState('');
-  const [poDocFilter, setPoDocFilter] = useState('pending'); // 'pending' | 'completed' | 'all'
+  const [poDocFilter, setPoDocFilter] = useState('all'); // 'all' | 'pending' | 'completed'
   const [toast, setToast] = useState(null);
   const [profileForm, setProfileForm] = useState({
     company_name: '',

@@ -2940,8 +2940,7 @@ export function classifyPoDocumentationStatus({
       (sh) =>
         Boolean(sh?.supplierAccepted) ||
         Boolean(String(sh?.blNumber || '').trim()) ||
-        Boolean(String(sh?.operationNumber || '').trim()) ||
-        (sh?.stage && sh.stage !== 'po_issued')
+        Boolean(String(sh?.operationNumber || '').trim())
     );
 
   if (anyProgress) {
