@@ -54,6 +54,7 @@ import {
   matchReceptionToOperationGroup,
   buildDraftReceptionPatchForGroup,
   embedShipmentIdInReceptionNotes,
+  classifyPoDocumentationStatus,
 } from '@/lib/comercio-exterior/operation-ambiente.mjs';
 
 const STATUS_CONFIG = {
@@ -95,6 +96,7 @@ export default function SupplierOrdersPage() {
   const [uploadingSlot, setUploadingSlot] = useState(null);
   const [validationErrors, setValidationErrors] = useState([]);
   const [poLoadError, setPoLoadError] = useState('');
+  const [poDocFilter, setPoDocFilter] = useState('pending'); // 'pending' | 'completed' | 'all'
   const [toast, setToast] = useState(null);
   const [profileForm, setProfileForm] = useState({
     company_name: '',
@@ -1183,81 +1185,191 @@ export default function SupplierOrdersPage() {
             </div>
           ) : (
             <>
-              <div className="flex flex-wrap gap-2">
-                {(() => {
-                  const hostByChildPoId = new Map();
-                  for (const o of purchaseOrders) {
-                    const oShs =
-                      o.id === selectedPO?.id && shipmentsList.length > 0
-                        ? shipmentsList
-                        : extractShipmentsFromPO(o);
-                    for (const sh of oShs) {
-                      for (const lid of sh.linkedPoIds || []) {
-                        if (String(lid) !== String(o.id) && !hostByChildPoId.has(String(lid))) {
-                          hostByChildPoId.set(String(lid), {
-                            hostPoNumber: o.po_number,
-                            invoiceNumber: sh.invoiceNumber || '',
-                          });
-                        }
+              {(() => {
+                const hostByChildPoId = new Map();
+                for (const o of purchaseOrders) {
+                  const oShs =
+                    o.id === selectedPO?.id && shipmentsList.length > 0
+                      ? shipmentsList
+                      : extractShipmentsFromPO(o);
+                  for (const sh of oShs) {
+                    for (const lid of sh.linkedPoIds || []) {
+                      if (String(lid) !== String(o.id) && !hostByChildPoId.has(String(lid))) {
+                        hostByChildPoId.set(String(lid), {
+                          hostPoNumber: o.po_number,
+                          invoiceNumber: sh.invoiceNumber || '',
+                        });
                       }
                     }
                   }
-                  return purchaseOrders.map((po) => {
-                    const isSel = po.id === selectedPO?.id;
-                    const amb = po.id === selectedPO?.id ? ambiente : extractAmbienteFromPO(po);
-                    const hostInfo = hostByChildPoId.get(String(po.id));
-                    const isBlankChild =
-                      Boolean(hostInfo) &&
-                      !amb.invoiceNumber &&
-                      (amb.containers || []).length === 0;
-                    const childNums = (amb.linkedPoIds || [])
-                      .map((lid) => purchaseOrders.find((o) => String(o.id) === String(lid))?.po_number)
-                      .filter(Boolean);
-                    return (
-                      <button
-                        key={po.id}
-                        type="button"
-                        onClick={() => setSelectedPoId(po.id)}
-                        className={`px-3.5 py-2 rounded-xl border text-left cursor-pointer transition-all ${
-                          isSel
-                            ? 'bg-[#6a9a04] text-white border-[#6a9a04] shadow-sm'
-                            : isBlankChild
-                            ? 'bg-indigo-50/70 text-indigo-950 border-indigo-200 hover:bg-indigo-50'
-                            : 'bg-slate-50 text-slate-800 border-slate-200 hover:bg-white'
-                        }`}
-                      >
-                        <div className="font-mono font-black text-xs flex items-center gap-1.5">
-                          <span>{po.po_number}</span>
-                          {childNums.length > 0 && (
-                            <span
-                              className={`text-[9px] px-1.5 py-0.2 rounded ${
-                                isSel
-                                  ? 'bg-white/20 text-white'
-                                  : 'bg-indigo-100 text-indigo-900'
-                              }`}
-                            >
-                              + {childNums.join(', ')}
-                            </span>
-                          )}
-                        </div>
-                        <div
-                          className={`text-[10px] ${
-                            isSel
-                              ? 'text-white/90'
-                              : isBlankChild
-                              ? 'text-indigo-700 font-semibold'
-                              : 'text-slate-500'
+                }
+
+                const classifiedPos = purchaseOrders.map((po) => {
+                  const poShs =
+                    po.id === selectedPO?.id && shipmentsList.length > 0
+                      ? shipmentsList
+                      : extractShipmentsFromPO(po, supplierRecord);
+                  const amb = po.id === selectedPO?.id ? ambiente : poShs[0] || extractAmbienteFromPO(po);
+                  const hostInfo = hostByChildPoId.get(String(po.id)) || null;
+                  const docStatus = classifyPoDocumentationStatus({
+                    shipments: poShs,
+                    consolidatedHost: hostInfo,
+                    poItems: po.items || [],
+                    supplierSkuMappings,
+                  });
+                  return { po, poShs, amb, hostInfo, docStatus };
+                });
+
+                const pendingCount = classifiedPos.filter((x) => x.docStatus.bucket === 'pending').length;
+                const completedCount = classifiedPos.filter((x) => x.docStatus.bucket === 'completed').length;
+                const visiblePos = classifiedPos.filter((x) => {
+                  if (poDocFilter === 'pending') return x.docStatus.bucket === 'pending';
+                  if (poDocFilter === 'completed') return x.docStatus.bucket === 'completed';
+                  return true;
+                });
+
+                return (
+                  <div className="space-y-3">
+                    {/* Filter Tabs + Color Legend */}
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => setPoDocFilter('pending')}
+                          className={`px-3 py-1.5 rounded-lg text-xs font-bold border cursor-pointer transition-all ${
+                            poDocFilter === 'pending'
+                              ? 'bg-slate-900 text-white border-slate-900 shadow-sm'
+                              : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
                           }`}
                         >
-                          {isBlankChild
-                            ? `Consolidated in ${hostInfo.hostPoNumber}${hostInfo.invoiceNumber ? ` · Inv ${hostInfo.invoiceNumber}` : ''}`
-                            : `Invoice: ${amb.invoiceNumber || 'Pending'} · Containers: ${(amb.containers || []).length}`}
+                          Pending Action ({pendingCount})
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setPoDocFilter('completed')}
+                          className={`px-3 py-1.5 rounded-lg text-xs font-bold border cursor-pointer transition-all ${
+                            poDocFilter === 'completed'
+                              ? 'bg-emerald-700 text-white border-emerald-700 shadow-sm'
+                              : 'bg-emerald-50/70 text-emerald-800 border-emerald-200 hover:bg-emerald-50'
+                          }`}
+                        >
+                          ✓ Docs Submitted ({completedCount})
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setPoDocFilter('all')}
+                          className={`px-3 py-1.5 rounded-lg text-xs font-bold border cursor-pointer transition-all ${
+                            poDocFilter === 'all'
+                              ? 'bg-[#6a9a04] text-white border-[#6a9a04] shadow-sm'
+                              : 'bg-slate-50 text-slate-600 border-slate-200 hover:bg-white'
+                          }`}
+                        >
+                          All Orders ({purchaseOrders.length})
+                        </button>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-3 text-[10px] font-bold text-slate-500">
+                        <span className="inline-flex items-center gap-1">
+                          <span className="w-2.5 h-2.5 rounded-full bg-white border border-slate-400 inline-block" /> Pending
+                        </span>
+                        <span className="inline-flex items-center gap-1">
+                          <span className="w-2.5 h-2.5 rounded-full bg-amber-300 border border-amber-500 inline-block" /> In Progress
+                        </span>
+                        <span className="inline-flex items-center gap-1">
+                          <span className="w-2.5 h-2.5 rounded-full bg-emerald-400 border border-emerald-600 inline-block" /> Docs Complete
+                        </span>
+                      </div>
+                    </div>
+
+                    {visiblePos.length === 0 ? (
+                      <div className="p-5 rounded-xl bg-emerald-50/60 border border-emerald-200 text-center space-y-2">
+                        <div className="text-xs font-bold text-emerald-900">
+                          {poDocFilter === 'pending'
+                            ? 'All Purchase Orders have documentation submitted!'
+                            : 'No Purchase Orders with complete documentation yet.'}
                         </div>
-                      </button>
-                    );
-                  });
-                })()}
-              </div>
+                        <button
+                          type="button"
+                          onClick={() => setPoDocFilter('all')}
+                          className="px-3 py-1 rounded-lg bg-white border border-emerald-300 text-emerald-800 text-[11px] font-bold cursor-pointer hover:bg-emerald-50"
+                        >
+                          View All Orders ({purchaseOrders.length})
+                        </button>
+                      </div>
+                    ) : (
+                      <div className="flex flex-wrap gap-2">
+                        {visiblePos.map(({ po, amb, hostInfo, docStatus }) => {
+                          const isSel = po.id === selectedPO?.id;
+                          const isConsolidated = docStatus.status === 'consolidated';
+                          const isComplete = docStatus.status === 'complete';
+                          const isPartial = docStatus.status === 'partial';
+                          const childNums = (amb.linkedPoIds || [])
+                            .map((lid) => purchaseOrders.find((o) => String(o.id) === String(lid))?.po_number)
+                            .filter(Boolean);
+
+                          const cardStyle = isComplete
+                            ? 'bg-emerald-50 text-emerald-950 border-emerald-300 hover:bg-emerald-100/70'
+                            : isConsolidated
+                            ? 'bg-indigo-50 text-indigo-950 border-indigo-200 hover:bg-indigo-100/60'
+                            : isPartial
+                            ? 'bg-amber-50 text-amber-950 border-amber-300 hover:bg-amber-100/70'
+                            : 'bg-white text-slate-800 border-slate-300 hover:border-slate-400';
+
+                          const badgeLabel = isComplete
+                            ? '✓ Docs Complete'
+                            : isConsolidated
+                            ? '✓ Consolidated'
+                            : isPartial
+                            ? docStatus.totalRemaining > 0
+                              ? `Partial · ${docStatus.totalRemaining.toLocaleString('en-US')} left`
+                              : 'In Progress'
+                            : 'Pending';
+
+                          const badgeStyle = isComplete
+                            ? 'bg-emerald-600 text-white'
+                            : isConsolidated
+                            ? 'bg-indigo-600 text-white'
+                            : isPartial
+                            ? 'bg-amber-500 text-white'
+                            : 'bg-slate-100 text-slate-600 border border-slate-200';
+
+                          return (
+                            <button
+                              key={po.id}
+                              type="button"
+                              onClick={() => setSelectedPoId(po.id)}
+                              className={`px-3.5 py-2 rounded-xl border text-left cursor-pointer transition-all ${cardStyle} ${
+                                isSel
+                                  ? 'ring-2 ring-[#6a9a04] border-[#6a9a04] shadow-md'
+                                  : ''
+                              }`}
+                            >
+                              <div className="font-mono font-black text-xs flex items-center justify-between gap-2">
+                                <span className="flex items-center gap-1.5">
+                                  <span>{po.po_number}</span>
+                                  {childNums.length > 0 && (
+                                    <span className="text-[9px] px-1.5 py-0.5 rounded bg-indigo-100 text-indigo-900">
+                                      + {childNums.join(', ')}
+                                    </span>
+                                  )}
+                                </span>
+                                <span className={`text-[9px] font-sans font-extrabold px-1.5 py-0.5 rounded-full whitespace-nowrap ${badgeStyle}`}>
+                                  {badgeLabel}
+                                </span>
+                              </div>
+                              <div className="text-[10px] mt-0.5 opacity-80">
+                                {isConsolidated
+                                  ? `Consolidated in ${hostInfo.hostPoNumber}${hostInfo.invoiceNumber ? ` · Inv ${hostInfo.invoiceNumber}` : ''}`
+                                  : `Invoice: ${amb.invoiceNumber || 'Pending'} · Containers: ${docStatus.totalContainers}${docStatus.shipmentsCount > 1 ? ` · ${docStatus.shipmentsCount} shipments` : ''}`}
+                              </div>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
 
               {selectedPO && (
                 <div className="space-y-4 pt-3 border-t border-slate-200">

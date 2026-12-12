@@ -2769,4 +2769,57 @@ describe('MVE Phase 2 · VUCEM Official E2 SOAP XML, Cadena Original & 5-Year Di
     expect(isAllowedDashboardPathForSupplier('/dashboard/productos', { isManufacturer: false })).toBe(false);
     expect(isAllowedDashboardPathForSupplier('/dashboard/comercio-exterior', { isManufacturer: false })).toBe(false);
   });
+
+  test('PO documentation status classifier: pending (white), partial/in-progress (amber), complete (green) & consolidated (indigo)', async () => {
+    const { classifyPoDocumentationStatus } = await import('@/lib/comercio-exterior/operation-ambiente.mjs');
+
+    // 1. Blank PO (even if historical) -> pending (white)
+    expect(
+      classifyPoDocumentationStatus({
+        shipments: [{ shipmentId: 'emb-1', invoiceNumber: '', containers: [], stage: 'po_issued' }],
+      })
+    ).toMatchObject({ status: 'pending', bucket: 'pending' });
+
+    // 2. Partial progress (invoice filled, 0 containers) -> partial (amber)
+    expect(
+      classifyPoDocumentationStatus({
+        shipments: [{ shipmentId: 'emb-1', invoiceNumber: 'CI-100', containers: [] }],
+      })
+    ).toMatchObject({ status: 'partial', bucket: 'pending' });
+
+    // 3. Partial shipment with remaining unshipped units -> stays partial (amber)
+    const partialUnitsRes = classifyPoDocumentationStatus({
+      shipments: [
+        {
+          shipmentId: 'emb-1',
+          invoiceNumber: 'CI-100',
+          containers: [{ containerNumber: 'ONEU1234567', skuBreakdownText: 'GL01: 500' }],
+        },
+      ],
+      poItems: [{ id: 'it1', sku: 'GL01', quantity: 1000 }],
+    });
+    expect(partialUnitsRes).toMatchObject({ status: 'partial', bucket: 'pending', totalRemaining: 500 });
+
+    // 4. All shipments documented & no remaining pieces -> complete (green)
+    expect(
+      classifyPoDocumentationStatus({
+        shipments: [
+          {
+            shipmentId: 'emb-1',
+            invoiceNumber: 'CI-100',
+            containers: [{ containerNumber: 'ONEU1234567', skuBreakdownText: 'GL01: 1000' }],
+          },
+        ],
+        poItems: [{ id: 'it1', sku: 'GL01', quantity: 1000 }],
+      })
+    ).toMatchObject({ status: 'complete', bucket: 'completed', totalContainers: 1 });
+
+    // 5. Consolidated blank child PO -> consolidated (indigo, completed bucket)
+    expect(
+      classifyPoDocumentationStatus({
+        shipments: [{ shipmentId: 'emb-1', invoiceNumber: '', containers: [] }],
+        consolidatedHost: { hostPoNumber: 'PO-20260921-89' },
+      })
+    ).toMatchObject({ status: 'consolidated', bucket: 'completed' });
+  });
 });

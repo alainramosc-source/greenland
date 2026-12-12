@@ -60,6 +60,7 @@ import {
   matchReceptionToOperationGroup,
   buildDraftReceptionPatchForGroup,
   embedShipmentIdInReceptionNotes,
+  classifyPoDocumentationStatus,
 } from '@/lib/comercio-exterior/operation-ambiente.mjs';
 import {
   downloadOfficialCustomsLetterPdf,
@@ -556,6 +557,7 @@ export default function OperationAmbienteView({
   const [selectedShipmentId, setSelectedShipmentId] = useState('emb-1');
   const [shipmentsList, setShipmentsList] = useState([]);
   const [stageFilter, setStageFilter] = useState('all');
+  const [docStatusFilter, setDocStatusFilter] = useState('all'); // 'all' | 'pending' | 'completed'
   const [traySearch, setTraySearch] = useState('');
   const [saving, setSaving] = useState(false);
   const [isDirty, setIsDirty] = useState(false);
@@ -1833,6 +1835,37 @@ export default function OperationAmbienteView({
     return map;
   }, [orders, manufacturers, selectedPO?.id, shipmentsList, normalizedImporter]);
 
+  const poDocStatusById = useMemo(() => {
+    const map = new Map();
+    for (const o of orders) {
+      const sup = manufacturers.find((m) => String(m.id) === String(o.supplier_id)) || null;
+      const shList =
+        o.id === selectedPO?.id && shipmentsList.length > 0
+          ? shipmentsList
+          : extractShipmentsFromPO(o, sup, normalizedImporter);
+      const hostedIn = consolidatedHostByPoId.get(String(o.id)) || null;
+      map.set(
+        o.id,
+        classifyPoDocumentationStatus({
+          shipments: shList,
+          consolidatedHost: hostedIn,
+          poItems: o.items || [],
+        })
+      );
+    }
+    return map;
+  }, [orders, manufacturers, selectedPO?.id, shipmentsList, normalizedImporter, consolidatedHostByPoId]);
+
+  const docStatusCounts = useMemo(() => {
+    let pending = 0;
+    let completed = 0;
+    for (const info of poDocStatusById.values()) {
+      if (info.bucket === 'completed') completed++;
+      else pending++;
+    }
+    return { pending, completed };
+  }, [poDocStatusById]);
+
   const filteredOrders = useMemo(() => {
     const q = traySearch.trim().toLowerCase();
     return orders.filter((o) => {
@@ -1844,6 +1877,11 @@ export default function OperationAmbienteView({
 
       if (stageFilter !== 'all' && !shList.some((sh) => sh.stage === stageFilter)) {
         return false;
+      }
+      if (docStatusFilter !== 'all') {
+        const docInfo = poDocStatusById.get(o.id);
+        if (docStatusFilter === 'pending' && docInfo?.bucket !== 'pending') return false;
+        if (docStatusFilter === 'completed' && docInfo?.bucket !== 'completed') return false;
       }
       if (!q) return true;
 
@@ -1865,7 +1903,17 @@ export default function OperationAmbienteView({
 
       return haystack.includes(q);
     });
-  }, [orders, stageFilter, traySearch, manufacturers, selectedPO?.id, shipmentsList, normalizedImporter]);
+  }, [
+    orders,
+    stageFilter,
+    docStatusFilter,
+    poDocStatusById,
+    traySearch,
+    manufacturers,
+    selectedPO?.id,
+    shipmentsList,
+    normalizedImporter,
+  ]);
 
   const handlePersistOrderAmbiente = async (poId, updatedNotes, nextAmb, targetShipmentId) => {
     try {
@@ -2073,18 +2121,45 @@ export default function OperationAmbienteView({
           </div>
         </div>
 
-        <div className="flex flex-wrap items-center gap-1.5">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-1.5">
             <button
               type="button"
-              onClick={() => setStageFilter('all')}
+              onClick={() => {
+                setStageFilter('all');
+                setDocStatusFilter('all');
+              }}
               className={`px-2.5 py-1 rounded-lg text-xs font-bold border cursor-pointer ${
-                stageFilter === 'all'
+                stageFilter === 'all' && docStatusFilter === 'all'
                   ? 'bg-slate-900 text-white border-slate-900'
                   : 'bg-slate-50 text-slate-600 border-slate-200'
               }`}
             >
               Todas ({orders.length})
             </button>
+            <button
+              type="button"
+              onClick={() => setDocStatusFilter((f) => (f === 'pending' ? 'all' : 'pending'))}
+              className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border cursor-pointer ${
+                docStatusFilter === 'pending'
+                  ? 'bg-amber-600 text-white border-amber-600'
+                  : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-50'
+              }`}
+            >
+              Pendientes Docs ({docStatusCounts.pending})
+            </button>
+            <button
+              type="button"
+              onClick={() => setDocStatusFilter((f) => (f === 'completed' ? 'all' : 'completed'))}
+              className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border cursor-pointer ${
+                docStatusFilter === 'completed'
+                  ? 'bg-emerald-700 text-white border-emerald-700'
+                  : 'bg-emerald-50 text-emerald-800 border-emerald-200 hover:bg-emerald-100/70'
+              }`}
+            >
+              ✓ Documentadas ({docStatusCounts.completed})
+            </button>
+            <span className="h-4 w-px bg-slate-200 mx-0.5 hidden sm:inline-block" />
             {OPERATION_STAGES.map((st) => (
               <button
                 key={st.id}
@@ -2099,6 +2174,18 @@ export default function OperationAmbienteView({
                 {st.label}
               </button>
             ))}
+          </div>
+          <div className="flex flex-wrap items-center gap-2.5 text-[10px] font-bold text-slate-500">
+            <span className="inline-flex items-center gap-1">
+              <span className="w-2.5 h-2.5 rounded-full bg-white border border-slate-400 inline-block" /> Pendiente
+            </span>
+            <span className="inline-flex items-center gap-1">
+              <span className="w-2.5 h-2.5 rounded-full bg-amber-300 border border-amber-500 inline-block" /> Parcial
+            </span>
+            <span className="inline-flex items-center gap-1">
+              <span className="w-2.5 h-2.5 rounded-full bg-emerald-400 border border-emerald-600 inline-block" /> Documentada
+            </span>
+          </div>
         </div>
 
         {filteredOrders.length === 0 ? (
@@ -2153,6 +2240,15 @@ export default function OperationAmbienteView({
                 )
               );
 
+              const docInfo = poDocStatusById.get(po.id) || { status: 'pending', bucket: 'pending' };
+              const cardDocTone = isBlankConsolidatedChild
+                ? 'bg-indigo-50/55 border-indigo-200 hover:bg-indigo-50/85'
+                : docInfo.status === 'complete'
+                ? 'bg-emerald-50/85 border-emerald-300 hover:bg-emerald-50'
+                : docInfo.status === 'partial'
+                ? 'bg-amber-50/75 border-amber-300 hover:bg-amber-50'
+                : 'bg-white border-slate-200 hover:border-slate-300';
+
               return (
                 <div
                   key={po.id}
@@ -2165,12 +2261,10 @@ export default function OperationAmbienteView({
                       handleSwitchPo(po.id, poShipments[0]?.shipmentId || 'emb-1');
                     }
                   }}
-                  className={`text-left p-3 rounded-xl border transition-all cursor-pointer ${
+                  className={`text-left p-3 rounded-xl border transition-all cursor-pointer ${cardDocTone} ${
                     isSelected
-                      ? 'bg-[#6a9a04]/5 border-[#6a9a04] ring-2 ring-[#6a9a04]/20 shadow-sm'
-                      : isBlankConsolidatedChild
-                      ? 'bg-indigo-50/45 border-indigo-200 hover:bg-indigo-50/80'
-                      : 'bg-slate-50/70 border-slate-200 hover:bg-white hover:border-slate-300'
+                      ? 'ring-2 ring-[#6a9a04] border-[#6a9a04] shadow-md'
+                      : ''
                   }`}
                 >
                   <div className="flex items-start justify-between gap-1.5">
@@ -2182,9 +2276,17 @@ export default function OperationAmbienteView({
                       <span className="text-[10px] font-extrabold px-2 py-0.5 rounded-full bg-indigo-100 border border-indigo-300 text-indigo-900 shrink-0">
                         Consolidada en {hostedIn.operationNumber || hostedIn.hostPoNumber}
                       </span>
+                    ) : docInfo.status === 'complete' ? (
+                      <span className="text-[10px] font-extrabold px-2 py-0.5 rounded-full bg-emerald-600 text-white shrink-0">
+                        ✓ {poShipments.length > 1 ? `${poShipments.length} Emb.` : 'Documentada'}
+                      </span>
+                    ) : docInfo.status === 'partial' ? (
+                      <span className="text-[10px] font-extrabold px-2 py-0.5 rounded-full bg-amber-500 text-white shrink-0">
+                        {poShipments.length > 1 ? `${poShipments.length} Emb. · Parcial` : 'Parcial'}
+                      </span>
                     ) : (
-                      <span className="text-[10px] font-extrabold px-2 py-0.5 rounded-full bg-white border border-slate-200 text-slate-700 shrink-0">
-                        {poShipments.length > 1 ? `${poShipments.length} Emb.` : stObj.label}
+                      <span className="text-[10px] font-extrabold px-2 py-0.5 rounded-full bg-slate-100 border border-slate-200 text-slate-600 shrink-0">
+                        {stObj.label}
                       </span>
                     )}
                   </div>

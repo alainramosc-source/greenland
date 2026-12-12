@@ -2865,3 +2865,104 @@ export function buildDraftReceptionPatchForGroup(group = {}, existingNotes = '')
   if (group.pedimentoNumber) patch.pedimento_number = group.pedimentoNumber;
   return patch;
 }
+
+/**
+ * Classifies a PO's documentation completeness based purely on actual uploaded/captured
+ * shipment documents & containers (NOT on legacy `po.status === 'received'`), so both the
+ * Manufacturer Portal and the Importer View highlight completed POs in green, in-progress/partial
+ * POs in amber, consolidated child POs in indigo, and pending POs in clean white.
+ */
+export function classifyPoDocumentationStatus({
+  shipments = [],
+  consolidatedHost = null,
+  poItems = [],
+  supplierSkuMappings = [],
+  externalShippedByItemId = {},
+} = {}) {
+  const list = Array.isArray(shipments) && shipments.length > 0 ? shipments : [{}];
+  const totalContainers = list.reduce(
+    (sum, sh) => sum + (Array.isArray(sh?.containers) ? sh.containers.length : 0),
+    0
+  );
+  const invoicesFilled = list.filter((sh) => Boolean(String(sh?.invoiceNumber || '').trim())).length;
+  const shipmentsWithDocs = list.filter(
+    (sh) =>
+      Boolean(String(sh?.invoiceNumber || '').trim()) &&
+      Array.isArray(sh?.containers) &&
+      sh.containers.length > 0
+  ).length;
+
+  // Blank child PO consolidated into a host PO (its documents live under the host PO)
+  if (consolidatedHost && invoicesFilled === 0 && totalContainers === 0) {
+    return {
+      status: 'consolidated',
+      bucket: 'completed',
+      totalContainers: 0,
+      invoicesFilled: 0,
+      shipmentsCount: list.length,
+      shipmentsWithDocs: 0,
+      totalRemaining: 0,
+    };
+  }
+
+  let totalRemaining = 0;
+  let hasDeclaredQtySplit = false;
+  if (Array.isArray(poItems) && poItems.length > 0 && shipmentsWithDocs > 0) {
+    const fulfillment = computePoFulfillmentSummary(
+      poItems,
+      list,
+      supplierSkuMappings,
+      externalShippedByItemId
+    );
+    hasDeclaredQtySplit = fulfillment.totalShipped > 0;
+    totalRemaining = fulfillment.totalRemaining;
+  }
+
+  const allShipmentsDocumented = list.length > 0 && shipmentsWithDocs === list.length;
+  const hasPendingUnits = hasDeclaredQtySplit && totalRemaining > 0;
+
+  if (allShipmentsDocumented && !hasPendingUnits) {
+    return {
+      status: 'complete',
+      bucket: 'completed',
+      totalContainers,
+      invoicesFilled,
+      shipmentsCount: list.length,
+      shipmentsWithDocs,
+      totalRemaining: 0,
+    };
+  }
+
+  const anyProgress =
+    invoicesFilled > 0 ||
+    totalContainers > 0 ||
+    list.some(
+      (sh) =>
+        Boolean(sh?.supplierAccepted) ||
+        Boolean(String(sh?.blNumber || '').trim()) ||
+        Boolean(String(sh?.operationNumber || '').trim()) ||
+        (sh?.stage && sh.stage !== 'po_issued')
+    );
+
+  if (anyProgress) {
+    return {
+      status: 'partial',
+      bucket: 'pending',
+      totalContainers,
+      invoicesFilled,
+      shipmentsCount: list.length,
+      shipmentsWithDocs,
+      totalRemaining,
+    };
+  }
+
+  return {
+    status: 'pending',
+    bucket: 'pending',
+    totalContainers: 0,
+    invoicesFilled: 0,
+    shipmentsCount: list.length,
+    shipmentsWithDocs: 0,
+    totalRemaining,
+  };
+}
