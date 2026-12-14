@@ -2827,4 +2827,25 @@ describe('MVE Phase 2 · VUCEM Official E2 SOAP XML, Cadena Original & 5-Year Di
       })
     ).toMatchObject({ status: 'consolidated', bucket: 'completed' });
   });
+
+  test('Terminal & container selectors auto-load 2026 Terminal + Vacíos + BSL budget lines immediately while keeping Precargar Fondos AA button', () => {
+    localStorage.clear();
+    render(<ImportCostingForm products={[]} />);
+
+    const termSelect = screen.getByLabelText('Terminal para presupuesto de gastos reales');
+    const ctrsInput = screen.getByLabelText('Contenedores para presupuesto de gastos reales');
+
+    // Selecting APM LZC immediately populates APM LZC + Vacíos + BSL without clicking the button
+    fireEvent.change(termSelect, { target: { value: 'apm_lzc' } });
+    expect(screen.getByDisplayValue(/MANIOBRAS TERMINAL APM/i)).toBeInTheDocument();
+    expect(screen.getByDisplayValue(/HONORARIOS \(2 cnt/i)).toBeInTheDocument();
+
+    // Changing Ctrs to 1 immediately updates to 1-container Sencillo lines
+    fireEvent.change(ctrsInput, { target: { value: '1' } });
+    expect(screen.getByDisplayValue(/MANIOBRAS TERMINAL APM.*1 cnt/i)).toBeInTheDocument();
+    expect(screen.getByDisplayValue(/HONORARIOS \(1 cnt/i)).toBeInTheDocument();
+
+    // Button remains available for manual reload/reset
+    expect(screen.getByRole('button', { name: /Precargar Fondos AA/i })).toBeInTheDocument();
+  });
 });
