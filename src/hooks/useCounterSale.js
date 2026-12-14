@@ -165,9 +165,9 @@ export function useCounterSale() {
 
   // ──────────── HELPERS ────────────
   const getAvailableStock = useCallback((productId, warehouseId) => {
-    if (!productId || !warehouseId) return 99999;
+    if (!productId || !warehouseId) return 0;
     const ws = warehouseStock[productId]?.[warehouseId];
-    if (!ws) return 99999;
+    if (!ws) return 0;
     return Math.max((ws.stock_quantity || 0) - (ws.reserved_quantity || 0), 0);
   }, [warehouseStock]);
 
@@ -175,10 +175,14 @@ export function useCounterSale() {
 
   // ──────────── ADD PRODUCT TO SALE ────────────
   const addProductToSale = useCallback((product) => {
+    const available = getAvailableStock(product.id, selectedWarehouse);
+    if (available <= 0) {
+      alert(`Sin stock disponible en la bodega seleccionada para ${product.name || product.sku}.`);
+      return;
+    }
     setSaleItems(prev => {
       const existing = prev.find(item => item.product_id === product.id);
       if (existing) {
-        const available = getAvailableStock(product.id, selectedWarehouse);
         if (existing.quantity >= available) {
           alert(`Stock máximo disponible: ${available}`);
           return prev;
