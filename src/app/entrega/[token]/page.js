@@ -1,7 +1,7 @@
 'use client';
-import { useState, useEffect, useRef, useCallback, use } from 'react';
+import { useState, useEffect, use } from 'react';
 import { createClient } from '@/utils/supabase/client';
-import Image from 'next/image';
+import GoogleMapPinPicker from '@/components/delivery/GoogleMapPinPicker';
 
 // Mexican states
 const ESTADOS = [
@@ -11,148 +11,6 @@ const ESTADOS = [
   'Nuevo León', 'Oaxaca', 'Puebla', 'Querétaro', 'Quintana Roo', 'San Luis Potosí',
   'Sinaloa', 'Sonora', 'Tabasco', 'Tamaulipas', 'Tlaxcala', 'Veracruz', 'Yucatán', 'Zacatecas'
 ];
-
-// ============================================================
-// INTERACTIVE MAP PIN COMPONENT
-// ============================================================
-function InteractiveMapPin({ lat, lng, onPinPlaced }) {
-  const mapRef = useRef(null);
-  const mapInstanceRef = useRef(null);
-  const markerRef = useRef(null);
-  const [loaded, setLoaded] = useState(false);
-
-  useEffect(() => {
-    // 1. Ensure Leaflet CSS
-    if (!document.getElementById('leaflet-css')) {
-      const link = document.createElement('link');
-      link.id = 'leaflet-css';
-      link.rel = 'stylesheet';
-      link.href = 'https://unpkg.com/leaflet@1.9.4/dist/leaflet.css';
-      document.head.appendChild(link);
-    }
-
-    // 2. Load Leaflet JS script
-    if (window.L) {
-      setLoaded(true);
-      return;
-    }
-
-    const script = document.createElement('script');
-    script.src = 'https://unpkg.com/leaflet@1.9.4/dist/leaflet.js';
-    script.async = true;
-    script.onload = () => setLoaded(true);
-    document.head.appendChild(script);
-  }, []);
-
-  // Initialize Leaflet Map
-  useEffect(() => {
-    if (!loaded || !mapRef.current || mapInstanceRef.current || !window.L) return;
-
-    const initialLat = lat || 25.4232;
-    const initialLng = lng || -100.9921; // Default: Saltillo
-
-    // Create Map
-    const map = window.L.map(mapRef.current, {
-      center: [initialLat, initialLng],
-      zoom: 14,
-      zoomControl: true,
-    });
-    mapInstanceRef.current = map;
-
-    // Tile Layer (OpenStreetMap HD tiles)
-    window.L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
-      maxZoom: 19,
-      attribution: '© OpenStreetMap contributors',
-    }).addTo(map);
-
-    // Custom Pin Icon
-    const pinIcon = window.L.divIcon({
-      className: 'custom-leaflet-pin',
-      html: `<div style="
-        background-color: #6a9a04;
-        width: 24px;
-        height: 24px;
-        border-radius: 50% 50% 50% 0;
-        transform: rotate(-45deg);
-        border: 3px solid #ffffff;
-        box-shadow: 0 4px 10px rgba(0,0,0,0.3);
-      "></div>`,
-      iconSize: [24, 24],
-      iconAnchor: [12, 24],
-    });
-
-    // Place initial marker if coordinates present
-    const marker = window.L.marker([initialLat, initialLng], {
-      draggable: true,
-      icon: pinIcon,
-    }).addTo(map);
-    markerRef.current = marker;
-
-    // Marker Drag event
-    marker.on('dragend', () => {
-      const pos = marker.getLatLng();
-      onPinPlaced(pos.lat, pos.lng);
-    });
-
-    // Click Map event to reposition pin
-    map.on('click', (e) => {
-      const { lat: clickLat, lng: clickLng } = e.latlng;
-      marker.setLatLng([clickLat, clickLng]);
-      onPinPlaced(clickLat, clickLng);
-    });
-
-    // Invalidate size after render to fix grey container bug
-    setTimeout(() => {
-      map.invalidateSize();
-    }, 200);
-  }, [loaded]);
-
-  function handleUseMyLocation() {
-    if (!navigator.geolocation) {
-      alert('Tu navegador no soporta geolocalización.');
-      return;
-    }
-    navigator.geolocation.getCurrentPosition(
-      (pos) => {
-        const myLat = pos.coords.latitude;
-        const myLng = pos.coords.longitude;
-        onPinPlaced(myLat, myLng);
-
-        if (mapInstanceRef.current && markerRef.current) {
-          mapInstanceRef.current.setView([myLat, myLng], 16);
-          markerRef.current.setLatLng([myLat, myLng]);
-        }
-      },
-      (err) => {
-        alert('No se pudo obtener tu ubicación GPS. Verifica los permisos de tu navegador.');
-      }
-    );
-  }
-
-  return (
-    <div className="relative">
-      <div
-        ref={mapRef}
-        className="w-full h-64 rounded-xl overflow-hidden border border-slate-300 shadow-inner z-0"
-        style={{ minHeight: '256px', width: '100%' }}
-      />
-      {/* Use my location button */}
-      <button
-        type="button"
-        onClick={handleUseMyLocation}
-        className="absolute bottom-3 right-3 px-3 py-1.5 text-[11px] font-bold bg-white/95 text-slate-800 rounded-lg shadow-lg border border-slate-200 hover:bg-slate-50 transition-all cursor-pointer flex items-center gap-1.5 z-[1000]"
-      >
-        📍 Usar mi ubicación GPS
-      </button>
-      {lat && lng && (
-        <p className="text-[10px] text-[#6a9a04] font-bold mt-1.5 flex items-center gap-1">
-          <span>✓ Pin colocado:</span>
-          <span className="font-mono">{lat.toFixed(6)}, {lng.toFixed(6)}</span>
-        </p>
-      )}
-    </div>
-  );
-}
 
 export default function EntregaPage({ params }) {
   const supabase = createClient();
@@ -509,12 +367,30 @@ export default function EntregaPage({ params }) {
               <label className={labelClass}>Referencia *</label>
               <input type="text" value={form.address_references} onChange={(e) => updateField('address_references', e.target.value)} placeholder="Ej: Casa blanca con portón negro, frente al parque" className={inputClass} required />
             </div>
-            {/* Interactive Map — pin placement (required) */}
+            {/* Interactive Google Map — pin placement (required) */}
             <div>
-              <label className="text-[11px] font-bold text-slate-600 mb-1 block">📍 Pin en mapa * <span className="font-normal text-slate-400">(toca el mapa para colocar el pin)</span></label>
-              <InteractiveMapPin lat={form.lat} lng={form.lng} onPinPlaced={(lat, lng) => { updateField('lat', lat); updateField('lng', lng); }} />
-              {!form.lat && (
-                <p className="text-[10px] text-amber-400 mt-1">⚠️ Debes colocar el pin en el mapa para continuar</p>
+              <label className="text-[11px] font-bold text-slate-600 mb-1.5 block">
+                📍 Pin en mapa * <span className="font-normal text-slate-500">(amplía el mapa para ubicar tu domicilio o usa tu GPS)</span>
+              </label>
+              <GoogleMapPinPicker
+                lat={form.lat}
+                lng={form.lng}
+                addressInfo={{
+                  street: form.address_street,
+                  extNumber: form.address_ext_number,
+                  colony: form.address_colony,
+                  municipality: form.address_municipality,
+                  zip: form.address_zip,
+                  state: form.address_state,
+                }}
+                onPinPlaced={(nextLat, nextLng) => {
+                  setForm((prev) => ({ ...prev, lat: nextLat, lng: nextLng }));
+                }}
+              />
+              {form.lat === null && (
+                <p className="text-[11px] text-amber-600 font-semibold mt-1.5">
+                  ⚠️ Debes confirmar el pin en el mapa para continuar
+                </p>
               )}
             </div>
           </div>
