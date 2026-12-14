@@ -190,6 +190,7 @@ CREATE POLICY "Suppliers can replace own manufacturer docs"
 
 -- ----------------------------------------------------------------------------
 -- 6. storage.objects (bucket reception-docs): Scoped to own PO folders + 4 doc prefixes
+--    IMPORTANT: Must qualify `storage.objects.name` because `public.suppliers` also has a `name` column!
 -- ----------------------------------------------------------------------------
 DROP POLICY IF EXISTS "Suppliers manage own manufacturer files in reception-docs" ON storage.objects;
 CREATE POLICY "Suppliers manage own manufacturer files in reception-docs"
@@ -198,25 +199,25 @@ CREATE POLICY "Suppliers manage own manufacturer files in reception-docs"
   TO authenticated
   USING (
     bucket_id = 'reception-docs'
-    AND split_part(name, '/', array_length(string_to_array(name, '/'), 1)) ~ '^(pi_confirmation|invoice|packing_list|certificate)_'
+    AND split_part(storage.objects.name, '/', array_length(string_to_array(storage.objects.name, '/'), 1)) ~ '^(pi_confirmation|invoice|packing_list|certificate)_'
     AND EXISTS (
       SELECT 1
       FROM public.container_receptions cr
       JOIN public.purchase_orders po ON po.id = cr.purchase_order_id
       JOIN public.suppliers s ON s.id = po.supplier_id
-      WHERE cr.id::text = (storage.foldername(name))[1]
+      WHERE cr.id::text = (storage.foldername(storage.objects.name))[1]
         AND s.user_id = auth.uid()
     )
   )
   WITH CHECK (
     bucket_id = 'reception-docs'
-    AND split_part(name, '/', array_length(string_to_array(name, '/'), 1)) ~ '^(pi_confirmation|invoice|packing_list|certificate)_'
+    AND split_part(storage.objects.name, '/', array_length(string_to_array(storage.objects.name, '/'), 1)) ~ '^(pi_confirmation|invoice|packing_list|certificate)_'
     AND EXISTS (
       SELECT 1
       FROM public.container_receptions cr
       JOIN public.purchase_orders po ON po.id = cr.purchase_order_id
       JOIN public.suppliers s ON s.id = po.supplier_id
-      WHERE cr.id::text = (storage.foldername(name))[1]
+      WHERE cr.id::text = (storage.foldername(storage.objects.name))[1]
         AND s.user_id = auth.uid()
     )
   );
