@@ -2848,4 +2848,98 @@ describe('MVE Phase 2 · VUCEM Official E2 SOAP XML, Cadena Original & 5-Year Di
     // Button remains available for manual reload/reset
     expect(screen.getByRole('button', { name: /Precargar Fondos AA/i })).toBeInTheDocument();
   });
+
+  test('disambiguates multi-word color supplier SKUs (SN-C04 FOLDING CHAIR BLACK -> GL14 vs WHITE -> GL03, SN-C17 BLACK -> GL23, SN-F180-6 GRAY -> GL20) in Excel paste, qty mapping, and extras without cross-contamination', () => {
+    const {
+      parseExcelPasteContainers,
+      extractSkuQtyMapFromContainers,
+      augmentPoItemsWithContainerExtras,
+      matchSupplierSkuTokenInText,
+      matchAllSupplierSkuTokensInText,
+    } = require('@/lib/comercio-exterior/operation-ambiente.mjs');
+
+    const shinaierMappings = [
+      { product_id: 'p-gl01', supplier_sku: 'SN-F180-6', internal_sku: 'GL01', product_name: 'Mesa Plegable 1.80' },
+      { product_id: 'p-gl20', supplier_sku: 'SN-F180-6 GREY', internal_sku: 'GL20', product_name: 'Mesa Plegable 1.80 Gris' },
+      { product_id: 'p-gl03', supplier_sku: 'SN-C04', internal_sku: 'GL03', product_name: 'Silla Plegable' },
+      { product_id: 'p-gl14', supplier_sku: 'SN-C04 BLACK', internal_sku: 'GL14', product_name: 'Silla Plegable Black' },
+      { product_id: 'p-gl17', supplier_sku: 'SN-C04R', internal_sku: 'GL17', product_name: 'Silla Plegable Tipo Ratán' },
+      { product_id: 'p-gl22', supplier_sku: 'SN-C17', internal_sku: 'GL22', product_name: 'Silla Plegable Reforzada' },
+      { product_id: 'p-gl23', supplier_sku: 'SN-C17 BLACK', internal_sku: 'GL23', product_name: 'Silla Plegable Reforzada Black' },
+      { product_id: 'p-gl04', supplier_sku: 'SN-F180-2W', internal_sku: 'GL04', product_name: 'Mesa Plegable 1.80 Black' },
+      { product_id: 'p-gl06', supplier_sku: 'SN-F244', internal_sku: 'GL06', product_name: 'Mesa Plegable 2.44' },
+    ];
+
+    // Exact PO-20260921-56 scenario: PO ordered GL01, GL17, GL14 (NOT GL03!)
+    const poItems = [
+      { id: 'it-gl01', product_id: 'p-gl01', sku: 'GL01', supplier_sku: 'SN-F180-6', quantity: 613 },
+      { id: 'it-gl17', product_id: 'p-gl17', sku: 'GL17', supplier_sku: 'SN-C04R', quantity: 500 },
+      { id: 'it-gl14', product_id: 'p-gl14', sku: 'GL14', supplier_sku: 'SN-C04 BLACK', quantity: 500 },
+    ];
+
+    const excelPaste = [
+      '\tCTNS\tPCS\tUnit G.W.(KGS)\tG.W.(KGS)\tUnit N.W.(KGS)\tN.W.(KGS)\tMeas.(CBM)',
+      'BSIU8139387/CX0974205\t\t\t\t\t\t\t',
+      '"SN-F180-6  6FT FOLD IN HALF TABLE WHITE\n折叠桌 180*74*74CM"\t613\t613\t13\t7969.00\t12.50\t7662.50\t35.000',
+      '"SN-C04R  FOLDING CHAIR DARK BROWN\n折叠椅45*51*86CM"\t125\t500\t19\t2375.00\t18.00\t2250.00\t17.000',
+      '"SN-C04  FOLDING CHAIR BLACK\n折叠椅45*51*86CM"\t125\t500\t19\t2375.00\t18.00\t2250.00\t17.000',
+    ].join('\n');
+
+    const parsed = parseExcelPasteContainers(excelPaste, {
+      defaultDispatch: '-00',
+      skuMappings: shinaierMappings,
+      poItems,
+    });
+
+    expect(parsed).toHaveLength(1);
+    expect(parsed[0].containerNumber).toBe('BSIU8139387');
+    expect(parsed[0].sealNumber).toBe('CX0974205');
+    expect(parsed[0].packages).toBe('863');
+    expect(parsed[0].grossWeightKg).toBe('12719.00');
+    expect(parsed[0].skuBreakdownText).toBe(
+      'SN-F180-6 (GL01): 613, SN-C04R (GL17): 500, SN-C04 BLACK (GL14): 500'
+    );
+
+    // Qty map assigns 500 to GL14 and zero extra GL03 rows are invented!
+    const qtyMap = extractSkuQtyMapFromContainers(parsed, poItems, shinaierMappings);
+    expect(qtyMap.qtyByItemId).toEqual({
+      'it-gl01': 613,
+      'it-gl17': 500,
+      'it-gl14': 500,
+    });
+    const augmented = augmentPoItemsWithContainerExtras({
+      poItems,
+      shipments: [{ containers: parsed }],
+      supplierSkuMappings: shinaierMappings,
+    });
+    expect(augmented).toHaveLength(3);
+    expect(augmented.some((it) => it.sku === 'GL03')).toBe(false);
+
+    // Verify all color variants + US/UK spelling + whole-token boundary protection
+    const allTokens = shinaierMappings.map((m) => m.supplier_sku);
+    expect(matchSupplierSkuTokenInText('SN-C04 FOLDING CHAIR BLACK', allTokens)).toBe('SN-C04 BLACK');
+    expect(matchSupplierSkuTokenInText('SN-C04 FOLDING CHAIR WHITE', allTokens)).toBe('SN-C04');
+    expect(matchSupplierSkuTokenInText('SN-C04R FOLDING CHAIR DARK BROWN', allTokens)).toBe('SN-C04R');
+    expect(matchSupplierSkuTokenInText('SN-C17 FOLDING CHAIR BLACK', allTokens)).toBe('SN-C17 BLACK');
+    expect(matchSupplierSkuTokenInText('SN-C17 FOLDING CHAIR WHITE', allTokens)).toBe('SN-C17');
+    expect(matchSupplierSkuTokenInText('SN-F180-6 6FT FOLD IN HALF TABLE GRAY', allTokens)).toBe('SN-F180-6 GREY');
+    expect(matchSupplierSkuTokenInText('SN-F180-6 6FT FOLD IN HALF TABLE WHITE', allTokens)).toBe('SN-F180-6');
+    // Whole-token boundary: SN-C04R must NOT match bare SN-C04 when SN-C04R is absent from list
+    expect(matchSupplierSkuTokenInText('SN-C04R FOLDING CHAIR DARK BROWN', ['SN-C04', 'SN-C04 BLACK'])).toBe('');
+    // Multi-token line extraction consumes base SKU when variant matched
+    expect(matchAllSupplierSkuTokensInText('BSIU8139387 SN-C04 FOLDING CHAIR BLACK', allTokens)).toEqual(['SN-C04 BLACK']);
+
+    // Reverse isolation: PO only has GL03 (SN-C04), container brings extra SN-C04 BLACK (GL14): 500 -> adds GL14 extra and does NOT contaminate GL03
+    const poOnlyGl03 = [{ id: 'it-gl03', product_id: 'p-gl03', sku: 'GL03', supplier_sku: 'SN-C04', quantity: 500 }];
+    const extraContainer = [{ containerNumber: 'BSIU8139387', skuBreakdownText: 'SN-C04 (GL03): 500, SN-C04 BLACK (GL14): 250' }];
+    const augmentedReverse = augmentPoItemsWithContainerExtras({
+      poItems: poOnlyGl03,
+      shipments: [{ containers: extraContainer }],
+      supplierSkuMappings: shinaierMappings,
+    });
+    expect(augmentedReverse.map((it) => it.sku)).toEqual(['GL03', 'GL14']);
+    const qtyReverse = extractSkuQtyMapFromContainers(extraContainer, augmentedReverse, shinaierMappings);
+    expect(qtyReverse.qtyByItemId['it-gl03']).toBe(500);
+    expect(qtyReverse.qtyByItemId[augmentedReverse[1].id]).toBe(250);
+  });
 });

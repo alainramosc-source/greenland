@@ -9,6 +9,10 @@ import {
   MAX_FOREIGN_TRADE_UPLOAD_BYTES,
   MAX_JSON_META_CHARS,
 } from '@/lib/comercio-exterior/api-auth.mjs';
+import {
+  matchSupplierSkuTokenInText,
+  matchAllSupplierSkuTokensInText,
+} from '@/lib/comercio-exterior/operation-ambiente.mjs';
 
 export const runtime = 'nodejs';
 
@@ -341,12 +345,7 @@ function parseInvoiceAndContainersFromText(text = '', loadingPorts = [], poSkus 
       const weightMatch = line.match(/\b(\d{1,2},?\d{3}(?:\.\d{1,2})?)\s*(?:KGS?|KG)\b/i);
       const pkgMatch = line.match(/\b(\d{2,5})\s*(?:CTNS?|CARTONS?|PKGS?|PACKAGES?|PCS|BULTOS)\b/i);
 
-      const skuHits = [];
-      for (const sku of poSkus || []) {
-        if (!sku) continue;
-        const sRx = new RegExp(`\\b${sku.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'i');
-        if (sRx.test(line)) skuHits.push(sku);
-      }
+      const skuHits = matchAllSupplierSkuTokensInText(line, poSkus || []);
 
       const idx = seen.size;
       result.containers.push({
@@ -392,6 +391,12 @@ function parseExcelWorkbookBuffer(buffer, loadingPorts = [], poSkus = []) {
     const rows = XLSX.utils.sheet_to_json(ws, { header: 1, raw: false, defval: '' });
 
     let activeContainer = '';
+    const sheetColMap = { ctns: -1, pcs: -1, gw: -1, nw: -1 };
+    const isPureNum = (val) => {
+      const s = String(val ?? '').trim();
+      return Boolean(s) && /^[$€]?\s*-?\d{1,3}(?:,\d{3})*(?:\.\d+)?\s*(?:KG|KGS|PCS|CTNS?|CBM|M3)?$/i.test(s);
+    };
+
     for (let r = 0; r < rows.length; r++) {
       const row = (rows[r] || []).map((cell) => String(cell ?? '').trim());
       const nonEmpty = row.filter(Boolean);
@@ -399,6 +404,24 @@ function parseExcelWorkbookBuffer(buffer, loadingPorts = [], poSkus = []) {
 
       const joined = nonEmpty.join(' | ');
       textChunks.push(joined);
+
+      // Detect column headers for CTNS / PCS / Total G.W. / Total N.W. so Excel uploads pick PCS (never CTNS!)
+      const headerUpper = joined.toUpperCase();
+      if (!/\b[A-Z]{4}\d{7}\b/.test(headerUpper) && /\b(CTNS?|CARTONS?|PCS|PIECES|G\.?\s*W|GROSS\s*WEIGHT|N\.?\s*W|NET\s*WEIGHT)\b/.test(headerUpper)) {
+        row.forEach((rawCell, cIdx) => {
+          const cu = rawCell.toUpperCase().replace(/\s+/g, ' ');
+          if (!cu) return;
+          if (/\b(CTNS?|CARTONS?|PKGS?|PACKAGES?)\b/.test(cu) && !/\/\s*(CTN|CARTON)|SIZE/.test(cu)) {
+            sheetColMap.ctns = cIdx;
+          } else if (/\b(PCS|PIECES|PIEZAS)\b/.test(cu) && !/UNIT|\/\s*CTN/.test(cu)) {
+            sheetColMap.pcs = cIdx;
+          } else if (/(G\.?\s*W|GROSS\s*WEIGHT)/.test(cu) && !/(UNIT|\/\s*CTN|PER\s*CTN)/.test(cu)) {
+            sheetColMap.gw = cIdx;
+          } else if (/(N\.?\s*W|NET\s*WEIGHT)/.test(cu) && !/(UNIT|\/\s*CTN|PER\s*CTN)/.test(cu)) {
+            sheetColMap.nw = cIdx;
+          }
+        });
+      }
 
       // Cell-by-cell label -> right-neighbor OR cell-below extraction
       for (let c = 0; c < row.length; c++) {
@@ -486,24 +509,46 @@ function parseExcelWorkbookBuffer(buffer, loadingPorts = [], poSkus = []) {
           entry.type = typeM[1].toUpperCase() === '40HC' ? '40HQ' : typeM[1].toUpperCase();
 
         const rowUpper = joined.toUpperCase();
-        let matchedSku = '';
-        for (const sku of poSkus || []) {
-          if (sku && rowUpper.includes(String(sku).toUpperCase())) {
-            matchedSku = String(sku).toUpperCase();
-            break;
-          }
-        }
-        if (!matchedSku) {
+        const isTotalRow = /\b(GRAND\s+)?(SUB)?TOTAL\b/.test(rowUpper);
+        let matchedSku = isTotalRow ? '' : matchSupplierSkuTokenInText(rowUpper, poSkus || []);
+        if (!matchedSku && !isTotalRow) {
           const genericSku = row.find((c) => /^([A-Z]{2,5}-[A-Z0-9-]{3,14}|GL\d{1,3}[A-Z0-9-]*)$/i.test(c));
           if (genericSku) matchedSku = genericSku.toUpperCase();
         }
 
         if (matchedSku) {
-          const rowNums = row.map((c) => num(c)).filter((n) => n > 0 && n < 1000000);
-          const qty = rowNums[0] || 0;
-          if (qty > 0) {
-            entry.skuItems.push({ sku: matchedSku, qty });
+          const pureNums = row.filter((c) => isPureNum(c)).map((c) => num(c)).filter((n) => n > 0 && n < 1000000);
+          let rowCtns = sheetColMap.ctns >= 0 ? num(row[sheetColMap.ctns]) : 0;
+          let rowPcs = sheetColMap.pcs >= 0 ? num(row[sheetColMap.pcs]) : 0;
+          let rowGw = sheetColMap.gw >= 0 ? num(row[sheetColMap.gw]) : 0;
+          let rowNw = sheetColMap.nw >= 0 ? num(row[sheetColMap.nw]) : 0;
+
+          if (!rowPcs && pureNums.length > 0) {
+            if (pureNums.length >= 6) {
+              // Standard Chinese Packing List: [CTNS, PCS, Unit GW, Total GW, Unit NW, Total NW, CBM?]
+              rowCtns = rowCtns || pureNums[0];
+              rowPcs = pureNums[1];
+              rowGw = rowGw || pureNums[3];
+              rowNw = rowNw || pureNums[5];
+            } else if (pureNums.length === 5) {
+              rowCtns = rowCtns || pureNums[0];
+              rowPcs = pureNums[1];
+              rowGw = rowGw || pureNums[2];
+              rowNw = rowNw || pureNums[3];
+            } else {
+              rowCtns = rowCtns || pureNums[0];
+              rowPcs = pureNums[0];
+            }
           }
+          const qty = rowPcs || rowCtns || 0;
+          if (qty > 0) {
+            const existingSku = entry.skuItems.find((s) => s.sku === matchedSku);
+            if (existingSku) existingSku.qty += qty;
+            else entry.skuItems.push({ sku: matchedSku, qty });
+          }
+          if (rowCtns > 0) entry.packages = Number((entry.packages + rowCtns).toFixed(2));
+          if (rowGw > 0) entry.grossWeightKg = Number((entry.grossWeightKg + rowGw).toFixed(2));
+          if (rowNw > 0) entry.netWeightKg = Number((entry.netWeightKg + rowNw).toFixed(2));
         }
       }
     }
@@ -682,7 +727,9 @@ export async function POST(request) {
             '{"invoiceNumber":"","invoiceDateIso":"YYYY-MM-DD","incoterm":"FOB|EXW|CIF|CFR|DDP or empty","portOfLoading":"","finalInvoiceTotalUsd":"","blNumber":"","containers":[{"containerNumber":"","sealNumber":"","type":"40HQ","packages":"","grossWeightKg":"","skuBreakdownText":""}]}',
             'Rules: invoiceDateIso MUST be YYYY-MM-DD. finalInvoiceTotalUsd MUST be a plain number like "36354.00" with no $ or commas. containerNumber MUST be ISO 11-char code like WHSU8155936. portOfLoading: ONLY fill if the EXACT port/terminal name (e.g. Shekou, Yantian, Ningbo, Shanghai) is explicitly written on the document; if it only says a generic city like "Shenzhen" or is missing, return "" so the user selects it manually.',
             loadingPorts.length ? `Valid specific Port of Loading values (ONLY return one if explicitly named on the document — NEVER guess): ${loadingPorts.join(', ')}` : '',
-            poSkus.length ? `Known SKUs (internal or supplier): ${poSkus.join(', ')}` : '',
+            poSkus.length
+              ? `Known SKUs (internal or supplier — ALWAYS pick the most specific color/variant match, e.g. "SN-C04 BLACK" when row says "SN-C04 FOLDING CHAIR BLACK" and "SN-C04" when WHITE; always report PCS quantity, never CTNS): ${poSkus.join(', ')}`
+              : '',
             !isPdf && extracted.extractedTextPreview
               ? `DOCUMENT TEXT:\n${extracted.extractedTextPreview}`
               : '',

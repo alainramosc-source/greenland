@@ -428,6 +428,129 @@ export function embedAmbienteInNotes(cleanNotes = '', ambiente = {}) {
   return embedShipmentsInNotes(cleanNotes, [ambiente]);
 }
 
+const SKU_MODIFIER_SYNONYMS = {
+  BLACK: ['BLACK', 'BLK', 'NEGRO', 'NEGRA'],
+  BLK: ['BLACK', 'BLK', 'NEGRO', 'NEGRA'],
+  NEGRO: ['BLACK', 'BLK', 'NEGRO', 'NEGRA'],
+  NEGRA: ['BLACK', 'BLK', 'NEGRO', 'NEGRA'],
+  WHITE: ['WHITE', 'WHT', 'BLANCO', 'BLANCA'],
+  WHT: ['WHITE', 'WHT', 'BLANCO', 'BLANCA'],
+  BLANCO: ['WHITE', 'WHT', 'BLANCO', 'BLANCA'],
+  BLANCA: ['WHITE', 'WHT', 'BLANCO', 'BLANCA'],
+  GREY: ['GREY', 'GRAY', 'GRIS'],
+  GRAY: ['GREY', 'GRAY', 'GRIS'],
+  GRIS: ['GREY', 'GRAY', 'GRIS'],
+  BROWN: ['BROWN', 'CAFE', 'MARRON'],
+  RATTAN: ['RATTAN', 'RATAN'],
+};
+
+function escapeSkuRegex(str = '') {
+  return String(str || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function normalizeSkuSearchText(raw = '') {
+  return String(raw || '')
+    .toUpperCase()
+    .replace(/[×✕]/g, 'X');
+}
+
+function hasWholeSkuWord(upperText, word) {
+  if (!word) return false;
+  const rx = new RegExp(`(?:^|[^A-Z0-9])${escapeSkuRegex(word)}(?=$|[^A-Z0-9])`);
+  return rx.test(upperText);
+}
+
+function tokenizeSkuRef(tokenUpper = '') {
+  return normalizeSkuSearchText(tokenUpper)
+    .split(/\s+/)
+    .map((w) => w.replace(/^[([{]+|[)\]}]+$/g, '').trim())
+    .filter(Boolean);
+}
+
+function normalizeSkuRefList(skuRefs = []) {
+  const list = [];
+  for (const r of skuRefs || []) {
+    if (!r) continue;
+    if (typeof r === 'string') {
+      const clean = r.trim();
+      if (!clean) continue;
+      const token = normalizeSkuSearchText(clean);
+      list.push({
+        token,
+        label: clean.toUpperCase(),
+        parts: tokenizeSkuRef(token),
+      });
+    } else if (r.token) {
+      const token = normalizeSkuSearchText(String(r.token).trim());
+      if (!token) continue;
+      list.push({
+        token,
+        label: String(r.label || r.token).trim(),
+        parts: tokenizeSkuRef(token),
+        meta: r.meta,
+      });
+    }
+  }
+  // Most specific first: multi-word color/variant SKUs (e.g. "SN-C04 BLACK") BEFORE single-word base codes ("SN-C04R", "SN-C04")
+  list.sort((a, b) => b.parts.length - a.parts.length || b.token.length - a.token.length);
+  return list;
+}
+
+function matchesSkuRefInText(upperText, ref) {
+  if (!upperText || !ref?.token) return false;
+  if (hasWholeSkuWord(upperText, ref.token)) return true;
+  if (ref.parts.length >= 2) {
+    // Base SKU code (parts[0]) + EVERY modifier word anywhere in the row text
+    // e.g. "SN-C04 BLACK" matches "SN-C04 FOLDING CHAIR BLACK", "SN-F180-6 GREY" matches "SN-F180-6 ... GRAY"
+    if (!hasWholeSkuWord(upperText, ref.parts[0])) return false;
+    for (let i = 1; i < ref.parts.length; i++) {
+      const mod = ref.parts[i];
+      const alts = SKU_MODIFIER_SYNONYMS[mod] || [mod];
+      if (!alts.some((alt) => hasWholeSkuWord(upperText, alt))) return false;
+    }
+    return true;
+  }
+  return false;
+}
+
+export function matchSupplierSkuTokenInText(rawText, skuRefs = []) {
+  const upper = normalizeSkuSearchText(rawText);
+  if (!upper) return '';
+  const refs = normalizeSkuRefList(skuRefs);
+  for (const ref of refs) {
+    if (matchesSkuRefInText(upper, ref)) {
+      return ref.label;
+    }
+  }
+  return '';
+}
+
+export function matchAllSupplierSkuTokensInText(rawText, skuRefs = []) {
+  const upper = normalizeSkuSearchText(rawText);
+  if (!upper) return [];
+  const refs = normalizeSkuRefList(skuRefs);
+  const hits = [];
+  const matchedBaseTokens = new Set();
+  for (const ref of refs) {
+    if (ref.parts.length === 1 && matchedBaseTokens.has(ref.parts[0])) continue;
+    if (matchesSkuRefInText(upper, ref)) {
+      if (!hits.includes(ref.label)) hits.push(ref.label);
+      if (ref.parts.length >= 2) matchedBaseTokens.add(ref.parts[0]);
+    }
+  }
+  return hits;
+}
+
+function extractExplicitInternalSkuCode(label = '', knownInternalNormSet = null) {
+  const m = String(label || '').trim().match(/\(([A-Z0-9._-]+)\)\s*$/i);
+  if (!m) return '';
+  const code = m[1].trim().toUpperCase();
+  const codeNorm = code.replace(/[^A-Z0-9]/g, '');
+  if (/^GL\d+[A-Z0-9-]*$/i.test(code)) return codeNorm;
+  if (knownInternalNormSet && knownInternalNormSet.has(codeNorm)) return codeNorm;
+  return '';
+}
+
 function parseSkuQtySegment(seg = '') {
   const clean = String(seg || '').trim();
   if (!clean) return null;
@@ -459,15 +582,26 @@ export function augmentPoItemsWithContainerExtras({
 
   const existingKeys = new Set();
   const existingProductIds = new Set();
+  const knownInternalNorms = new Set();
   for (const it of baseItems) {
     if (it.product_id) existingProductIds.add(String(it.product_id));
     const intSku = it.sku || it.products?.sku || '';
-    if (intSku) existingKeys.add(norm(intSku));
+    if (intSku) {
+      existingKeys.add(norm(intSku));
+      knownInternalNorms.add(norm(intSku));
+    }
     if (it.supplier_sku) existingKeys.add(norm(it.supplier_sku));
     const mapRow = (supplierSkuMappings || []).find(
       (m) => m.product_id && String(m.product_id) === String(it.product_id)
     );
     if (mapRow?.supplier_sku) existingKeys.add(norm(mapRow.supplier_sku));
+  }
+  for (const m of supplierSkuMappings || []) {
+    const iSku = m.internal_sku || m.sku || m.products?.sku || '';
+    if (iSku) knownInternalNorms.add(norm(iSku));
+  }
+  for (const p of products || []) {
+    if (p.sku) knownInternalNorms.add(norm(p.sku));
   }
 
   // Sort mappings & catalog products longest-SKU-first for unambiguous matching
@@ -479,6 +613,19 @@ export function augmentPoItemsWithContainerExtras({
   const sortedProducts = [...(products || [])].sort(
     (a, b) => String(b.sku || '').length - String(a.sku || '').length
   );
+
+  // Build specificity-ordered lookup refs for all known mappings/products so "SN-C04 BLACK" beats "SN-C04"
+  const mappingLookupRefs = [];
+  for (const row of sortedMappings) {
+    if (row.supplier_sku) {
+      mappingLookupRefs.push({ token: String(row.supplier_sku).trim(), label: `map:${row.product_id || norm(row.supplier_sku)}`, meta: row });
+    }
+    const iSku = row.internal_sku || row.sku || row.products?.sku || '';
+    if (iSku) {
+      mappingLookupRefs.push({ token: String(iSku).trim(), label: `map:${row.product_id || norm(iSku)}`, meta: row });
+    }
+  }
+  const normalizedMappingLookupRefs = normalizeSkuRefList(mappingLookupRefs);
 
   const addedExtraKeys = new Set();
   const shList = Array.isArray(shipments) ? shipments : shipments ? [shipments] : [];
@@ -499,9 +646,33 @@ export function augmentPoItemsWithContainerExtras({
         const leftNorm = norm(leftLabel);
         if (!leftNorm || qty <= 0) continue;
 
+        const explicitParenNorm = extractExplicitInternalSkuCode(leftLabel, knownInternalNorms);
+
         // Already belongs to an original PO item?
-        let matchedExisting = existingKeys.has(leftNorm);
-        if (!matchedExisting) {
+        let matchedExisting = explicitParenNorm
+          ? existingKeys.has(explicitParenNorm)
+          : existingKeys.has(leftNorm);
+
+        // Resolve via specificity-ordered token matcher BEFORE any naive substring fallback
+        // so "SN-C04 BLACK" never falsely collides with a PO item that only has "SN-C04" (GL03).
+        let tokenMatchedMapRow = null;
+        if (!explicitParenNorm) {
+          const upperLeft = normalizeSkuSearchText(leftLabel);
+          for (const ref of normalizedMappingLookupRefs) {
+            if (matchesSkuRefInText(upperLeft, ref)) {
+              tokenMatchedMapRow = ref.meta;
+              break;
+            }
+          }
+          if (tokenMatchedMapRow?.product_id && existingProductIds.has(String(tokenMatchedMapRow.product_id))) {
+            matchedExisting = true;
+          } else if (tokenMatchedMapRow) {
+            const tmInt = norm(tokenMatchedMapRow.internal_sku || tokenMatchedMapRow.sku || tokenMatchedMapRow.products?.sku);
+            if (tmInt && existingKeys.has(tmInt)) matchedExisting = true;
+          }
+        }
+
+        if (!matchedExisting && !explicitParenNorm && !tokenMatchedMapRow) {
           for (const k of existingKeys) {
             if (k.length >= 3 && leftNorm.includes(k)) {
               matchedExisting = true;
@@ -511,17 +682,25 @@ export function augmentPoItemsWithContainerExtras({
         }
         if (matchedExisting) continue;
 
-        // Look up in supplierSkuMappings first, then catalog products
-        let mapHit = sortedMappings.find((row) => {
-          const sNorm = norm(row.supplier_sku);
-          const iNorm = norm(row.internal_sku || row.sku || row.products?.sku);
-          return (
-            (sNorm.length >= 3 && leftNorm.includes(sNorm)) ||
-            (iNorm.length >= 3 && leftNorm.includes(iNorm))
-          );
-        });
+        // Look up in supplierSkuMappings first (exact paren code or specificity token match), then catalog products
+        let mapHit = explicitParenNorm
+          ? sortedMappings.find((row) => {
+              const iNorm = norm(row.internal_sku || row.sku || row.products?.sku);
+              return iNorm === explicitParenNorm;
+            })
+          : tokenMatchedMapRow ||
+            sortedMappings.find((row) => {
+              const sNorm = norm(row.supplier_sku);
+              const iNorm = norm(row.internal_sku || row.sku || row.products?.sku);
+              return (
+                (sNorm.length >= 3 && leftNorm.includes(sNorm)) ||
+                (iNorm.length >= 3 && leftNorm.includes(iNorm))
+              );
+            });
         let prodHit = mapHit?.product_id
           ? sortedProducts.find((p) => String(p.id) === String(mapHit.product_id))
+          : explicitParenNorm
+          ? sortedProducts.find((p) => norm(p.sku) === explicitParenNorm)
           : sortedProducts.find((p) => {
               const pNorm = norm(p.sku);
               return pNorm.length >= 3 && leftNorm.includes(pNorm);
@@ -588,22 +767,27 @@ export function extractSkuQtyMapFromContainers(
   supplierSkuMappings = []
 ) {
   const skuToItems = new Map();
+  const knownInternalNorms = new Set();
+  const rawTokenRefs = [];
   const norm = (s) =>
     String(s || '')
       .toUpperCase()
       .replace(/[^A-Z0-9]/g, '');
 
-  const registerKey = (rawKey, item) => {
-    const k = norm(rawKey);
+  const registerKey = (rawKey, item, isInternal = false) => {
+    const cleanRaw = String(rawKey || '').trim();
+    const k = norm(cleanRaw);
     if (!k) return;
+    if (isInternal) knownInternalNorms.add(k);
     if (!skuToItems.has(k)) skuToItems.set(k, []);
     const arr = skuToItems.get(k);
     if (!arr.some((x) => x.id === item.id)) arr.push(item);
+    rawTokenRefs.push({ token: cleanRaw, label: k });
   };
 
   for (const it of poItems || []) {
     const internalSku = it.sku || it.products?.sku || '';
-    if (internalSku) registerKey(internalSku, it);
+    if (internalSku) registerKey(internalSku, it, true);
     if (it.supplier_sku) registerKey(it.supplier_sku, it);
     const mapRow = (supplierSkuMappings || []).find(
       (m) => m.product_id && m.product_id === it.product_id
@@ -612,6 +796,7 @@ export function extractSkuQtyMapFromContainers(
       registerKey(mapRow.supplier_sku, it);
     }
   }
+  const sortedTokenRefs = normalizeSkuRefList(rawTokenRefs);
 
   const counts = {};
   let totalMatchedQty = 0;
@@ -631,8 +816,23 @@ export function extractSkuQtyMapFromContainers(
       const skuKey = norm(parsedSeg.label);
       const qty = parsedSeg.qty;
       if (!skuKey || qty <= 0) continue;
-      let matchedItems = skuToItems.get(skuKey);
-      if (!matchedItems || matchedItems.length === 0) {
+
+      const explicitParenNorm = extractExplicitInternalSkuCode(parsedSeg.label, knownInternalNorms);
+      let matchedItems = explicitParenNorm
+        ? skuToItems.get(explicitParenNorm)
+        : skuToItems.get(skuKey);
+
+      if ((!matchedItems || matchedItems.length === 0) && !explicitParenNorm) {
+        // Specificity-ordered token matcher (e.g. "SN-C04 FOLDING CHAIR BLACK" -> "SN-C04 BLACK" before "SN-C04")
+        const upperSegLabel = normalizeSkuSearchText(parsedSeg.label);
+        for (const ref of sortedTokenRefs) {
+          if (matchesSkuRefInText(upperSegLabel, ref)) {
+            matchedItems = skuToItems.get(ref.label);
+            if (matchedItems && matchedItems.length > 0) break;
+          }
+        }
+      }
+      if ((!matchedItems || matchedItems.length === 0) && !explicitParenNorm) {
         // Fallback: longest known SKU/factory-ref first so e.g. "3×3 FOLDING TENT (HEXAGONAL)" beats short codes
         const sortedEntries = Array.from(skuToItems.entries()).sort(
           (a, b) => b[0].length - a[0].length
@@ -2215,16 +2415,36 @@ export function parseExcelPasteContainers(
     });
   }
 
-  // Build normalized lookup list for Supplier SKUs and Internal SKUs (longest match first)
+  // Build normalized lookup list for Supplier SKUs and Internal SKUs (specificity-ordered: multi-word color SKUs before base SKUs)
   const knownRefs = [];
+  const supSkuCounts = new Map();
+  for (const m of skuMappings) {
+    const supUpper = String(m.supplier_sku || '').trim().toUpperCase();
+    if (supUpper) supSkuCounts.set(supUpper, (supSkuCounts.get(supUpper) || 0) + 1);
+  }
+  const colorNameRx = /\b(BLACK|NEGRO|NEGRA|WHITE|BLANCO|BLANCA|GREY|GRAY|GRIS|BROWN|CAFE|RATTAN|RATAN)\b/i;
+
   for (const m of skuMappings) {
     const supSku = String(m.supplier_sku || '').trim();
-    const intSku = String(m.internal_sku || m.sku || '').trim();
+    const intSku = String(m.internal_sku || m.sku || m.products?.sku || '').trim();
+    const prodName = String(m.product_name || m.products?.name || '').trim();
     if (supSku) {
+      const label = intSku ? `${supSku} (${intSku})` : supSku;
       knownRefs.push({
         token: supSku.toUpperCase(),
-        label: intSku ? `${supSku} (${intSku})` : supSku,
+        label,
       });
+      // If two mappings ever share the exact same bare supplier_sku (e.g. both "SN-C04"), also register
+      // a color-qualified token from product_name (e.g. "SN-C04 BLACK") so color text disambiguates them.
+      if ((supSkuCounts.get(supSku.toUpperCase()) || 0) > 1 && prodName) {
+        const cm = prodName.match(colorNameRx);
+        if (cm) {
+          knownRefs.push({
+            token: `${supSku.toUpperCase()} ${cm[1].toUpperCase()}`,
+            label,
+          });
+        }
+      }
     }
   }
   for (const it of poItems) {
@@ -2243,13 +2463,13 @@ export function parseExcelPasteContainers(
       });
     }
   }
-  knownRefs.sort((a, b) => b.token.length - a.token.length);
+  const normalizedKnownRefs = normalizeSkuRefList(knownRefs);
 
   const matchSkuInText = (rawText) => {
-    const upper = String(rawText || '').toUpperCase();
+    const upper = normalizeSkuSearchText(rawText);
     if (!upper) return '';
-    for (const ref of knownRefs) {
-      if (upper.includes(ref.token)) return ref.label;
+    for (const ref of normalizedKnownRefs) {
+      if (matchesSkuRefInText(upper, ref)) return ref.label;
     }
     // Generic supplier model code (e.g. SN-F180-19, FM-3045, GL54)
     const generic = upper.match(/\b([A-Z]{2,5}-[A-Z0-9]{2,6}(?:-[A-Z0-9]{1,5})?|GL\d{1,3}[A-Z0-9-]*)\b/);
