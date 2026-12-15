@@ -320,11 +320,14 @@ export default function ImportCostingForm({
           ) {
             // One-time auto-migration: promote existing browser letterhead/signature to Supabase cloud
             const toSync = getDefaultImporterProfile(localImp);
-            await fetch('/api/comercio-exterior/importer-profile', {
+            const postRes = await fetch('/api/comercio-exterior/importer-profile', {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
               body: JSON.stringify({ profile: toSync }),
             });
+            if (active && postRes.ok) {
+              showToast('Membrete y firma sincronizados a la nube — ya disponibles en producción');
+            }
           }
         } catch {
           // Offline / unit-test fallback: keep local/default state silently

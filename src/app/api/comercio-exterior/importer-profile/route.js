@@ -30,20 +30,23 @@ async function authorizeAdmin() {
     return { error: NextResponse.json({ error: authz.error }, { status: authz.status }) };
   }
 
-  if (!process.env.NEXT_PUBLIC_SUPABASE_URL || !process.env.SUPABASE_SERVICE_ROLE_KEY) {
+  if (!process.env.NEXT_PUBLIC_SUPABASE_URL) {
     return {
       error: NextResponse.json(
-        { error: 'Falta configuración de servicio Supabase en el servidor.' },
+        { error: 'Falta configuración de Supabase en el servidor.' },
         { status: 500 }
       ),
     };
   }
 
-  const adminSupabase = createSupabaseAdmin(
-    process.env.NEXT_PUBLIC_SUPABASE_URL,
-    process.env.SUPABASE_SERVICE_ROLE_KEY
-  );
-  return { user, adminSupabase };
+  // Use service role when configured (production), or fall back seamlessly to the authenticated admin's session client (localhost)
+  const storageClient = process.env.SUPABASE_SERVICE_ROLE_KEY
+    ? createSupabaseAdmin(
+        process.env.NEXT_PUBLIC_SUPABASE_URL,
+        process.env.SUPABASE_SERVICE_ROLE_KEY
+      )
+    : supabase;
+  return { user, storageClient };
 }
 
 export async function GET() {
@@ -51,7 +54,7 @@ export async function GET() {
     const auth = await authorizeAdmin();
     if (auth.error) return auth.error;
 
-    const { data: blob, error } = await auth.adminSupabase.storage
+    const { data: blob, error } = await auth.storageClient.storage
       .from(STORAGE_BUCKET)
       .download(STORAGE_PATH);
 
@@ -109,14 +112,27 @@ export async function POST(request) {
       updatedAt: new Date().toISOString(),
       updatedBy: auth.user.id,
     });
+    const buf = Buffer.from(serialized, 'utf8');
 
-    const { error: uploadErr } = await auth.adminSupabase.storage
+    let { error: uploadErr } = await auth.storageClient.storage
       .from(STORAGE_BUCKET)
-      .upload(STORAGE_PATH, Buffer.from(serialized, 'utf8'), {
+      .upload(STORAGE_PATH, buf, {
         contentType: 'application/json',
         upsert: true,
         cacheControl: '0',
       });
+
+    // Fallback MIME if bucket restricts application/json
+    if (uploadErr && /mime/i.test(String(uploadErr.message || ''))) {
+      const retry = await auth.storageClient.storage
+        .from(STORAGE_BUCKET)
+        .upload(STORAGE_PATH, buf, {
+          contentType: 'application/octet-stream',
+          upsert: true,
+          cacheControl: '0',
+        });
+      uploadErr = retry.error;
+    }
 
     if (uploadErr) {
       return NextResponse.json(

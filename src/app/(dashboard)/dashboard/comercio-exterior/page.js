@@ -128,19 +128,20 @@ export default async function ForeignTradePage() {
   // Load persisted cloud Importer Profile (letterhead, digital signature, customs offices, brokers & tariffs)
   let cloudImporterProfile = null;
   try {
-    if (process.env.NEXT_PUBLIC_SUPABASE_URL && process.env.SUPABASE_SERVICE_ROLE_KEY) {
-      const adminSupabase = createSupabaseAdmin(
-        process.env.NEXT_PUBLIC_SUPABASE_URL,
-        process.env.SUPABASE_SERVICE_ROLE_KEY
-      );
-      const { data: blob } = await adminSupabase.storage
-        .from('reception-docs')
-        .download('system/importer-fiscal-profile-v1.json');
-      if (blob) {
-        const parsedCloud = JSON.parse(await blob.text());
-        if (parsedCloud && typeof parsedCloud === 'object') {
-          cloudImporterProfile = parsedCloud;
-        }
+    const storageClient =
+      process.env.NEXT_PUBLIC_SUPABASE_URL && process.env.SUPABASE_SERVICE_ROLE_KEY
+        ? createSupabaseAdmin(
+            process.env.NEXT_PUBLIC_SUPABASE_URL,
+            process.env.SUPABASE_SERVICE_ROLE_KEY
+          )
+        : supabase;
+    const { data: blob } = await storageClient.storage
+      .from('reception-docs')
+      .download('system/importer-fiscal-profile-v1.json');
+    if (blob) {
+      const parsedCloud = JSON.parse(await blob.text());
+      if (parsedCloud && typeof parsedCloud === 'object') {
+        cloudImporterProfile = parsedCloud;
       }
     }
   } catch {
