@@ -1341,11 +1341,23 @@ describe('MVE · Manifestación de Valor Electrónica (Formato E2 · RGCE 1.5.1 
     expect(summary.paymentsMatchInvoice).toBe(true);
     expect(summary.totalIndirectPaymentsUsd).toBe(1000);
     expect(summary.totalCommercialCompensationsUsd).toBe(500);
-    expect(summary.totalIncrementablesUsd).toBe(6250);
+    // By default destination carrier charges ($150 ISPS/container protection) are excluded from Art. 65 -> 6,000 + 100 = 6,100 USD
+    expect(summary.totalIncrementablesUsd).toBe(6100);
+    expect(summary.excludedDestinationChargesUsd).toBe(150);
     expect(summary.totalDecrementablesUsd).toBe(250);
-    // Valor en Aduana MXN = (50,000 + 1,000 indirect + 6,250 incr - 250 decr) * 20 = 57,000 * 20 = 1,140,000 MXN
-    expect(summary.totalValorAduanaMxn).toBe(1140000);
+    // Valor en Aduana MXN = (50,000 + 1,000 indirect + 6,100 incr - 250 decr) * 20 = 56,850 * 20 = 1,137,000 MXN
+    expect(summary.totalValorAduanaMxn).toBe(1137000);
     expect(summary.consultRfcs.map((r) => r.rfc)).toContain('ROGR700101AAA');
+
+    // When explicitly marked as origin incrementables, carrier charges ARE included -> 6,250 USD -> 1,140,000 MXN
+    const summaryWithOriginCarrier = computeMveSummary({
+      ambiente,
+      mve: { ...mve, includeCarrierChargesAsIncrementable: true },
+      importerProfile: { name: 'GREENLAND PRODUCTS SA DE CV', rfc: 'GPR230911971' },
+      broker: { name: 'ROBERTO ROCHA', patent: '3904', rfc: 'ROGR700101AAA' },
+    });
+    expect(summaryWithOriginCarrier.totalIncrementablesUsd).toBe(6250);
+    expect(summaryWithOriginCarrier.totalValorAduanaMxn).toBe(1140000);
 
     const guide = buildVucemE2CaptureText({
       ambiente,
@@ -1354,7 +1366,7 @@ describe('MVE · Manifestación de Valor Electrónica (Formato E2 · RGCE 1.5.1 
     });
     expect(guide).toContain('COVE268ENTX65');
     expect(guide).toContain('MNVA270001234');
-    expect(guide).toContain('1,140,000.00');
+    expect(guide).toContain('1,137,000.00');
     expect(guide).toContain('ROGR700101AAA');
   });
 
@@ -1967,8 +1979,10 @@ describe('MVE Phase 2 · VUCEM Official E2 SOAP XML, Cadena Original & 5-Year Di
     expect(soap.xml).toContain('<ing:cove>COVE269X77M12</ing:cove>');
     expect(soap.xml).toContain('<ing:eDocument>0170260088123</ing:eDocument>');
     expect(soap.xml).toContain(`<ing:cadenaOriginal>${cadenaOriginal}</ing:cadenaOriginal>`);
-    // Valor en Aduana MXN = (49162.73 + 12000 + 250 + 101) * 20 = 61513.73 * 20 = 1230274.60
-    expect(soap.xml).toContain('<ing:totalValorAduana>1230274.60</ing:totalValorAduana>');
+    // Valor en Aduana MXN excludes destination carrier charges ($250 ISPS/protection) by default:
+    // (49162.73 + 12000 + 101) * 20 = 61263.73 * 20 = 1225274.60
+    expect(soap.xml).toContain('<ing:totalValorAduana>1225274.60</ing:totalValorAduana>');
+    expect(soap.xml).not.toContain('INCRE.GC');
     expect(soap.xml).not.toContain('<ing:compensoPago>');
 
     // 4. 5-Year Archive Compliance (Art. 59 III LA · Art. 30 CFF) + SHA-256 Manifest

@@ -680,6 +680,36 @@ export default function MvePanel({
                   </span>
                   <span className="font-bold text-slate-900">{fmtMxn(summary.totalIncrementablesMxn)}</span>
                 </div>
+                {(Number(ambiente?.oceanCarrierChargesUsd) > 0 || Number(ambiente?.forwardingFeeUsd) > 0) && (
+                  <label className="flex items-start gap-1.5 text-[10px] font-sans text-slate-600 bg-white/70 border border-emerald-200/80 rounded-lg px-2 py-1.5 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={Boolean(
+                        mve.includeCarrierChargesAsIncrementable || mve.includeForwardingAsIncrementable
+                      )}
+                      onChange={(e) => {
+                        const checked = e.target.checked;
+                        updateMve((prev) => ({
+                          ...prev,
+                          includeCarrierChargesAsIncrementable: checked,
+                          includeForwardingAsIncrementable: checked,
+                        }));
+                      }}
+                      className="mt-0.5 rounded border-slate-300 text-emerald-700 focus:ring-emerald-500"
+                    />
+                    <span>
+                      Incluir Cargos Naviera / Fwd (
+                      {fmtUsd(
+                        (Number(ambiente?.oceanCarrierChargesUsd) || 0) +
+                          (Number(ambiente?.forwardingFeeUsd) || 0)
+                      )}
+                      ) como incrementable Art. 65{' '}
+                      <span className="text-slate-400">
+                        (desmarcado por defecto: ISPS, protección contenedor y gastos en destino no se incrementan)
+                      </span>
+                    </span>
+                  </label>
+                )}
                 <div className="flex justify-between">
                   <span className="font-sans text-slate-600">Decrementables Art. 66:</span>
                   <span className="font-bold text-slate-900">−{fmtMxn(summary.totalDecrementablesMxn)}</span>

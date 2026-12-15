@@ -90,6 +90,10 @@ export function createDefaultMveData(overrides = {}) {
     decrementables: [], // [{ id, date, type, amount, currency, exchangeRate, notes }]
     eDocuments: [], // [{ id, folio, docType, description }]
     noIndirectPaymentsConfirmed: false,
+    // Destination carrier charges (ISPS, container protection, release fees) are NOT Art. 65 incrementables by default;
+    // opt-in only if a shipment has true origin carrier/forwarding charges that must be added to Valor en Aduana.
+    includeCarrierChargesAsIncrementable: false,
+    includeForwardingAsIncrementable: false,
     notes: '',
     ...(overrides || {}),
   };
@@ -182,11 +186,20 @@ export function computeMveSummary({
     }
   };
   pushIncr('FLETE', 'Flete Marítimo Internacional (Art. 65 I d)', ambiente.oceanFreightPureUsd);
-  pushIncr('CARGOS_NAVIERA', 'Cargos Naviera Origen / Conexos (Art. 65 I d)', ambiente.oceanCarrierChargesUsd);
-  pushIncr('OTROS', 'Forwarding Fee / Otros Incrementables (Art. 65 I d)', ambiente.forwardingFeeUsd);
+  if (data.includeCarrierChargesAsIncrementable) {
+    pushIncr('CARGOS_NAVIERA', 'Cargos Naviera Origen / Conexos (Art. 65 I d)', ambiente.oceanCarrierChargesUsd);
+  }
+  if (data.includeForwardingAsIncrementable) {
+    pushIncr('OTROS', 'Forwarding Fee / Otros Incrementables (Art. 65 I d)', ambiente.forwardingFeeUsd);
+  }
   pushIncr('SEGURO', 'Seguro de Mercancía en Tránsito (Art. 65 I d)', ambiente.insuranceUsd);
   pushIncr('REGALIAS', 'Regalías y Derechos de Licencia (Art. 65 III)', ambiente.royaltiesUsd);
   pushIncr('COMISIONES', 'Comisiones y Gastos de Corretaje (Art. 65 I a)', ambiente.commissionsUsd);
+
+  const excludedDestinationChargesUsd = round2(
+    (!data.includeCarrierChargesAsIncrementable ? Number(ambiente.oceanCarrierChargesUsd) || 0 : 0) +
+      (!data.includeForwardingAsIncrementable ? Number(ambiente.forwardingFeeUsd) || 0 : 0)
+  );
 
   const totalIncrementablesUsd = round2(
     autoIncrementables.reduce((s, r) => s + r.amount, 0)
@@ -265,6 +278,7 @@ export function computeMveSummary({
     totalIndirectPaymentsMxn: round2(totalIndirectPaymentsMxn),
     totalCommercialCompensationsUsd: round2(totalCommercialCompensationsUsd),
     incrementables: autoIncrementables,
+    excludedDestinationChargesUsd,
     totalIncrementablesUsd,
     totalIncrementablesMxn,
     totalDecrementablesUsd: round2(totalDecrementablesUsd),
