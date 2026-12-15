@@ -2978,4 +2978,109 @@ describe('MVE Phase 2 · VUCEM Official E2 SOAP XML, Cadena Original & 5-Year Di
     expect(qtyReverse.qtyByItemId['it-gl03']).toBe(500);
     expect(qtyReverse.qtyByItemId[augmentedReverse[1].id]).toBe(250);
   });
+
+  test('splitShipmentByDispatches + CAS mergeList persists ALL split child tabs with copied BL/Invoice/Carrier, prorated freight/insurance, and sharedDocsFromShipmentId without dropping container #3', async () => {
+    const {
+      splitShipmentByDispatches,
+      extractShipmentsFromPO,
+      embedShipmentsInNotes,
+    } = require('@/lib/comercio-exterior/operation-ambiente.mjs');
+    const { savePurchaseOrderShipmentsWithCas } = require('@/lib/comercio-exterior/shipment-persistence.mjs');
+
+    const poItems = [
+      { id: 'it-gl06', product_id: 'p-gl06', sku: 'GL06', unit_price_usd: 22, quantity: 200 },
+      { id: 'it-gl02', product_id: 'p-gl02', sku: 'GL02', unit_price_usd: 11.8, quantity: 588 },
+    ];
+    const initialShipment = {
+      shipmentId: 'emb-1',
+      shipmentIndex: 1,
+      shipmentLabel: 'Emb. 1',
+      operationNumber: 'Op53',
+      invoiceNumber: 'SN-26J152-3',
+      invoiceDate: '2026-11-12',
+      blNumber: 'NGRH60208000',
+      oceanFreightPureUsd: '16200.00',
+      insuranceUsd: '195.00',
+      clearanceByScope: { ALL: { shippingLineCode: 'PIL', vesselVoyage: 'PIL VESSEL', terminalId: 'apm_lzc' } },
+      containers: [
+        { id: 'c1', containerNumber: 'PCIU9184336', dispatchCode: '-00', skuBreakdownText: 'GL06: 100' },
+        { id: 'c2', containerNumber: 'BSIU8139387', dispatchCode: '-00', skuBreakdownText: 'GL06: 100' },
+        { id: 'c3', containerNumber: 'PIDU4091629', dispatchCode: '-01', skuBreakdownText: 'GL02: 588' },
+      ],
+    };
+
+    const splitRes = splitShipmentByDispatches({
+      shipment: initialShipment,
+      existingShipments: [initialShipment],
+      poItems,
+      supplierSkuMappings: [],
+    });
+    expect(splitRes).not.toBeNull();
+    expect(splitRes.shipments).toHaveLength(2);
+    expect(splitRes.createdShipments).toHaveLength(1);
+
+    const createdIdsSet = new Set(splitRes.createdShipments.map((s) => s.shipmentId));
+    const enrichedShipments = splitRes.shipments.map((sh) =>
+      createdIdsSet.has(sh.shipmentId)
+        ? { ...sh, sharedDocsFromShipmentId: splitRes.primaryShipment.shipmentId }
+        : sh
+    );
+    const createdChildren = enrichedShipments.filter((sh) => createdIdsSet.has(sh.shipmentId));
+
+    // Mock DB row holding the pre-split single-tab notes
+    let dbRow = {
+      id: 'po-56',
+      notes: embedShipmentsInNotes('', [initialShipment]),
+      updated_at: '2026-12-14T20:00:00.000Z',
+    };
+    const mockSupabase = {
+      from: () => ({
+        select: () => ({
+          eq: () => ({
+            single: async () => ({ data: { ...dbRow }, error: null }),
+            maybeSingle: async () => ({ data: { ...dbRow }, error: null }),
+          }),
+        }),
+        update: (patch) => ({
+          eq: () => ({
+            eq: () => ({
+              select: () => ({
+                maybeSingle: async () => {
+                  dbRow = { ...dbRow, ...patch };
+                  return { data: { ...dbRow }, error: null };
+                },
+              }),
+            }),
+          }),
+        }),
+      }),
+    };
+
+    const casRes = await savePurchaseOrderShipmentsWithCas({
+      supabase: mockSupabase,
+      poId: 'po-56',
+      fallbackNotes: dbRow.notes,
+      mergeShipments: (liveNotes) => {
+        const liveList = extractShipmentsFromPO({ id: 'po-56', notes: liveNotes }, null, null);
+        const primaryId = splitRes.primaryShipment.shipmentId;
+        const merged = liveList.map((s) => (s.shipmentId === primaryId ? splitRes.primaryShipment : s));
+        for (const childSh of createdChildren) merged.push(childSh);
+        return merged.map((s, idx) => ({ ...s, shipmentIndex: idx + 1, shipmentLabel: `Emb. ${idx + 1}` }));
+      },
+    });
+
+    const persisted = extractShipmentsFromPO({ id: 'po-56', notes: casRes.updatedNotes }, null, null);
+    expect(persisted).toHaveLength(2);
+    expect(persisted[0].containers.map((c) => c.containerNumber)).toEqual(['PCIU9184336', 'BSIU8139387']);
+    expect(persisted[0].oceanFreightPureUsd).toBe('10800.00');
+    expect(persisted[0].insuranceUsd).toBe('130.00');
+
+    expect(persisted[1].containers.map((c) => c.containerNumber)).toEqual(['PIDU4091629']);
+    expect(persisted[1].invoiceNumber).toBe('SN-26J152-3');
+    expect(persisted[1].blNumber).toBe('NGRH60208000');
+    expect(persisted[1].oceanFreightPureUsd).toBe('5400.00');
+    expect(persisted[1].insuranceUsd).toBe('65.00');
+    expect(persisted[1].sharedDocsFromShipmentId).toBe('emb-1');
+    expect(persisted[1].clearanceByScope.ALL.shippingLineCode).toBe('PIL');
+  });
 });

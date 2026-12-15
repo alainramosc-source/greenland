@@ -846,7 +846,22 @@ export default function OperationAmbienteView({
     setSelectedShipmentId(nextList[0].shipmentId);
     setAmbiente(nextList[0]);
     const updatedNotes = embedShipmentsInNotes(selectedPO.notes || '', nextList);
-    await handlePersistOrderAmbiente(selectedPO.id, updatedNotes, nextList[0], nextList[0].shipmentId);
+    await handlePersistOrderAmbiente(
+      selectedPO.id,
+      updatedNotes,
+      nextList[0],
+      nextList[0].shipmentId,
+      {
+        mergeList: (liveList) => {
+          const filtered = liveList.filter((s) => s.shipmentId !== shId);
+          return (filtered.length > 0 ? filtered : nextList).map((s, idx) => ({
+            ...s,
+            shipmentIndex: idx + 1,
+            shipmentLabel: `Emb. ${idx + 1}`,
+          }));
+        },
+      }
+    );
     showToast('Embarque parcial eliminado');
   };
 
@@ -888,6 +903,7 @@ export default function OperationAmbienteView({
           ? { ...sh, sharedDocsFromShipmentId: splitRes.primaryShipment.shipmentId }
           : sh
       );
+      const createdChildren = enrichedShipments.filter((sh) => createdIdsSet.has(sh.shipmentId));
       const updatedNotes = embedShipmentsInNotes(po.notes || '', enrichedShipments);
       latestShipmentsRef.current = enrichedShipments;
       latestAmbienteRef.current = splitRes.primaryShipment;
@@ -899,7 +915,25 @@ export default function OperationAmbienteView({
         po.id,
         updatedNotes,
         splitRes.primaryShipment,
-        splitRes.primaryShipment.shipmentId
+        splitRes.primaryShipment.shipmentId,
+        {
+          mergeList: (liveList) => {
+            const primaryId = splitRes.primaryShipment.shipmentId;
+            const merged = liveList.some((s) => s.shipmentId === primaryId)
+              ? liveList.map((s) => (s.shipmentId === primaryId ? splitRes.primaryShipment : s))
+              : [...liveList, splitRes.primaryShipment];
+            for (const childSh of createdChildren) {
+              const idx = merged.findIndex((s) => s.shipmentId === childSh.shipmentId);
+              if (idx >= 0) merged[idx] = childSh;
+              else merged.push(childSh);
+            }
+            return merged.map((s, idx) => ({
+              ...s,
+              shipmentIndex: idx + 1,
+              shipmentLabel: `Emb. ${idx + 1}`,
+            }));
+          },
+        }
       );
 
       showToast(
@@ -1915,24 +1949,34 @@ export default function OperationAmbienteView({
     normalizedImporter,
   ]);
 
-  const handlePersistOrderAmbiente = async (poId, updatedNotes, nextAmb, targetShipmentId) => {
+  const handlePersistOrderAmbiente = async (
+    poId,
+    updatedNotes,
+    nextAmb,
+    targetShipmentId,
+    options = {}
+  ) => {
     try {
       const targetOrder = (latestOrdersRef.current || orders).find((o) => o.id === poId) || { id: poId };
       const targetSupplier =
         (manufacturers || []).find((m) => String(m.id) === String(targetOrder.supplier_id)) || null;
       const shIdToReplace = targetShipmentId || nextAmb?.shipmentId;
+      const customMergeList = typeof options?.mergeList === 'function' ? options.mergeList : null;
 
       const casRes = await savePurchaseOrderShipmentsWithCas({
         supabase,
         poId,
         fallbackNotes: targetOrder.notes || updatedNotes || '',
         mergeShipments: (liveNotes) => {
+          const liveList = extractShipmentsFromPO(
+            { ...targetOrder, notes: liveNotes },
+            targetSupplier,
+            normalizedImporter
+          );
+          if (customMergeList) {
+            return customMergeList(liveList);
+          }
           if (nextAmb && shIdToReplace) {
-            const liveList = extractShipmentsFromPO(
-              { ...targetOrder, notes: liveNotes },
-              targetSupplier,
-              normalizedImporter
-            );
             const exists = liveList.some((s) => s.shipmentId === shIdToReplace);
             return exists
               ? liveList.map((s) => (s.shipmentId === shIdToReplace ? nextAmb : s))
