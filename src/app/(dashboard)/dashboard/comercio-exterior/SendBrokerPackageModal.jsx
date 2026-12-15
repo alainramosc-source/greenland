@@ -299,6 +299,38 @@ export default function SendBrokerPackageModal({
   const handleDownloadOutlookEml = async () => {
     setBusyMode('eml');
     setFeedback(null);
+    const safeRef = String(draft.fullRef || draft.opLabel || 'Despacho').replace(
+      /[^A-Za-z0-9_-]/g,
+      '_'
+    );
+    const fileName = `Despacho_${safeRef}.eml`;
+
+    // On Chrome/Edge over HTTPS, `<a download="blob:...">` for `.eml` triggers Chrome Safe Browsing
+    // ("Unconfirmed XXXXXX.crdownload"). Requesting a native file handle immediately on user click via
+    // File System Access API writes the exact `.eml` directly into Downloads with zero `.crdownload` lock!
+    let nativeFileHandle = null;
+    if (typeof window !== 'undefined' && typeof window.showSaveFilePicker === 'function') {
+      try {
+        nativeFileHandle = await window.showSaveFilePicker({
+          suggestedName: fileName,
+          startIn: 'downloads',
+          types: [
+            {
+              description: 'Borrador de Outlook (.eml)',
+              accept: { 'message/rfc822': ['.eml'] },
+            },
+          ],
+        });
+      } catch (pickerErr) {
+        if (pickerErr?.name === 'AbortError') {
+          setBusyMode(null);
+          return;
+        }
+        // Non-abort error (e.g. policy/unsupported) -> fall through cleanly to standard Blob download
+        nativeFileHandle = null;
+      }
+    }
+
     try {
       const attachments = [];
 
@@ -333,21 +365,31 @@ export default function SendBrokerPackageModal({
         attachments,
       });
 
-      const blob = new Blob([emlContent], { type: 'message/rfc822;charset=utf-8' });
-      const url = URL.createObjectURL(blob);
-      const safeRef = String(draft.fullRef || draft.opLabel || 'Despacho').replace(
-        /[^A-Za-z0-9_-]/g,
-        '_'
-      );
-      const fileName = `Despacho_${safeRef}.eml`;
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = fileName;
-      document.body.appendChild(a);
-      a.click();
-      document.body.removeChild(a);
-      // Keep the Blob URL alive long enough for Chrome HTTPS download + Safe Browsing scan on multi-MB .eml files
-      setTimeout(() => URL.revokeObjectURL(url), 60000);
+      let savedNatively = false;
+      let savedName = fileName;
+      if (nativeFileHandle) {
+        try {
+          const writable = await nativeFileHandle.createWritable();
+          await writable.write(new Blob([emlContent], { type: 'message/rfc822;charset=utf-8' }));
+          await writable.close();
+          savedNatively = true;
+          savedName = nativeFileHandle.name || fileName;
+        } catch {
+          savedNatively = false;
+        }
+      }
+
+      if (!savedNatively) {
+        const blob = new Blob([emlContent], { type: 'message/rfc822;charset=utf-8' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = fileName;
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
+        setTimeout(() => URL.revokeObjectURL(url), 60000);
+      }
 
       if (markReportedToday) {
         onRecordDispatched?.({
@@ -364,7 +406,9 @@ export default function SendBrokerPackageModal({
 
       setFeedback({
         type: 'success',
-        text: `Borrador "${fileName}" generado con ${attachments.length} adjunto(s). Si Chrome muestra una advertencia en el ícono de Descargas (arriba a la derecha), haz clic en "Conservar" y luego doble clic para abrirlo en Outlook.`,
+        text: savedNatively
+          ? `Borrador "${savedName}" guardado con ${attachments.length} adjunto(s). Dale doble clic para abrirlo directo en Outlook, poner tu firma y enviarlo.`
+          : `Borrador "${fileName}" generado con ${attachments.length} adjunto(s). Si Chrome muestra una advertencia en el ícono de Descargas (arriba a la derecha), haz clic en "Conservar" y luego doble clic para abrirlo en Outlook.`,
       });
     } catch (err) {
       setFeedback({
