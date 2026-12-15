@@ -74,16 +74,30 @@ function extractOpNumberDigits(raw = '') {
 function getCarrierShortName(code = '') {
   const c = String(code || '').toUpperCase().trim();
   const shortMap = {
+    WHL: 'WHL',
     WHLC: 'WHL',
     ZIMU: 'ZIM',
+    ONE: 'ONE',
     ONEY: 'ONE',
     MAEU: 'MAERSK',
+    MSC: 'MSC',
     MSCU: 'MSC',
     COSU: 'COSCO',
+    CMDU: 'CMA CGM',
     CMAU: 'CMA CGM',
     HLCU: 'HAPAG-LLOYD',
     EGLV: 'EVERGREEN',
     OOLU: 'OOCL',
+    PIL: 'PIL',
+    PCIU: 'PIL',
+    HDMU: 'HMM',
+    YMLU: 'YANG MING',
+    TSLU: 'T.S. LINES',
+    CULU: 'CU LINES',
+    KMTC: 'KMTC',
+    SITC: 'SITC',
+    SELD: 'SEA LEAD',
+    APLU: 'APL',
   };
   if (shortMap[c]) return shortMap[c];
   const found = SHIPPING_LINES.find((s) => s.code === c);

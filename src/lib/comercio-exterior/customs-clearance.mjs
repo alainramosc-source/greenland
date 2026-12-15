@@ -63,6 +63,60 @@ export const SHIPPING_LINES = [
     trackUrl: (bl, cnt) =>
       `https://www.zim.com/tools/track-a-shipment?consnumber=${encodeURIComponent(cnt || bl || '')}`,
   },
+  {
+    code: 'PIL',
+    name: 'PIL (Pacific International Lines)',
+    trackUrl: (bl, cnt) =>
+      `https://www.pilship.com/en-our-track-and-trace-pil-pacific-international-lines/120.html?ref=${encodeURIComponent(bl || cnt || '')}`,
+  },
+  {
+    code: 'HDMU',
+    name: 'HMM (Hyundai Merchant Marine)',
+    trackUrl: (bl, cnt) =>
+      `https://www.hmm21.com/e-service/general/trackNTrace/TrackNTrace.do?blNo=${encodeURIComponent(bl || cnt || '')}`,
+  },
+  {
+    code: 'YMLU',
+    name: 'Yang Ming Line',
+    trackUrl: (bl, cnt) =>
+      `https://www.yangming.com/e-service/Track_Trace/track_trace_cargo_tracking.aspx?rdolType=BL&str=${encodeURIComponent(bl || cnt || '')}`,
+  },
+  {
+    code: 'TSLU',
+    name: 'T.S. Lines',
+    trackUrl: () => `https://www.tslines.com/en/cargo-tracking`,
+  },
+  {
+    code: 'CULU',
+    name: 'CU Lines (China United Lines)',
+    trackUrl: () => `https://www.culines.com/en/cargo-tracking`,
+  },
+  {
+    code: 'KMTC',
+    name: 'KMTC Line',
+    trackUrl: () => `https://www.ekmtc.com/index.html#/cargo-tracking`,
+  },
+  {
+    code: 'SITC',
+    name: 'SITC Container Lines',
+    trackUrl: () => `https://www.sitcline.com/cargo-tracking`,
+  },
+  {
+    code: 'SELD',
+    name: 'Sea Lead Shipping',
+    trackUrl: () => `https://www.sea-lead.com/track-shipment/`,
+  },
+  {
+    code: 'APLU',
+    name: 'APL',
+    trackUrl: (bl, cnt) =>
+      `https://www.apl.com/ebusiness/tracking/search?Reference=${encodeURIComponent(cnt || bl || '')}`,
+  },
+  {
+    code: 'OTHER',
+    name: 'Otra Naviera',
+    trackUrl: () => '',
+  },
 ];
 
 export const MARITIME_MILESTONES = [

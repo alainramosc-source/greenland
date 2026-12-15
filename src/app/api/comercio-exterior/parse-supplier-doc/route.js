@@ -703,8 +703,8 @@ export async function POST(request) {
       const prompt = isBlDoc
         ? [
             'Extract shipping fields from this Ocean Bill of Lading (MBL / HBL) PDF and return ONLY valid JSON with no markdown fences:',
-            '{"blNumber":"","shippingLineCode":"WHL|ONE|MSC|MAEU|CMDU|COSU|HLCU|EGLV|OOLU|ZIMU or empty","vesselVoyage":"","etdDate":"YYYY-MM-DD","portOfLoading":"","portOfDischarge":"","customsOfficeCode":"160 for Manzanillo, 510 for Lazaro Cardenas, or empty","forwarderRef":"","containers":[{"containerNumber":"","sealNumber":"","type":"40HQ","packages":"","grossWeightKg":""}]}',
-            'Rules: shippingLineCode must map carrier name (Wan Hai -> WHL, ONE -> ONE, MSC -> MSC, Maersk -> MAEU, CMA CGM -> CMDU, COSCO -> COSU, Hapag-Lloyd -> HLCU, Evergreen -> EGLV, OOCL -> OOCL, ZIM -> ZIMU). etdDate is Shipped On Board date in YYYY-MM-DD. grossWeightKg & packages must be plain numbers with no units or commas.',
+            '{"blNumber":"","shippingLineCode":"WHL|ONE|MSC|MAEU|CMDU|COSU|HLCU|EGLV|OOLU|ZIMU|PIL|HDMU|YMLU|TSLU|CULU|KMTC|SITC|SELD|APLU or empty","vesselVoyage":"","etdDate":"YYYY-MM-DD","portOfLoading":"","portOfDischarge":"","customsOfficeCode":"160 for Manzanillo, 510 for Lazaro Cardenas, or empty","forwarderRef":"","containers":[{"containerNumber":"","sealNumber":"","type":"40HQ","packages":"","grossWeightKg":""}]}',
+            'Rules: shippingLineCode must map carrier name (Wan Hai -> WHL, ONE -> ONE, MSC -> MSC, Maersk -> MAEU, CMA CGM -> CMDU, COSCO -> COSU, Hapag-Lloyd -> HLCU, Evergreen -> EGLV, OOCL -> OOLU, ZIM -> ZIMU, PIL / Pacific International Lines -> PIL, HMM / Hyundai -> HDMU, Yang Ming -> YMLU, T.S. Lines -> TSLU, CU Lines / China United -> CULU, KMTC -> KMTC, SITC -> SITC, Sea Lead -> SELD, APL -> APLU). etdDate is Shipped On Board date in YYYY-MM-DD. grossWeightKg & packages must be plain numbers with no units or commas.',
             !isPdf && extracted.extractedTextPreview
               ? `DOCUMENT TEXT:\n${extracted.extractedTextPreview}`
               : '',
@@ -778,7 +778,22 @@ export async function POST(request) {
 
             // BL & Maritime fields
             if (parsed.shippingLineCode) {
-              extracted.shippingLineCode = String(parsed.shippingLineCode).trim().toUpperCase();
+              const rawCarrier = String(parsed.shippingLineCode).trim().toUpperCase();
+              const carrierAliases = {
+                PCIU: 'PIL',
+                PILU: 'PIL',
+                WHLC: 'WHL',
+                ONEY: 'ONE',
+                MSCU: 'MSC',
+                CMAU: 'CMDU',
+                OOCL: 'OOLU',
+                HMM: 'HDMU',
+                YML: 'YMLU',
+                TSL: 'TSLU',
+                CUL: 'CULU',
+                APL: 'APLU',
+              };
+              extracted.shippingLineCode = carrierAliases[rawCarrier] || rawCarrier;
             }
             if (parsed.vesselVoyage) {
               extracted.vesselVoyage = String(parsed.vesselVoyage).trim().toUpperCase();
