@@ -3125,8 +3125,11 @@ export function classifyPoDocumentationStatus({
     };
   }
 
+  let totalOrdered = 0;
+  let totalShipped = 0;
   let totalRemaining = 0;
   let hasDeclaredQtySplit = false;
+  let hasUnshippedSku = false;
   if (Array.isArray(poItems) && poItems.length > 0 && shipmentsWithDocs > 0) {
     const fulfillment = computePoFulfillmentSummary(
       poItems,
@@ -3134,12 +3137,23 @@ export function classifyPoDocumentationStatus({
       supplierSkuMappings,
       externalShippedByItemId
     );
-    hasDeclaredQtySplit = fulfillment.totalShipped > 0;
+    totalOrdered = fulfillment.totalOrdered;
+    totalShipped = fulfillment.totalShipped;
+    hasDeclaredQtySplit = totalShipped > 0;
     totalRemaining = fulfillment.totalRemaining;
+    hasUnshippedSku = (fulfillment.rows || []).some(
+      (r) => r.ordered > 0 && r.shippedTotal <= 0
+    );
   }
 
+  // Container-fill tolerance (>= 95% shipped and every ordered SKU has > 0 shipped):
+  // minor container cube variances (e.g. 4,629 / 4,642 = 99.7%) count as Complete instead of Partial.
+  const withinContainerFillTolerance =
+    totalOrdered > 0 && !hasUnshippedSku && totalShipped / totalOrdered >= 0.95;
+
   const allShipmentsDocumented = list.length > 0 && shipmentsWithDocs === list.length;
-  const hasPendingUnits = hasDeclaredQtySplit && totalRemaining > 0;
+  const hasPendingUnits =
+    hasDeclaredQtySplit && totalRemaining > 0 && !withinContainerFillTolerance;
 
   if (allShipmentsDocumented && !hasPendingUnits) {
     return {
@@ -3149,7 +3163,7 @@ export function classifyPoDocumentationStatus({
       invoicesFilled,
       shipmentsCount: list.length,
       shipmentsWithDocs,
-      totalRemaining: 0,
+      totalRemaining,
     };
   }
 

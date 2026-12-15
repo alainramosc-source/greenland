@@ -2819,6 +2819,42 @@ describe('MVE Phase 2 · VUCEM Official E2 SOAP XML, Cadena Original & 5-Year Di
       })
     ).toMatchObject({ status: 'complete', bucket: 'completed', totalContainers: 1 });
 
+    // 4b. Container-fill tolerance (>= 95% shipped & all SKUs > 0, e.g. 4,629 / 4,642 = 99.7%) -> complete (green)
+    expect(
+      classifyPoDocumentationStatus({
+        shipments: [
+          {
+            shipmentId: 'emb-1',
+            invoiceNumber: 'SN-26J152-3',
+            containers: [
+              { containerNumber: 'PCIU9184336', skuBreakdownText: 'GL01: 4322, GL04: 307' },
+            ],
+          },
+        ],
+        poItems: [
+          { id: 'it1', sku: 'GL01', quantity: 4322 },
+          { id: 'it2', sku: 'GL04', quantity: 320 },
+        ],
+      })
+    ).toMatchObject({ status: 'complete', bucket: 'completed', totalRemaining: 13 });
+
+    // 4c. Even if >= 95% overall, a completely unshipped SKU (0 shipped) MUST stay partial (amber)
+    expect(
+      classifyPoDocumentationStatus({
+        shipments: [
+          {
+            shipmentId: 'emb-1',
+            invoiceNumber: 'SN-26J152-3',
+            containers: [{ containerNumber: 'PCIU9184336', skuBreakdownText: 'GL01: 4600' }],
+          },
+        ],
+        poItems: [
+          { id: 'it1', sku: 'GL01', quantity: 4600 },
+          { id: 'it2', sku: 'GL04', quantity: 100 },
+        ],
+      })
+    ).toMatchObject({ status: 'partial', bucket: 'pending', totalRemaining: 100 });
+
     // 5. Consolidated blank child PO -> consolidated (indigo, completed bucket)
     expect(
       classifyPoDocumentationStatus({
