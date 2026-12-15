@@ -346,7 +346,8 @@ export default function SendBrokerPackageModal({
       document.body.appendChild(a);
       a.click();
       document.body.removeChild(a);
-      URL.revokeObjectURL(url);
+      // Keep the Blob URL alive long enough for Chrome HTTPS download + Safe Browsing scan on multi-MB .eml files
+      setTimeout(() => URL.revokeObjectURL(url), 60000);
 
       if (markReportedToday) {
         onRecordDispatched?.({
@@ -363,7 +364,7 @@ export default function SendBrokerPackageModal({
 
       setFeedback({
         type: 'success',
-        text: `Borrador "${fileName}" descargado con ${attachments.length} adjunto(s). Dale doble clic para abrirlo directo en Outlook, poner tu firma y enviarlo.`,
+        text: `Borrador "${fileName}" generado con ${attachments.length} adjunto(s). Si Chrome muestra una advertencia en el ícono de Descargas (arriba a la derecha), haz clic en "Conservar" y luego doble clic para abrirlo en Outlook.`,
       });
     } catch (err) {
       setFeedback({

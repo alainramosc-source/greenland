@@ -531,7 +531,7 @@ export default function ImportCostingForm({
       document.body.appendChild(a);
       a.click();
       document.body.removeChild(a);
-      URL.revokeObjectURL(url);
+      setTimeout(() => URL.revokeObjectURL(url), 60000);
       showToast(`Archivo Excel "${fileName}" descargado con ${sheets.length} pestaña(s)`);
     } catch (err) {
       showToast('Error al generar el archivo Excel: ' + (err?.message || ''));
