@@ -183,6 +183,7 @@ export default function ImportCostingForm({
   purchaseOrders = EMPTY_ARRAY,
   receptions = EMPTY_ARRAY,
   initialScenario = null,
+  initialSavedScenarios = EMPTY_ARRAY,
 }) {
   const [activeModuleTab, setActiveModuleTab] = useState('quoter');
   const [livePurchaseOrders, setLivePurchaseOrders] = useState(() => purchaseOrders);
@@ -194,7 +195,9 @@ export default function ImportCostingForm({
   const [activeSheetId, setActiveSheetId] = useState(() =>
     initialScenario ? initialScenario.id : 'COT-INICIAL'
   );
-  const [savedScenarios, setSavedScenarios] = useState([]);
+  const [savedScenarios, setSavedScenarios] = useState(() =>
+    Array.isArray(initialSavedScenarios) ? initialSavedScenarios : []
+  );
   const [manufacturerDirectory, setManufacturerDirectory] = useState(() =>
     normalizeManufacturersList(manufacturers)
   );
@@ -340,16 +343,34 @@ export default function ImportCostingForm({
   }, []);
 
   useEffect(() => {
+    let localSaved = [];
+    const mergeById = (a = [], b = []) => {
+      const map = new Map();
+      for (const item of [...a, ...b]) {
+        if (!item || typeof item !== 'object' || !item.id) continue;
+        const key = String(item.id);
+        const prev = map.get(key);
+        const prevTs = Date.parse(prev?.updatedAt || '') || 0;
+        const nextTs = Date.parse(item.updatedAt || '') || 0;
+        if (!prev || nextTs >= prevTs) map.set(key, item);
+      }
+      return Array.from(map.values()).sort(
+        (x, y) => (Date.parse(y.updatedAt || '') || 0) - (Date.parse(x.updatedAt || '') || 0)
+      );
+    };
 
     try {
-      let loadedSaved = [];
       const raw = localStorage.getItem(STORAGE_KEY);
       if (raw) {
         const parsed = JSON.parse(raw);
         if (Array.isArray(parsed)) {
-          loadedSaved = parsed;
-          setSavedScenarios(parsed);
+          localSaved = parsed;
         }
+      }
+
+      const initialMerged = mergeById(initialSavedScenarios || [], localSaved);
+      if (initialMerged.length > 0) {
+        setSavedScenarios(initialMerged);
       }
 
       if (!initialScenario) {
@@ -375,13 +396,10 @@ export default function ImportCostingForm({
             });
             setSheets(syncedSheets);
             setActiveSheetId(autoParsed.activeSheetId || syncedSheets[0].id);
-            setWorkspaceRestored(true);
-            return;
           }
-        }
-        // Fallback: if user previously clicked "Guardar", load their most recent saved exercise
-        if (loadedSaved.length > 0) {
-          const mostRecent = loadedSaved[0];
+        } else if (initialMerged.length > 0) {
+          // Fallback: load most recent shared saved exercise when no local draft exists
+          const mostRecent = initialMerged[0];
           if (Array.isArray(mostRecent.sheets) && mostRecent.sheets.length > 0) {
             setSheets(mostRecent.sheets.map((s) => cloneScenario(s)));
             setActiveSheetId(mostRecent.sheets[0].id);
@@ -394,6 +412,56 @@ export default function ImportCostingForm({
       }
     } catch {}
     setWorkspaceRestored(true);
+
+    // Sync shared saved exercises with Supabase cloud so all super_admins see them immediately
+    if (typeof fetch === 'function') {
+      let active = true;
+      (async () => {
+        try {
+          const res = await fetch('/api/comercio-exterior/costing-scenarios', { cache: 'no-store' });
+          if (!res.ok) return;
+          const json = await res.json().catch(() => null);
+          if (!active || !json?.ok) return;
+          const cloudList = Array.isArray(json.scenarios) ? json.scenarios : [];
+          const cloudById = new Map(cloudList.map((s) => [String(s?.id), s]));
+          const localOnly = localSaved.filter((s) => {
+            if (!s?.id) return false;
+            const remote = cloudById.get(String(s.id));
+            if (!remote) return true;
+            return (Date.parse(s.updatedAt || '') || 0) > (Date.parse(remote.updatedAt || '') || 0);
+          });
+
+          if (localOnly.length > 0) {
+            const postRes = await fetch('/api/comercio-exterior/costing-scenarios', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ action: 'merge', scenarios: localOnly }),
+            });
+            const postJson = await postRes.json().catch(() => null);
+            if (active && postRes.ok && Array.isArray(postJson?.scenarios)) {
+              setSavedScenarios(postJson.scenarios);
+              try {
+                localStorage.setItem(STORAGE_KEY, JSON.stringify(postJson.scenarios));
+              } catch {}
+              showToast('Ejercicios guardados sincronizados en la nube (visibles para todos los admins)');
+              return;
+            }
+          }
+
+          if (active && cloudList.length > 0) {
+            setSavedScenarios(cloudList);
+            try {
+              localStorage.setItem(STORAGE_KEY, JSON.stringify(cloudList));
+            } catch {}
+          }
+        } catch {
+          // Offline / unit-test fallback silently
+        }
+      })();
+      return () => {
+        active = false;
+      };
+    }
   }, [initialScenario]);
 
   // Live auto-save on every change so refreshing the page never loses the active exercise (e.g. Op49)
@@ -475,7 +543,7 @@ export default function ImportCostingForm({
     });
   };
 
-  const handleSaveScenario = () => {
+  const handleSaveScenario = async () => {
     try {
       const workbookId = scenario.operationRef
         ? `OP-${scenario.operationRef.trim()}`
@@ -493,10 +561,36 @@ export default function ImportCostingForm({
       };
       const next = [toSave, ...savedScenarios.filter((s) => s.id !== toSave.id)];
       setSavedScenarios(next);
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(next));
+      try {
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(next));
+      } catch {}
+
+      if (typeof fetch === 'function') {
+        try {
+          const res = await fetch('/api/comercio-exterior/costing-scenarios', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ action: 'upsert', scenario: toSave }),
+          });
+          const json = await res.json().catch(() => null);
+          if (res.ok && json?.ok && Array.isArray(json.scenarios)) {
+            setSavedScenarios(json.scenarios);
+            try {
+              localStorage.setItem(STORAGE_KEY, JSON.stringify(json.scenarios));
+            } catch {}
+            showToast(
+              `Guardado en la nube "${workbookTitle}" (${sheets.length} pestaña(s) · visible para todos los admins)`
+            );
+            return;
+          }
+        } catch {
+          // Keep local save fallback below
+        }
+      }
+
       showToast(`Guardado "${workbookTitle}" con ${sheets.length} pestaña(s)`);
     } catch {
-      showToast('No se pudo guardar en este navegador');
+      showToast('No se pudo guardar el ejercicio');
     }
   };
 
@@ -2094,11 +2188,12 @@ export default function ImportCostingForm({
                 onChange={(e) => e.target.value && handleLoadPreset(e.target.value)}
                 className="px-3 py-1.5 rounded-xl border border-slate-200 bg-slate-50 text-xs font-bold text-slate-700"
               >
-                <option value="">Mis ejercicios guardados ({savedScenarios.length})...</option>
+                <option value="">Ejercicios guardados ({savedScenarios.length})...</option>
                 {savedScenarios.map((s) => (
                   <option key={s.id} value={s.id}>
                     {s.operationRef ? `${s.operationRef} · ` : ''}
                     {s.title}
+                    {s.savedBy ? ` — ${s.savedBy}` : ''}
                   </option>
                 ))}
               </select>

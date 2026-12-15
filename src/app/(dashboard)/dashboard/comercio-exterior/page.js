@@ -125,8 +125,9 @@ export default async function ForeignTradePage() {
           'BLVD. VITO ALESSIO ROBLES 3550 INT 9, COL. NAZARIO S ORTIZ GARZA, SALTILLO, C.P. 25100, COAHUILA',
       };
 
-  // Load persisted cloud Importer Profile (letterhead, digital signature, customs offices, brokers & tariffs)
+  // Load persisted cloud Importer Profile & Shared Costing Exercises (visible to all Foreign Trade admins)
   let cloudImporterProfile = null;
+  let cloudSavedScenarios = [];
   try {
     const storageClient =
       process.env.NEXT_PUBLIC_SUPABASE_URL && process.env.SUPABASE_SERVICE_ROLE_KEY
@@ -135,13 +136,26 @@ export default async function ForeignTradePage() {
             process.env.SUPABASE_SERVICE_ROLE_KEY
           )
         : supabase;
-    const { data: blob } = await storageClient.storage
-      .from('reception-docs')
-      .download('system/importer-fiscal-profile-v1.json');
-    if (blob) {
-      const parsedCloud = JSON.parse(await blob.text());
+    const [{ data: profileBlob }, { data: scenariosBlob }] = await Promise.all([
+      storageClient.storage
+        .from('reception-docs')
+        .download('system/importer-fiscal-profile-v1.json'),
+      storageClient.storage
+        .from('reception-docs')
+        .download('system/costing-scenarios-v1.json'),
+    ]);
+    if (profileBlob) {
+      const parsedCloud = JSON.parse(await profileBlob.text());
       if (parsedCloud && typeof parsedCloud === 'object') {
         cloudImporterProfile = parsedCloud;
+      }
+    }
+    if (scenariosBlob) {
+      const parsedSc = JSON.parse(await scenariosBlob.text());
+      if (Array.isArray(parsedSc)) {
+        cloudSavedScenarios = parsedSc;
+      } else if (Array.isArray(parsedSc?.scenarios)) {
+        cloudSavedScenarios = parsedSc.scenarios;
       }
     }
   } catch {
@@ -160,6 +174,7 @@ export default async function ForeignTradePage() {
       importerFiscalProfile={importerFiscalProfile}
       purchaseOrders={rawPurchaseOrders || []}
       receptions={rawReceptions || []}
+      initialSavedScenarios={cloudSavedScenarios}
     />
   );
 }
