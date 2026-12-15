@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import {
   Globe, DollarSign, TrendingUp, Package, Truck, Ship, ShieldCheck,
   AlertTriangle, CheckCircle2, Plus, Trash2, Copy, Save, RotateCcw,
@@ -198,6 +198,12 @@ export default function ImportCostingForm({
   const [savedScenarios, setSavedScenarios] = useState(() =>
     Array.isArray(initialSavedScenarios) ? initialSavedScenarios : []
   );
+  const sheetsRef = useRef(sheets);
+  sheetsRef.current = sheets;
+  const activeSheetIdRef = useRef(activeSheetId);
+  activeSheetIdRef.current = activeSheetId;
+  const lastLocalEditAtRef = useRef(0);
+  const skipAutosaveStampRef = useRef(true);
   const [manufacturerDirectory, setManufacturerDirectory] = useState(() =>
     normalizeManufacturersList(manufacturers)
   );
@@ -342,6 +348,63 @@ export default function ImportCostingForm({
     }
   }, []);
 
+  const getWorkbookIdFromSheets = (list = [], activeId = '') => {
+    const cur = (list || []).find((s) => s.id === activeId) || (list || [])[0];
+    if (!cur) return '';
+    return cur.operationRef ? `OP-${String(cur.operationRef).trim()}` : String(cur.id || '');
+  };
+
+  const applyCloudScenarioToWorkspace = (remote, { preserveActiveTab = true, notify = false } = {}) => {
+    if (!remote || typeof remote !== 'object') return false;
+    const remoteSheets =
+      Array.isArray(remote.sheets) && remote.sheets.length > 0
+        ? remote.sheets.map((s) => cloneScenario(s))
+        : [cloneScenario(remote)];
+    const prevActive = activeSheetIdRef.current;
+    const nextActiveId =
+      preserveActiveTab && remoteSheets.some((s) => s.id === prevActive)
+        ? prevActive
+        : remoteSheets[0].id;
+    const remoteTs = Date.parse(remote.updatedAt || '') || Date.now();
+    skipAutosaveStampRef.current = true;
+    lastLocalEditAtRef.current = remoteTs;
+    setSheets(remoteSheets);
+    setActiveSheetId(nextActiveId);
+    try {
+      localStorage.setItem(
+        AUTOSAVE_KEY,
+        JSON.stringify({
+          sheets: remoteSheets,
+          activeSheetId: nextActiveId,
+          updatedAt: remote.updatedAt || new Date(remoteTs).toISOString(),
+        })
+      );
+    } catch {}
+    if (notify) {
+      showToast(
+        `Ejercicio "${remote.title || remote.id}" actualizado desde la nube${
+          remote.savedBy ? ` (${remote.savedBy})` : ''
+        }`
+      );
+    }
+    return true;
+  };
+
+  const syncOpenWorkbookIfCloudNewer = (cloudList = [], { notify = false } = {}) => {
+    if (initialScenario || !Array.isArray(cloudList) || cloudList.length === 0) return false;
+    const curSheets = sheetsRef.current || [];
+    const curWorkbookId = getWorkbookIdFromSheets(curSheets, activeSheetIdRef.current);
+    if (!curWorkbookId) return false;
+    const matchedRemote = cloudList.find((s) => String(s?.id) === curWorkbookId);
+    if (!matchedRemote) return false;
+    const remoteTs = Date.parse(matchedRemote.updatedAt || '') || 0;
+    const localTs = lastLocalEditAtRef.current || 0;
+    if (remoteTs > localTs + 1000) {
+      return applyCloudScenarioToWorkspace(matchedRemote, { preserveActiveTab: true, notify });
+    }
+    return false;
+  };
+
   useEffect(() => {
     let localSaved = [];
     const mergeById = (a = [], b = []) => {
@@ -394,57 +457,65 @@ export default function ImportCostingForm({
                 supplierAddress: matchedMfg.address || sh.supplierAddress,
               };
             });
-            setSheets(syncedSheets);
-            setActiveSheetId(autoParsed.activeSheetId || syncedSheets[0].id);
+            const autoActiveId = autoParsed.activeSheetId || syncedSheets[0].id;
+            const autoTs = Date.parse(autoParsed.updatedAt || '') || 0;
+            const autoWbId = getWorkbookIdFromSheets(syncedSheets, autoActiveId);
+            const newerCloudMatch = (initialSavedScenarios || []).find(
+              (s) => String(s?.id) === autoWbId && (Date.parse(s.updatedAt || '') || 0) > autoTs + 1000
+            );
+            if (newerCloudMatch) {
+              applyCloudScenarioToWorkspace(newerCloudMatch, { preserveActiveTab: true, notify: false });
+            } else {
+              skipAutosaveStampRef.current = true;
+              lastLocalEditAtRef.current = autoTs;
+              setSheets(syncedSheets);
+              setActiveSheetId(autoActiveId);
+            }
           }
         } else if (initialMerged.length > 0) {
           // Fallback: load most recent shared saved exercise when no local draft exists
-          const mostRecent = initialMerged[0];
-          if (Array.isArray(mostRecent.sheets) && mostRecent.sheets.length > 0) {
-            setSheets(mostRecent.sheets.map((s) => cloneScenario(s)));
-            setActiveSheetId(mostRecent.sheets[0].id);
-          } else {
-            const single = cloneScenario(mostRecent);
-            setSheets([single]);
-            setActiveSheetId(single.id);
-          }
+          applyCloudScenarioToWorkspace(initialMerged[0], { preserveActiveTab: false, notify: false });
         }
       }
     } catch {}
     setWorkspaceRestored(true);
 
-    // Sync shared saved exercises with Supabase cloud so all super_admins see them immediately
+    // Sync shared saved exercises with Supabase cloud on mount AND whenever the user returns to this tab
     if (typeof fetch === 'function') {
       let active = true;
-      (async () => {
+      const pullLatestCloudScenarios = async ({ allowLocalPush = false, notifyUpdate = false } = {}) => {
         try {
           const res = await fetch('/api/comercio-exterior/costing-scenarios', { cache: 'no-store' });
           if (!res.ok) return;
           const json = await res.json().catch(() => null);
           if (!active || !json?.ok) return;
           const cloudList = Array.isArray(json.scenarios) ? json.scenarios : [];
-          const cloudById = new Map(cloudList.map((s) => [String(s?.id), s]));
-          const localOnly = localSaved.filter((s) => {
-            if (!s?.id) return false;
-            const remote = cloudById.get(String(s.id));
-            if (!remote) return true;
-            return (Date.parse(s.updatedAt || '') || 0) > (Date.parse(remote.updatedAt || '') || 0);
-          });
 
-          if (localOnly.length > 0) {
-            const postRes = await fetch('/api/comercio-exterior/costing-scenarios', {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ action: 'merge', scenarios: localOnly }),
+          if (allowLocalPush && localSaved.length > 0) {
+            const cloudById = new Map(cloudList.map((s) => [String(s?.id), s]));
+            const localOnly = localSaved.filter((s) => {
+              if (!s?.id) return false;
+              const remote = cloudById.get(String(s.id));
+              if (!remote) return true;
+              return (Date.parse(s.updatedAt || '') || 0) > (Date.parse(remote.updatedAt || '') || 0);
             });
-            const postJson = await postRes.json().catch(() => null);
-            if (active && postRes.ok && Array.isArray(postJson?.scenarios)) {
-              setSavedScenarios(postJson.scenarios);
-              try {
-                localStorage.setItem(STORAGE_KEY, JSON.stringify(postJson.scenarios));
-              } catch {}
-              showToast('Ejercicios guardados sincronizados en la nube (visibles para todos los admins)');
-              return;
+
+            if (localOnly.length > 0) {
+              const postRes = await fetch('/api/comercio-exterior/costing-scenarios', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ action: 'merge', scenarios: localOnly }),
+              });
+              const postJson = await postRes.json().catch(() => null);
+              if (active && postRes.ok && Array.isArray(postJson?.scenarios)) {
+                setSavedScenarios(postJson.scenarios);
+                try {
+                  localStorage.setItem(STORAGE_KEY, JSON.stringify(postJson.scenarios));
+                } catch {}
+                syncOpenWorkbookIfCloudNewer(postJson.scenarios, { notify: notifyUpdate });
+                showToast('Ejercicios guardados sincronizados en la nube (visibles para todos los admins)');
+                return;
+              }
             }
           }
 
@@ -453,27 +524,46 @@ export default function ImportCostingForm({
             try {
               localStorage.setItem(STORAGE_KEY, JSON.stringify(cloudList));
             } catch {}
+            syncOpenWorkbookIfCloudNewer(cloudList, { notify: notifyUpdate });
           }
         } catch {
           // Offline / unit-test fallback silently
         }
-      })();
+      };
+
+      pullLatestCloudScenarios({ allowLocalPush: true, notifyUpdate: true });
+
+      const onFocus = () => {
+        pullLatestCloudScenarios({ allowLocalPush: false, notifyUpdate: true });
+      };
+      if (typeof window !== 'undefined') {
+        window.addEventListener('focus', onFocus);
+      }
       return () => {
         active = false;
+        if (typeof window !== 'undefined') {
+          window.removeEventListener('focus', onFocus);
+        }
       };
     }
   }, [initialScenario]);
 
-  // Live auto-save on every change so refreshing the page never loses the active exercise (e.g. Op49)
+  // Live auto-save on every user edit so refreshing the page never loses work without faking newer timestamps
   useEffect(() => {
     if (!workspaceRestored || initialScenario) return;
+    if (skipAutosaveStampRef.current) {
+      skipAutosaveStampRef.current = false;
+      return;
+    }
+    const nowIso = new Date().toISOString();
+    lastLocalEditAtRef.current = Date.parse(nowIso);
     try {
       localStorage.setItem(
         AUTOSAVE_KEY,
         JSON.stringify({
           sheets,
           activeSheetId,
-          updatedAt: new Date().toISOString(),
+          updatedAt: nowIso,
         })
       );
     } catch {}
@@ -495,19 +585,31 @@ export default function ImportCostingForm({
     setScenario((prev) => ({ ...prev, [field]: value }));
   };
 
-  const handleLoadPreset = (presetId) => {
-    const found = savedScenarios.find((s) => s.id === presetId);
-    if (found) {
-      if (Array.isArray(found.sheets) && found.sheets.length > 0) {
-        const loadedSheets = found.sheets.map((s) => cloneScenario(s));
-        setSheets(loadedSheets);
-        setActiveSheetId(loadedSheets[0].id);
-      } else {
-        const single = cloneScenario(found);
-        setSheets([single]);
-        setActiveSheetId(single.id);
+  const handleLoadPreset = async (presetId) => {
+    let sourceList = savedScenarios;
+    if (typeof fetch === 'function') {
+      try {
+        const res = await fetch('/api/comercio-exterior/costing-scenarios', { cache: 'no-store' });
+        if (res.ok) {
+          const json = await res.json().catch(() => null);
+          if (json?.ok && Array.isArray(json.scenarios) && json.scenarios.length > 0) {
+            sourceList = json.scenarios;
+            setSavedScenarios(json.scenarios);
+            try {
+              localStorage.setItem(STORAGE_KEY, JSON.stringify(json.scenarios));
+            } catch {}
+          }
+        }
+      } catch {
+        // Fallback to in-memory list
       }
-      showToast(`Cargado ejercicio: ${found.title}`);
+    }
+    const found = sourceList.find((s) => s.id === presetId);
+    if (found) {
+      applyCloudScenarioToWorkspace(found, { preserveActiveTab: false, notify: false });
+      showToast(
+        `Cargado ejercicio: ${found.title}${found.savedBy ? ` (último guardado: ${found.savedBy})` : ''}`
+      );
     }
   };
 
@@ -575,6 +677,10 @@ export default function ImportCostingForm({
           const json = await res.json().catch(() => null);
           if (res.ok && json?.ok && Array.isArray(json.scenarios)) {
             setSavedScenarios(json.scenarios);
+            const persistedItem = json.scenarios.find((s) => String(s?.id) === String(toSave.id));
+            if (persistedItem?.updatedAt) {
+              lastLocalEditAtRef.current = Date.parse(persistedItem.updatedAt) || Date.now();
+            }
             try {
               localStorage.setItem(STORAGE_KEY, JSON.stringify(json.scenarios));
             } catch {}

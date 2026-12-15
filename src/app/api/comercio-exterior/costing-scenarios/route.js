@@ -4,6 +4,11 @@ import { createClient } from '@/utils/supabase/server';
 import { authorizeForeignTradeProfile } from '@/lib/comercio-exterior/api-auth.mjs';
 
 export const runtime = 'nodejs';
+export const dynamic = 'force-dynamic';
+
+const NO_STORE_HEADERS = {
+  'Cache-Control': 'no-store, no-cache, must-revalidate',
+};
 
 const STORAGE_BUCKET = 'reception-docs';
 const STORAGE_PATH = 'system/costing-scenarios-v1.json';
@@ -133,7 +138,7 @@ export async function GET() {
     if (auth.error) return auth.error;
 
     const scenarios = await readCloudScenarios(auth.storageClient);
-    return NextResponse.json({ ok: true, scenarios });
+    return NextResponse.json({ ok: true, scenarios }, { headers: NO_STORE_HEADERS });
   } catch (err) {
     console.error('[costing-scenarios GET] error:', err);
     return NextResponse.json(
@@ -201,7 +206,7 @@ export async function POST(request) {
     }
 
     await writeCloudScenarios(auth.storageClient, nextScenarios, auth.user.id);
-    return NextResponse.json({ ok: true, scenarios: nextScenarios });
+    return NextResponse.json({ ok: true, scenarios: nextScenarios }, { headers: NO_STORE_HEADERS });
   } catch (err) {
     console.error('[costing-scenarios POST] error:', err);
     return NextResponse.json(
