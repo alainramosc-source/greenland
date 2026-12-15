@@ -332,7 +332,7 @@ function CustomsLetterSheetPreview({
                     <img
                       src={normalizedImporter.letterheadLogoUrl}
                       alt={normalizedImporter.name}
-                      className="h-9 object-contain"
+                      className="h-9 w-auto max-w-[140px] shrink-0 object-contain"
                     />
                   ) : (
                     <span className="font-black text-[#6a9a04] text-sm">

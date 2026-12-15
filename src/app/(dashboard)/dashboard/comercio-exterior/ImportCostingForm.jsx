@@ -281,17 +281,62 @@ export default function ImportCostingForm({
     }
   };
 
-  // Load saved scenarios, importer fiscal profile, and auto-restore active session on mount
+  // Load saved scenarios, importer fiscal profile (cloud-synced with localStorage cache), and auto-restore active session on mount
   useEffect(() => {
+    let localImp = null;
     try {
       const rawImp = localStorage.getItem(IMPORTER_PROFILE_KEY);
       if (rawImp) {
         const parsedImp = JSON.parse(rawImp);
         if (parsedImp && typeof parsedImp === 'object') {
-          setImporterProfile(getDefaultImporterProfile(parsedImp));
+          localImp = parsedImp;
+          // If server didn't already provide a cloud-synced profile, hydrate immediately from localStorage
+          if (!importerFiscalProfile?._fromCloud) {
+            setImporterProfile(getDefaultImporterProfile(parsedImp));
+          }
         }
       }
     } catch {}
+
+    // Sync with Supabase cloud profile so letterhead & signature work identically across localhost, production & all devices
+    if (typeof fetch === 'function') {
+      let active = true;
+      (async () => {
+        try {
+          const res = await fetch('/api/comercio-exterior/importer-profile', { cache: 'no-store' });
+          if (!res.ok) return;
+          const json = await res.json().catch(() => null);
+          if (!active || !json?.ok) return;
+
+          if (json.profile && typeof json.profile === 'object') {
+            const mergedCloud = getDefaultImporterProfile(json.profile);
+            setImporterProfile(mergedCloud);
+            try {
+              localStorage.setItem(IMPORTER_PROFILE_KEY, JSON.stringify(mergedCloud));
+            } catch {}
+          } else if (
+            localImp &&
+            (localImp.letterheadBgDataUrl || localImp.signatureDataUrl || localImp.legalRepName)
+          ) {
+            // One-time auto-migration: promote existing browser letterhead/signature to Supabase cloud
+            const toSync = getDefaultImporterProfile(localImp);
+            await fetch('/api/comercio-exterior/importer-profile', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ profile: toSync }),
+            });
+          }
+        } catch {
+          // Offline / unit-test fallback: keep local/default state silently
+        }
+      })();
+      return () => {
+        active = false;
+      };
+    }
+  }, []);
+
+  useEffect(() => {
 
     try {
       let loadedSaved = [];
@@ -818,16 +863,45 @@ export default function ImportCostingForm({
     }
   };
 
-  const handleSaveImporterProfile = (updatedProfile) => {
+  const handleSaveImporterProfile = async (updatedProfile) => {
     const merged = getDefaultImporterProfile({
       ...importerProfile,
       ...(updatedProfile || {}),
     });
     setImporterProfile(merged);
+    let localOk = true;
     try {
       localStorage.setItem(IMPORTER_PROFILE_KEY, JSON.stringify(merged));
+    } catch {
+      localOk = false;
+    }
+
+    if (typeof fetch === 'function') {
+      try {
+        const res = await fetch('/api/comercio-exterior/importer-profile', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ profile: merged }),
+        });
+        const json = await res.json().catch(() => ({}));
+        if (res.ok && json?.ok) {
+          showToast('Datos fiscales, membrete y firma guardados en la nube (sincronizados en producción)');
+          return;
+        }
+        showToast(
+          localOk
+            ? `Guardado en este navegador, pero falló respaldo en la nube: ${json?.error || res.status}`
+            : `Error al guardar en la nube: ${json?.error || res.status}`
+        );
+        return;
+      } catch {
+        // Fallback below if network unavailable
+      }
+    }
+
+    if (localOk) {
       showToast('Datos fiscales, membrete y firma del importador guardados');
-    } catch (err) {
+    } else {
       showToast(
         'Advertencia: las imágenes son muy pesadas para guardar en navegador. Intenta con una imagen más ligera.'
       );

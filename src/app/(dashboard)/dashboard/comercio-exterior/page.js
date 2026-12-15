@@ -1,4 +1,5 @@
 import { redirect } from 'next/navigation';
+import { createClient as createSupabaseAdmin } from '@supabase/supabase-js';
 import { createClient } from '@/utils/supabase/server';
 import ImportCostingForm from './ImportCostingForm';
 import { extractProductCustoms } from '@/lib/comercio-exterior/product-customs.mjs';
@@ -111,7 +112,7 @@ export default async function ForeignTradePage() {
       .join(', ');
   };
 
-  const importerFiscalProfile = fiscalProfile?.rfc
+  const baseFiscalProfile = fiscalProfile?.rfc
     ? {
         name: fiscalProfile.legal_name || fiscalProfile.full_name || '',
         rfc: fiscalProfile.rfc || '',
@@ -123,6 +124,32 @@ export default async function ForeignTradePage() {
         address:
           'BLVD. VITO ALESSIO ROBLES 3550 INT 9, COL. NAZARIO S ORTIZ GARZA, SALTILLO, C.P. 25100, COAHUILA',
       };
+
+  // Load persisted cloud Importer Profile (letterhead, digital signature, customs offices, brokers & tariffs)
+  let cloudImporterProfile = null;
+  try {
+    if (process.env.NEXT_PUBLIC_SUPABASE_URL && process.env.SUPABASE_SERVICE_ROLE_KEY) {
+      const adminSupabase = createSupabaseAdmin(
+        process.env.NEXT_PUBLIC_SUPABASE_URL,
+        process.env.SUPABASE_SERVICE_ROLE_KEY
+      );
+      const { data: blob } = await adminSupabase.storage
+        .from('reception-docs')
+        .download('system/importer-fiscal-profile-v1.json');
+      if (blob) {
+        const parsedCloud = JSON.parse(await blob.text());
+        if (parsedCloud && typeof parsedCloud === 'object') {
+          cloudImporterProfile = parsedCloud;
+        }
+      }
+    }
+  } catch {
+    // Fallback cleanly to baseFiscalProfile / localStorage if not yet stored in cloud
+  }
+
+  const importerFiscalProfile = cloudImporterProfile
+    ? { ...baseFiscalProfile, ...cloudImporterProfile, _fromCloud: true }
+    : baseFiscalProfile;
 
   return (
     <ImportCostingForm
