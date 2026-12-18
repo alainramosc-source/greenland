@@ -3097,4 +3097,41 @@ describe('MVE Phase 2 · VUCEM Official E2 SOAP XML, Cadena Original & 5-Year Di
     expect(persisted[1].sharedDocsFromShipmentId).toBe('emb-1');
     expect(persisted[1].clearanceByScope.ALL.shippingLineCode).toBe('PIL');
   });
+
+  test('strips redundant blank Despacho 1 tabs on load and allows closing the last active tab back to a single En blanco tab', () => {
+    localStorage.clear();
+    render(
+      <ImportCostingForm
+        products={[]}
+        initialSavedScenarios={[
+          {
+            id: 'OP-Op53',
+            operationRef: 'Op53',
+            title: 'Op53 (3 pestañas)',
+            updatedAt: '2026-12-18T14:00:00.000Z',
+            sheets: [
+              { id: 'COT-INICIAL', operationRef: '', title: '', lines: [] },
+              {
+                id: 'AMB-po53--00',
+                operationRef: 'Op53',
+                title: 'LZ26-1675-00',
+                invoiceNumber: 'SN-26J152-3',
+                lines: [{ id: 'l1', sku: 'GL01', quantity: '100', price: '10' }],
+              },
+            ],
+          },
+        ]}
+      />
+    );
+
+    // Blank "Despacho 1" placeholder was stripped automatically; only LZ26-1675-00 tab is shown
+    const tablist = screen.getByRole('tablist', { name: 'Pestañas de la operación' });
+    expect(within(tablist).getByRole('tab', { name: 'LZ26-1675-00' })).toBeInTheDocument();
+    expect(within(tablist).queryByRole('tab', { name: /Despacho 1|En blanco/i })).not.toBeInTheDocument();
+
+    // Closing the last real tab is now allowed and transitions cleanly to a single "En blanco" tab
+    fireEvent.click(within(tablist).getByRole('button', { name: 'Cerrar pestaña LZ26-1675-00' }));
+    expect(within(tablist).getByRole('tab', { name: 'En blanco' })).toBeInTheDocument();
+    expect(within(tablist).queryByRole('button', { name: /Cerrar pestaña/i })).not.toBeInTheDocument();
+  });
 });

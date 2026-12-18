@@ -75,6 +75,34 @@ function cloneScenario(sc) {
   return JSON.parse(JSON.stringify(sc));
 }
 
+function normalizeOpKey(raw = '') {
+  return String(raw || '')
+    .trim()
+    .toUpperCase()
+    .replace(/[^A-Z0-9]/g, '');
+}
+
+function isBlankCostingSheet(s = null) {
+  if (!s || typeof s !== 'object') return true;
+  const hasLines = Array.isArray(s.lines) && s.lines.some((l) => Number(l?.quantity) > 0);
+  const hasRef = Boolean(String(s.operationRef || '').trim());
+  const titleStr = String(s.title || '').trim();
+  const hasRealTitle = Boolean(titleStr) && !/^(despacho\s*\d*|en\s*blanco)$/i.test(titleStr);
+  const hasDocs = Boolean(
+    String(s.invoiceNumber || '').trim() ||
+      String(s.blNumber || '').trim() ||
+      String(s.oceanFreightPureUsd || '').trim() ||
+      String(s.declaredValorAduanaMxn || '').trim()
+  );
+  return !hasLines && !hasRef && !hasRealTitle && !hasDocs;
+}
+
+function stripRedundantBlankSheets(list = []) {
+  const arr = Array.isArray(list) ? list : [];
+  const nonBlank = arr.filter((s) => !isBlankCostingSheet(s));
+  return nonBlank.length > 0 ? nonBlank : arr;
+}
+
 function nextSequentialReference(rawRef = '', fallbackIndex = 1) {
   const trimmed = String(rawRef || '').trim();
   if (!trimmed) {
@@ -356,10 +384,11 @@ export default function ImportCostingForm({
 
   const applyCloudScenarioToWorkspace = (remote, { preserveActiveTab = true, notify = false } = {}) => {
     if (!remote || typeof remote !== 'object') return false;
-    const remoteSheets =
+    const rawRemoteSheets =
       Array.isArray(remote.sheets) && remote.sheets.length > 0
         ? remote.sheets.map((s) => cloneScenario(s))
         : [cloneScenario(remote)];
+    const remoteSheets = stripRedundantBlankSheets(rawRemoteSheets);
     const prevActive = activeSheetIdRef.current;
     const nextActiveId =
       preserveActiveTab && remoteSheets.some((s) => s.id === prevActive)
@@ -647,18 +676,26 @@ export default function ImportCostingForm({
 
   const handleSaveScenario = async () => {
     try {
-      const workbookId = scenario.operationRef
-        ? `OP-${scenario.operationRef.trim()}`
-        : scenario.id;
+      const cleanSheets = stripRedundantBlankSheets(sheets);
+      if (cleanSheets.length !== sheets.length) {
+        setSheets(cleanSheets);
+        if (!cleanSheets.some((s) => s.id === activeSheetId)) {
+          setActiveSheetId(cleanSheets[0].id);
+        }
+      }
+      const activeForSave = cleanSheets.find((s) => s.id === activeSheetId) || cleanSheets[0] || scenario;
+      const workbookId = activeForSave.operationRef
+        ? `OP-${activeForSave.operationRef.trim()}`
+        : activeForSave.id;
       const workbookTitle =
-        scenario.operationRef && scenario.title
-          ? `${scenario.operationRef} (${sheets.length} ${sheets.length === 1 ? 'pestaña' : 'pestañas'})`
-          : scenario.title || `Ejercicio (${sheets.length} pestañas)`;
+        activeForSave.operationRef && activeForSave.title
+          ? `${activeForSave.operationRef} (${cleanSheets.length} ${cleanSheets.length === 1 ? 'pestaña' : 'pestañas'})`
+          : activeForSave.title || `Ejercicio (${cleanSheets.length} pestañas)`;
       const toSave = {
-        ...cloneScenario(scenario),
+        ...cloneScenario(activeForSave),
         id: workbookId,
         title: workbookTitle,
-        sheets: sheets.map((s) => cloneScenario(s)),
+        sheets: cleanSheets.map((s) => cloneScenario(s)),
         updatedAt: new Date().toISOString(),
       };
       const next = [toSave, ...savedScenarios.filter((s) => s.id !== toSave.id)];
@@ -685,7 +722,7 @@ export default function ImportCostingForm({
               localStorage.setItem(STORAGE_KEY, JSON.stringify(json.scenarios));
             } catch {}
             showToast(
-              `Guardado en la nube "${workbookTitle}" (${sheets.length} pestaña(s) · visible para todos los admins)`
+              `Guardado en la nube "${workbookTitle}" (${cleanSheets.length} pestaña(s) · visible para todos los admins)`
             );
             return;
           }
@@ -694,7 +731,7 @@ export default function ImportCostingForm({
         }
       }
 
-      showToast(`Guardado "${workbookTitle}" con ${sheets.length} pestaña(s)`);
+      showToast(`Guardado "${workbookTitle}" con ${cleanSheets.length} pestaña(s)`);
     } catch {
       showToast('No se pudo guardar el ejercicio');
     }
@@ -2112,12 +2149,49 @@ export default function ImportCostingForm({
       lines: builtLines,
     };
 
+    const incomingOpKey = normalizeOpKey(ambiente.operationNumber || po.po_number || '');
+    const incomingWorkbookId = ambiente.operationNumber
+      ? `OP-${String(ambiente.operationNumber).trim()}`
+      : po.po_number
+      ? `OP-${String(po.po_number).trim()}`
+      : '';
+
     setSheets((prev) => {
-      const exists = prev.some((s) => s.id === newSheetId);
-      if (exists) {
-        return prev.map((s) => (s.id === newSheetId ? { ...s, ...newSheet } : s));
+      // 1. Strip any empty "En blanco / Despacho 1" placeholder tabs so they never linger
+      const realPrev = (prev || []).filter((s) => !isBlankCostingSheet(s));
+
+      // 2. Keep ONLY tabs belonging to the SAME operation (prevent mixing e.g. Op51 tabs into Op53!)
+      const sameOpPrev = incomingOpKey
+        ? realPrev.filter((s) => {
+            const sKey = normalizeOpKey(s.operationRef || '');
+            return sKey === incomingOpKey || s.id === newSheetId;
+          })
+        : realPrev;
+
+      let baseList = sameOpPrev;
+      // 3. If switching from a different operation (e.g. Op51 -> Op53), hydrate Op53's own saved tabs if any exist
+      if (baseList.length === 0 && incomingWorkbookId) {
+        const savedTarget = (savedScenarios || []).find(
+          (sc) =>
+            String(sc?.id) === incomingWorkbookId ||
+            normalizeOpKey(sc?.operationRef || '') === incomingOpKey
+        );
+        if (savedTarget && Array.isArray(savedTarget.sheets) && savedTarget.sheets.length > 0) {
+          baseList = savedTarget.sheets
+            .filter(
+              (s) =>
+                !isBlankCostingSheet(s) &&
+                (!incomingOpKey || normalizeOpKey(s.operationRef || '') === incomingOpKey)
+            )
+            .map((s) => cloneScenario(s));
+        }
       }
-      return [...prev, newSheet];
+
+      const exists = baseList.some((s) => s.id === newSheetId);
+      if (exists) {
+        return baseList.map((s) => (s.id === newSheetId ? { ...s, ...newSheet } : s));
+      }
+      return [...baseList, newSheet];
     });
     setBudgetTerminalId(resolvedTerminalId);
     setBudgetContainerCount(String(dispatchCtrs));
@@ -2243,7 +2317,10 @@ export default function ImportCostingForm({
             >
               {sheets.map((sheet, idx) => {
                 const isActive = sheet.id === scenario.id;
-                const tabLabel = (sheet.title || '').trim() || `Despacho ${idx + 1}`;
+                const isBlank = isBlankCostingSheet(sheet);
+                const tabLabel =
+                  (sheet.title || '').trim() || (isBlank ? 'En blanco' : `Despacho ${idx + 1}`);
+                const canCloseTab = sheets.length > 1 || !isBlank;
                 return (
                   <div
                     key={sheet.id}
@@ -2263,7 +2340,7 @@ export default function ImportCostingForm({
                     >
                       {tabLabel}
                     </button>
-                    {sheets.length > 1 && (
+                    {canCloseTab && (
                       <button
                         type="button"
                         onClick={() => handleCloseTab(sheet.id)}
