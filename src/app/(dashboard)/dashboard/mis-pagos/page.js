@@ -9,6 +9,7 @@ import {
   Copy, Building2, Mail, Shield
 } from 'lucide-react';
 import { formatDateOnly, todayMX } from '@/utils/formatters';
+import { computeContainerBalanceSummary } from '@/lib/distributor-order-balances';
 
 const STATUS_MAP = {
   pending: { label: 'Pendiente', color: '#f59e0b', bg: 'rgba(245,158,11,0.12)', icon: Clock },
@@ -122,11 +123,21 @@ export default function MisPagosPage() {
       .order('reception_date', { ascending: false });
     setReceptions(recData || []);
 
-    // Calculate balance (orders + containers - payments)
+    // Calculate balance (orders + containers - payments) + exact container remaining balance (approved & pending)
     const approved = (payData || []).filter(p => p.status === 'approved').reduce((s, p) => s + Number(p.amount), 0);
     const totalOrders = (ordData || []).reduce((s, o) => s + Number(o.total_amount), 0);
-    const totalContainers = (recData || []).reduce((s, r) => s + Number(r.charge_amount || 0), 0);
-    setBalance({ total_orders: totalOrders, total_containers: totalContainers, total_paid: approved, balance: (totalOrders + totalContainers) - approved });
+    const containerSummary = computeContainerBalanceSummary(recData || [], payData || []);
+    const totalContainers = containerSummary.totalCharges;
+    setBalance({
+      total_orders: totalOrders,
+      total_containers: totalContainers,
+      container_paid: containerSummary.approvedPaid,
+      container_pending: containerSummary.pendingPaid,
+      container_balance: containerSummary.availableBalance,
+      container_balance_approved: containerSummary.balanceAfterApproved,
+      total_paid: approved,
+      balance: Math.round(((totalOrders + totalContainers) - approved) * 100) / 100,
+    });
 
     setLoading(false);
   };
@@ -201,9 +212,16 @@ export default function MisPagosPage() {
       }
     }
 
-    // Validate allocations don't exceed each order's remaining balance
+    // Validate allocations don't exceed each order's or container's remaining balance
     for (const alloc of allocations) {
-      if (alloc.order_id === '__containers__') continue;
+      if (alloc.order_id === '__containers__') {
+        const availContainers = round2(balance.container_balance ?? 0);
+        if (round2(alloc.amount) > availContainers + 0.01) {
+          alert(`No puedes aplicar $${round2(alloc.amount).toLocaleString('es-MX', {minimumFractionDigits:2})} a contenedores porque su saldo pendiente disponible es solo $${availContainers.toLocaleString('es-MX', {minimumFractionDigits:2})}`);
+          return;
+        }
+        continue;
+      }
       const order = orders.find(o => o.id === alloc.order_id);
       if (order && round2(alloc.amount) > round2(order.balance) + 0.01) {
         alert(`No puedes aplicar $${round2(alloc.amount).toLocaleString('es-MX', {minimumFractionDigits:2})} al pedido #${order.order_number || 'N/A'} porque su saldo pendiente es solo $${round2(order.balance).toLocaleString('es-MX', {minimumFractionDigits:2})}`);
@@ -411,13 +429,28 @@ export default function MisPagosPage() {
       {/* Container Charges Section (PRO only) */}
       {receptions.length > 0 && (
         <div className="bg-white/60 backdrop-blur-md border border-white/50 shadow-sm rounded-2xl overflow-hidden">
-          <div className="p-5 border-b border-slate-200 flex items-center justify-between">
-            <h2 className="text-lg font-bold text-slate-900 flex items-center gap-2 m-0">
-              📦 Cargos por Contenedores
-            </h2>
-            <span className="text-sm font-black text-[#6a9a04]">
-              ${(balance.total_containers || 0).toLocaleString('es-MX', { minimumFractionDigits: 2 })}
-            </span>
+          <div className="p-5 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 className="text-lg font-bold text-slate-900 flex items-center gap-2 m-0">
+                📦 Cargos por Contenedores
+              </h2>
+              <p className="text-xs text-slate-500 m-0 mt-0.5">
+                Total: ${(balance.total_containers || 0).toLocaleString('es-MX', { minimumFractionDigits: 2 })}
+                {' · '}
+                Pagado: ${(balance.container_paid || 0).toLocaleString('es-MX', { minimumFractionDigits: 2 })}
+                {(balance.container_pending || 0) > 0 && (
+                  <span className="ml-1.5 text-amber-600 font-bold">
+                    (${balance.container_pending.toLocaleString('es-MX', { minimumFractionDigits: 2 })} en revisión)
+                  </span>
+                )}
+              </p>
+            </div>
+            <div className="text-right">
+              <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400 block">Saldo Pendiente</span>
+              <span className={`text-sm font-black ${(balance.container_balance || 0) > 0 ? 'text-red-600' : 'text-[#6a9a04]'}`}>
+                ${(balance.container_balance ?? balance.total_containers ?? 0).toLocaleString('es-MX', { minimumFractionDigits: 2 })}
+              </span>
+            </div>
           </div>
           <div className="divide-y divide-slate-100">
             {receptions.map(r => (
@@ -628,10 +661,11 @@ export default function MisPagosPage() {
 
                 {/* Container charges block */}
                 {(() => {
-                  const containerBalance = receptions.reduce((s, r) => s + Number(r.charge_amount || 0), 0);
-                  // Subtract approved payments with container notes (rough estimation)
-                  // For now, show total container charges
-                  if (containerBalance <= 0) return null;
+                  const containerSummary = computeContainerBalanceSummary(receptions, payments);
+                  const containerTotal = containerSummary.totalCharges;
+                  const containerPending = containerSummary.pendingPaid;
+                  const containerBalance = containerSummary.availableBalance;
+                  if (containerBalance <= 0 && containerPending <= 0) return null;
                   const isSelected = allocations.some(a => a.order_id === '__containers__');
                   const alloc = allocations.find(a => a.order_id === '__containers__');
                   return (
@@ -646,8 +680,11 @@ export default function MisPagosPage() {
                       >
                         <button
                           type="button"
-                          onClick={() => toggleOrderAllocation('__containers__')}
-                          className="w-full flex items-center gap-3 px-4 py-3 text-left bg-transparent border-none cursor-pointer"
+                          onClick={() => containerBalance > 0 && toggleOrderAllocation('__containers__')}
+                          disabled={containerBalance <= 0}
+                          className={`w-full flex items-center gap-3 px-4 py-3 text-left bg-transparent border-none ${
+                            containerBalance > 0 ? 'cursor-pointer' : 'cursor-not-allowed opacity-70'
+                          }`}
                         >
                           <div className={`w-5 h-5 rounded-md border-2 flex items-center justify-center shrink-0 transition-all ${
                             isSelected ? 'border-blue-500 bg-blue-500' : 'border-slate-300 bg-white'
@@ -657,10 +694,15 @@ export default function MisPagosPage() {
                           <div className="flex-1 min-w-0">
                             <p className="text-sm font-bold text-slate-800 m-0">📦 Cargo por Contenedores</p>
                             <p className="text-xs text-slate-400 m-0">
-                              {receptions.length} contenedor(es) recibido(s)
+                              {receptions.length} contenedor(es) recibido(s) · Total: ${containerTotal.toLocaleString('es-MX', { minimumFractionDigits: 2 })}
                               <span className="ml-2 font-bold text-red-500">
                                 Saldo: ${containerBalance.toLocaleString('es-MX', { minimumFractionDigits: 2 })}
                               </span>
+                              {containerPending > 0 && (
+                                <span className="ml-1.5 font-bold text-amber-500">
+                                  (${containerPending.toLocaleString('es-MX', { minimumFractionDigits: 2 })} en revisión)
+                                </span>
+                              )}
                             </p>
                           </div>
                         </button>

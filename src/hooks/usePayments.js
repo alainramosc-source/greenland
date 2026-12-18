@@ -1,5 +1,9 @@
 'use client';
-import { fetchAllById, fetchDistributorOrderBalances } from '@/lib/distributor-order-balances';
+import {
+  fetchAllById,
+  fetchDistributorOrderBalances,
+  fetchDistributorContainerBalances,
+} from '@/lib/distributor-order-balances';
 import { todayMX } from '@/utils/formatters';
 
 import { createClient } from '@/utils/supabase/client';
@@ -110,23 +114,33 @@ export function usePayments() {
     if (payData) setPayments(payData);
 
     try {
-      const [distributors, { balances: orderBalances, orderNumbers }] = await Promise.all([
+      const [distributors, { balances: orderBalances, orderNumbers }, { containerBalances }] = await Promise.all([
         fetchAllById(() => supabase
           .from('profiles')
           .select('id, full_name, client_number')
           .eq('role', 'distributor')),
         fetchDistributorOrderBalances(supabase),
+        fetchDistributorContainerBalances(supabase),
       ]);
       setOrderMap(orderNumbers);
       setBalances(distributors.map(distributor => {
         const orderBalance = orderBalances.get(distributor.id);
-        const totalOrders = orderBalance?.totalOrders ?? 0;
-        const totalPaid = orderBalance?.totalPaid ?? 0;
+        const containerBalance = containerBalances.get(distributor.id);
+        const totalOrdersOnly = orderBalance?.totalOrders ?? 0;
+        const totalContainers = containerBalance?.totalCharges ?? 0;
+        const totalOrders = Math.round((totalOrdersOnly + totalContainers) * 100) / 100;
+        const totalPaidOrders = orderBalance?.totalPaid ?? 0;
+        const totalPaidContainers = containerBalance?.totalPaid ?? 0;
+        const totalPaid = Math.round((totalPaidOrders + totalPaidContainers) * 100) / 100;
         return {
           ...distributor,
           total_orders: totalOrders,
+          total_orders_only: totalOrdersOnly,
+          total_containers: totalContainers,
           total_paid: totalPaid,
-          balance: totalOrders - totalPaid,
+          total_paid_orders: totalPaidOrders,
+          total_paid_containers: totalPaidContainers,
+          balance: Math.round((totalOrders - totalPaid) * 100) / 100,
         };
       }));
     } catch (error) {

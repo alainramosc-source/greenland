@@ -92,7 +92,7 @@ export default function PaymentsSummaryHeader({
                 <tr className="bg-slate-50">
                   <th className="text-left px-5 py-3 font-bold text-slate-500 text-xs uppercase">Distribuidor</th>
                   <th className="text-left px-5 py-3 font-bold text-slate-500 text-xs uppercase">No. Cliente</th>
-                  <th className="text-right px-5 py-3 font-bold text-slate-500 text-xs uppercase">Total Pedidos</th>
+                  <th className="text-right px-5 py-3 font-bold text-slate-500 text-xs uppercase">Total Facturado</th>
                   <th className="text-right px-5 py-3 font-bold text-slate-500 text-xs uppercase">Total Pagado</th>
                   <th className="text-right px-5 py-3 font-bold text-slate-500 text-xs uppercase">Saldo</th>
                 </tr>

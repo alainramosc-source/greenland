@@ -1,7 +1,11 @@
 'use client';
 import { useState, useEffect } from 'react';
 import { createClient } from '@/utils/supabase/client';
-import { fetchAllById, fetchDistributorOrderBalances } from '@/lib/distributor-order-balances';
+import {
+  fetchAllById,
+  fetchDistributorOrderBalances,
+  fetchDistributorContainerBalances,
+} from '@/lib/distributor-order-balances';
 import { useSearchParams } from 'next/navigation';
 import { formatDateOnly, todayMX } from '@/utils/formatters';
 
@@ -439,41 +443,26 @@ export function useUsersAndCxc() {
   const fetchCxC = async () => {
     setCxcLoading(true);
     try {
-      const [distributors, { balances }, receptions, containerPayments] = await Promise.all([
+      const [distributors, { balances }, { containerBalances }] = await Promise.all([
         fetchAllById(() => supabase.from('profiles').select('*').eq('role', 'distributor')),
         fetchDistributorOrderBalances(supabase),
-        fetchAllById(() => supabase
-          .from('container_receptions')
-          .select('id, distributor_id, charge_amount')
-          .eq('status', 'completed')
-          .not('distributor_id', 'is', null)),
-        fetchAllById(() => supabase
-          .from('distributor_payments')
-          .select('id, distributor_id, amount, container_amount, payment_type, payment_date')
-          .eq('status', 'approved')
-          .in('payment_type', ['containers', 'mixed'])),
+        fetchDistributorContainerBalances(supabase),
       ]);
 
       const summary = distributors.map(dist => {
         const orderBalance = balances.get(dist.id);
+        const containerBalance = containerBalances.get(dist.id);
         const totalFacturadoOrders = orderBalance?.totalOrders ?? 0;
-
-        const distReceptions = receptions.filter(r => r.distributor_id === dist.id);
-        const totalFacturadoReceptions = distReceptions.reduce((sum, r) => sum + Number(r.charge_amount || 0), 0);
+        const totalFacturadoReceptions = containerBalance?.totalCharges ?? 0;
 
         const totalFacturado = totalFacturadoOrders + totalFacturadoReceptions;
 
         const totalPagadoPedidos = orderBalance?.totalPaid ?? 0;
-
-        const distContainerPayments = containerPayments.filter(cp => cp.distributor_id === dist.id);
-        const totalPagadoContenedores = distContainerPayments.reduce((sum, cp) => {
-          if (cp.payment_type === 'containers') return sum + Number(cp.amount || 0);
-          return sum + Number(cp.container_amount || 0);
-        }, 0);
+        const totalPagadoContenedores = containerBalance?.totalPaid ?? 0;
 
         const totalPagado = totalPagadoPedidos + totalPagadoContenedores;
         const lastOrderPayment = orderBalance?.lastPayment;
-        const lastContainerPayment = distContainerPayments.map(cp => cp.payment_date).filter(Boolean).sort().at(-1);
+        const lastContainerPayment = containerBalance?.lastPayment;
         const lastPayment = [lastOrderPayment, lastContainerPayment].filter(Boolean).sort().reverse()[0] || null;
 
         return {
@@ -484,7 +473,7 @@ export function useUsersAndCxc() {
           totalPagadoContenedores,
           balance: (totalFacturadoOrders - totalPagadoPedidos) + (totalFacturadoReceptions - totalPagadoContenedores),
           orderCount: orderBalance?.orderCount ?? 0,
-          receptionCount: distReceptions.length,
+          receptionCount: containerBalance?.receptionCount ?? 0,
           lastPayment,
         };
       }).filter(d => d.orderCount > 0 || d.receptionCount > 0 || d.balance !== 0);
