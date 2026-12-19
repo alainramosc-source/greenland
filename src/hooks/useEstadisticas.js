@@ -3,6 +3,27 @@ import { useState, useEffect, useMemo } from 'react';
 import { createClient } from '@/utils/supabase/client';
 import { useRouter } from 'next/navigation';
 import * as XLSX from 'xlsx';
+import { fetchAllById } from '@/lib/distributor-order-balances';
+
+const WAREHOUSE_STOCK_PAGE_SIZE = 1000;
+
+async function fetchAllWarehouseStock(supabase) {
+    const rows = [];
+    let from = 0;
+    while (true) {
+        const { data, error } = await supabase
+            .from('warehouse_stock')
+            .select('warehouse_id, product_id, stock_quantity')
+            .order('warehouse_id', { ascending: true })
+            .order('product_id', { ascending: true })
+            .range(from, from + WAREHOUSE_STOCK_PAGE_SIZE - 1);
+        if (error) throw error;
+        if (!data || data.length === 0) return rows;
+        rows.push(...data);
+        if (data.length < WAREHOUSE_STOCK_PAGE_SIZE) return rows;
+        from += WAREHOUSE_STOCK_PAGE_SIZE;
+    }
+}
 
 export function useEstadisticas() {
     const supabase = createClient();
@@ -43,22 +64,42 @@ export function useEstadisticas() {
 
     const fetchAllData = async () => {
         setLoading(true);
-        const [ordersRes, productsRes, profilesRes, itemsRes, whRes, wsRes] = await Promise.all([
-            supabase.from('orders').select('*').order('created_at', { ascending: false }),
-            supabase.from('products').select('*'),
-            supabase.from('profiles').select('*'),
-            supabase.from('order_items').select('*, products(name, sku)'),
-            supabase.from('warehouses').select('*').eq('is_active', true),
-            supabase.from('warehouse_stock').select('*')
-        ]);
-        setOrders(ordersRes.data || []);
-        setProducts(productsRes.data || []);
-        setProfiles(profilesRes.data || []);
-        setOrderItems(itemsRes.data || []);
-        setWarehouses(whRes.data || []);
-        setWarehouseStock(wsRes.data || []);
-        setLoading(false);
+        try {
+            const [ordersData, productsData, profilesData, itemsData, whData, wsData] = await Promise.all([
+                fetchAllById(() => supabase
+                    .from('orders')
+                    .select('id, created_at, confirmed_at, shipped_at, status, total_amount, distributor_id')),
+                fetchAllById(() => supabase
+                    .from('products')
+                    .select('id, name, sku')),
+                fetchAllById(() => supabase
+                    .from('profiles')
+                    .select('id, role, is_active, full_name, city, client_number')),
+                fetchAllById(() => supabase
+                    .from('order_items')
+                    .select('id, order_id, product_id, warehouse_id, quantity, unit_price, subtotal')),
+                fetchAllById(() => supabase
+                    .from('warehouses')
+                    .select('id, name')
+                    .eq('is_active', true)),
+                fetchAllWarehouseStock(supabase)
+            ]);
+            ordersData.sort((a, b) => new Date(b.created_at || 0) - new Date(a.created_at || 0));
+            setOrders(ordersData);
+            setProducts(productsData);
+            setProfiles(profilesData);
+            setOrderItems(itemsData);
+            setWarehouses(whData);
+            setWarehouseStock(wsData);
+        } catch (err) {
+            console.error('Error fetching estadisticas:', err);
+        } finally {
+            setLoading(false);
+        }
     };
+
+    const productById = useMemo(() => new Map(products.map(p => [p.id, p])), [products]);
+    const profileById = useMemo(() => new Map(profiles.map(p => [p.id, p])), [profiles]);
 
     const dateRangeValues = useMemo(() => {
         const now = new Date();
@@ -199,12 +240,12 @@ export function useEstadisticas() {
         });
         return Object.entries(prodMap)
             .map(([id, data]) => {
-                const p = products.find(pr => pr.id === id);
+                const p = productById.get(id);
                 return { name: p?.name || 'Producto', sku: p?.sku || '—', ...data };
             })
             .sort((a, b) => b.revenue - a.revenue)
             .slice(0, 5);
-    }, [filteredOrders, orderItems, products]);
+    }, [filteredOrders, orderItems, productById]);
 
     // --- Top Distributors ---
     const topDistributors = useMemo(() => {
@@ -219,18 +260,18 @@ export function useEstadisticas() {
         });
         return Object.entries(distMap)
             .map(([id, data]) => {
-                const profile = profiles.find(p => p.id === id);
+                const profile = profileById.get(id);
                 return { name: profile?.full_name || 'Desconocido', city: profile?.city || '—', ...data };
             })
             .sort((a, b) => b.revenue - a.revenue)
             .slice(0, 5);
-    }, [filteredOrders, profiles]);
+    }, [filteredOrders, profileById]);
 
     // --- City Heatmap ---
     const cityHeatmap = useMemo(() => {
         const cityMap = {};
         filteredOrders.forEach(order => {
-            const profile = profiles.find(p => p.id === order.distributor_id);
+            const profile = profileById.get(order.distributor_id);
             const city = profile?.city || 'Sin ciudad';
             if (!cityMap[city]) cityMap[city] = { orders: 0, revenue: 0, distributors: new Set() };
             cityMap[city].orders++;
@@ -248,7 +289,7 @@ export function useEstadisticas() {
                 avgTicket: data.orders > 0 ? data.revenue / data.orders : 0
             }))
             .sort((a, b) => b.revenue - a.revenue);
-    }, [filteredOrders, profiles]);
+    }, [filteredOrders, profileById]);
     const maxCityRevenue = Math.max(...cityHeatmap.map(c => c.revenue), 1);
 
     // --- Warehouse Sales ---
@@ -345,12 +386,13 @@ export function useEstadisticas() {
             const oid = item.order_id;
             const qty = Number(item.quantity) || 0;
             const rev = parseFloat(item.subtotal) || (qty * (parseFloat(item.unit_price) || 0));
+            const prod = productById.get(item.product_id);
             unitsByOrder[oid] = (unitsByOrder[oid] || 0) + qty;
             if (!itemsByOrder[oid]) itemsByOrder[oid] = [];
             itemsByOrder[oid].push({
                 product_id: item.product_id,
-                sku: item.products?.sku || products.find(p => p.id === item.product_id)?.sku || '—',
-                name: item.products?.name || products.find(p => p.id === item.product_id)?.name || 'Producto',
+                sku: prod?.sku || '—',
+                name: prod?.name || 'Producto',
                 qty,
                 rev
             });
@@ -384,7 +426,7 @@ export function useEstadisticas() {
             if (!distId) return;
 
             if (!distMap[distId]) {
-                const prof = profiles.find(p => p.id === distId);
+                const prof = profileById.get(distId);
                 distMap[distId] = {
                     id: distId,
                     name: prof?.full_name || 'Distribuidor',
@@ -548,7 +590,7 @@ export function useEstadisticas() {
             monthTotals,
             grandTotals
         };
-    }, [orders, orderItems, profiles, products, includeCurrentMonth, matrixMetric, matrixRange]);
+    }, [orders, orderItems, profiles, productById, profileById, includeCurrentMonth, matrixMetric, matrixRange]);
 
     const filteredMatrixRows = useMemo(() => {
         return distributorMatrixData.rows.filter(r => {
@@ -627,7 +669,7 @@ export function useEstadisticas() {
         a.href = url;
         a.download = `reporte_greenland_${dateRange}.csv`;
         a.click();
-        URL.revokeObjectURL(url);
+        setTimeout(() => URL.revokeObjectURL(url), 60000);
     };
 
     const fmt = (n) => new Intl.NumberFormat('es-MX', { style: 'currency', currency: 'MXN' }).format(n);

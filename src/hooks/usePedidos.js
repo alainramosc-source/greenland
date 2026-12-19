@@ -3,6 +3,14 @@ import { useState, useEffect, useCallback, useMemo } from 'react';
 import * as XLSX from 'xlsx';
 import { createClient } from '@/utils/supabase/client';
 import { todayMX } from '@/utils/formatters';
+import { fetchAllById } from '@/lib/distributor-order-balances';
+
+const ORDER_LIST_COLUMNS =
+  'id, order_number, created_at, status, payment_status, total_amount, distributor_id, notes, profiles:distributor_id(full_name, email, city)';
+
+function sortByCreatedDesc(rows = []) {
+  return [...rows].sort((a, b) => new Date(b.created_at || 0) - new Date(a.created_at || 0));
+}
 
 export const OP_STATUS = {
   pending: { label: 'Pendiente', className: 'bg-amber-100/60 text-amber-700 border-amber-200' },
@@ -39,76 +47,99 @@ export function usePedidos() {
   const supabase = createClient();
 
   const refreshDeliveryOrders = useCallback(async () => {
-    const { data } = await supabase
-      .from('lastmile_orders')
-      .select('*')
-      .eq('delivery_type', 'delivery')
-      .order('created_at', { ascending: false });
-    if (data) setDeliveryOrders(data);
+    try {
+      const data = await fetchAllById(() => supabase
+        .from('lastmile_orders')
+        .select('*')
+        .eq('delivery_type', 'delivery'));
+      setDeliveryOrders(sortByCreatedDesc(data));
+    } catch (err) {
+      console.error('Error fetching delivery orders:', err);
+    }
   }, [supabase]);
 
   useEffect(() => {
+    let active = true;
     async function fetchOrders() {
-      const { data: { user } } = await supabase.auth.getUser();
-      if (!user) { setLoading(false); return; }
+      try {
+        const { data: { user } } = await supabase.auth.getUser();
+        if (!user) {
+          if (active) {
+            setLoading(false);
+            setDeliveryLoading(false);
+          }
+          return;
+        }
 
-      const { data: profile } = await supabase.from('profiles').select('role').eq('id', user.id).single();
-      const actualRole = profile?.role;
-      let adminFlag = actualRole === 'admin';
-      let targetUserId = user.id;
+        const { data: profile } = await supabase.from('profiles').select('role').eq('id', user.id).single();
+        const actualRole = profile?.role;
+        let adminFlag = actualRole === 'admin';
+        let targetUserId = user.id;
 
-      if (adminFlag && typeof window !== 'undefined' && sessionStorage.getItem('test_view_role') === 'distributor') {
-        const simulatedDistId = sessionStorage.getItem('test_view_distributor_id');
-        if (simulatedDistId) {
-          adminFlag = false;
-          targetUserId = simulatedDistId;
+        if (adminFlag && typeof window !== 'undefined' && sessionStorage.getItem('test_view_role') === 'distributor') {
+          const simulatedDistId = sessionStorage.getItem('test_view_distributor_id');
+          if (simulatedDistId) {
+            adminFlag = false;
+            targetUserId = simulatedDistId;
+          }
+        }
+
+        if (active) setIsAdmin(adminFlag);
+
+        const ordersPromise = fetchAllById(() => {
+          let query = supabase
+            .from('orders')
+            .select(ORDER_LIST_COLUMNS);
+          if (!adminFlag) {
+            query = query.eq('distributor_id', targetUserId);
+          }
+          return query;
+        });
+
+        if (adminFlag) {
+          const deliveryPromise = fetchAllById(() => supabase
+            .from('lastmile_orders')
+            .select('*')
+            .eq('delivery_type', 'delivery'));
+
+          const [ordersData, deliveryData] = await Promise.all([ordersPromise, deliveryPromise]);
+          if (active) {
+            setOrders(sortByCreatedDesc(ordersData));
+            setDeliveryOrders(sortByCreatedDesc(deliveryData));
+          }
+        } else {
+          // For distributor view: fetch payments and container charges (same logic as Dashboard)
+          const [ordersData, paymentsData, receptionsData] = await Promise.all([
+            ordersPromise,
+            fetchAllById(() => supabase
+              .from('distributor_payments')
+              .select('id, amount')
+              .eq('distributor_id', targetUserId)
+              .eq('status', 'approved')),
+            fetchAllById(() => supabase
+              .from('container_receptions')
+              .select('id, charge_amount')
+              .eq('distributor_id', targetUserId)
+              .eq('status', 'completed')),
+          ]);
+          if (active) {
+            setOrders(sortByCreatedDesc(ordersData));
+            setDistPayments(paymentsData);
+            const totalCont = receptionsData.reduce((s, r) => s + Number(r.charge_amount || 0), 0);
+            setDistContainerCharges(totalCont);
+          }
+        }
+      } catch (err) {
+        console.error('Error fetching pedidos:', err);
+      } finally {
+        if (active) {
+          setLoading(false);
+          setDeliveryLoading(false);
         }
       }
-
-      setIsAdmin(adminFlag);
-
-      let query = supabase
-        .from('orders')
-        .select('*, profiles:distributor_id(full_name, email, city)')
-        .order('created_at', { ascending: false });
-      if (!adminFlag) {
-        query = query.eq('distributor_id', targetUserId);
-      }
-
-      const { data } = await query;
-      if (data) setOrders(data);
-
-      // For distributor view: fetch payments and container charges (same logic as Dashboard)
-      if (!adminFlag) {
-        const [paymentsRes, receptionsRes] = await Promise.all([
-          supabase.from('distributor_payments')
-            .select('amount')
-            .eq('distributor_id', targetUserId)
-            .eq('status', 'approved'),
-          supabase.from('container_receptions')
-            .select('charge_amount')
-            .eq('distributor_id', targetUserId)
-            .eq('status', 'completed')
-        ]);
-        setDistPayments(paymentsRes.data || []);
-        const totalCont = (receptionsRes.data || []).reduce((s, r) => s + Number(r.charge_amount || 0), 0);
-        setDistContainerCharges(totalCont);
-      }
-
-      setLoading(false);
     }
     fetchOrders();
-
-    async function fetchInitialDeliveryOrders() {
-      const { data } = await supabase
-        .from('lastmile_orders')
-        .select('*')
-        .eq('delivery_type', 'delivery')
-        .order('created_at', { ascending: false });
-      if (data) setDeliveryOrders(data);
-      setDeliveryLoading(false);
-    }
-    fetchInitialDeliveryOrders();
+    return () => { active = false; };
   }, []);
 
   const filteredOrders = useMemo(() => {
@@ -192,10 +223,15 @@ export function usePedidos() {
     if (printOrders.length === 0) { alert('No hay pedidos activos para imprimir.'); return; }
 
     const orderIds = printOrders.map(o => o.id);
-    const { data: items } = await supabase
-      .from('order_items')
-      .select('order_id, quantity, products:product_id(name, sku)')
-      .in('order_id', orderIds);
+    const items = [];
+    for (let i = 0; i < orderIds.length; i += 200) {
+      const batch = orderIds.slice(i, i + 200);
+      const batchItems = await fetchAllById(() => supabase
+        .from('order_items')
+        .select('id, order_id, quantity, products:product_id(name, sku)')
+        .in('order_id', batch));
+      items.push(...batchItems);
+    }
 
     const itemsByOrder = {};
     (items || []).forEach(item => {
