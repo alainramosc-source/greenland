@@ -13,6 +13,7 @@ export default function ConversationList({
   onPlatformFilter,
   hasMoreConversations = false,
   loadingMoreConversations = false,
+  searchingConversations = false,
   onLoadMoreConversations,
 }) {
   return (
@@ -82,7 +83,12 @@ export default function ConversationList({
 
       {/* Conversation List */}
       <div className="flex-1 min-h-0 min-w-0 overflow-y-auto overflow-x-hidden divide-y divide-slate-800/40 custom-scrollbar">
-        {conversations.length === 0 ? (
+        {searchingConversations ? (
+          <div className="flex flex-col items-center justify-center h-full text-slate-400 p-6 text-center gap-2">
+            <div className="w-6 h-6 border-2 border-slate-700 border-l-[#6a9a04] rounded-full animate-spin" />
+            <p className="text-xs font-bold text-slate-300">Buscando en historial...</p>
+          </div>
+        ) : conversations.length === 0 ? (
           <div className="flex flex-col items-center justify-center h-full text-slate-500 p-6 text-center">
             <div className="w-12 h-12 rounded-2xl bg-slate-800/60 flex items-center justify-center mb-3 border border-slate-700/50">
               <MessageCircle className="w-6 h-6 text-slate-400" />

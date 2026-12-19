@@ -1,6 +1,19 @@
 import { useState, useEffect, useRef, useMemo, useCallback } from 'react';
 import { createClient } from '@/utils/supabase/client';
 import { useRouter, useSearchParams } from 'next/navigation';
+import {
+  extractCursor,
+  advancePollCursor,
+  buildCompositeCursorFilter,
+  combineOrFiltersWithAnd,
+  sanitizePostgrestSearch,
+  buildConversationSearchOrFilter,
+  mergeMessagesChronologically,
+  mergeConversationsByRecency,
+  matchesConversationFilters,
+  getPendingStatusMessageIds,
+  applyMessageStatusUpdates,
+} from '@/lib/inbox-sync';
 
 export const PLATFORM_CONFIG = {
   whatsapp: { label: 'WhatsApp', color: '#25D366', icon: '💬', bg: 'bg-green-50', border: 'border-green-200', text: 'text-green-700' },
@@ -80,7 +93,7 @@ const CONV_PAGE_SIZE = 60;
 const MSG_PAGE_SIZE = 60;
 
 const CONV_SELECT = `
-  id, last_message_at, last_message_preview, unread_count, funnel_stage_id, chatbot_active, tags, notes,
+  id, contact_id, last_message_at, last_message_preview, unread_count, funnel_stage_id, chatbot_active, tags, notes,
   inbox_contacts!inner(display_name, phone, email, notes, created_at),
   inbox_channels!inner(platform)
 `;
@@ -90,6 +103,7 @@ const MSG_SELECT = 'id, conversation_id, direction, content, content_type, media
 function mapConversationRow(c) {
   return {
     id: c.id,
+    contact_id: c.contact_id,
     contact_name: c.inbox_contacts?.display_name,
     contact_phone: c.inbox_contacts?.phone,
     contact_email: c.inbox_contacts?.email,
@@ -111,12 +125,21 @@ export function useInbox() {
   const router = useRouter();
   const searchParams = useSearchParams();
 
-  // State
+  // Core state
   const [loading, setLoading] = useState(true);
+  const [authReady, setAuthReady] = useState(false);
   const [hasChannels, setHasChannels] = useState(false);
   const [conversations, setConversations] = useState([]);
   const [hasMoreConversations, setHasMoreConversations] = useState(false);
   const [loadingMoreConversations, setLoadingMoreConversations] = useState(false);
+
+  // Server-backed filtered/searched conversations state
+  const [filteredServerConvs, setFilteredServerConvs] = useState([]);
+  const [hasMoreFilteredConvs, setHasMoreFilteredConvs] = useState(false);
+  const [searchingConversations, setSearchingConversations] = useState(false);
+  const [unreadTotal, setUnreadTotal] = useState(0);
+
+  // Active chat & messages state
   const [activeConversation, setActiveConversation] = useState(null);
   const [messages, setMessages] = useState([]);
   const [hasMoreMessages, setHasMoreMessages] = useState(false);
@@ -127,13 +150,6 @@ export function useInbox() {
   const [showUnreadOnly, setShowUnreadOnly] = useState(false);
   const [showMobileChat, setShowMobileChat] = useState(false);
 
-  // Refs for cached auth & incremental polling cursors (prevents repeated full-table Disk IO scans)
-  const authCtxRef = useRef({ userId: null, isAdmin: false });
-  const conversationsRef = useRef([]);
-  conversationsRef.current = conversations;
-  const messagesRef = useRef([]);
-  messagesRef.current = messages;
-
   // View mode: list or funnel
   const [viewMode, setViewMode] = useState('list');
   const [funnelStages, setFunnelStages] = useState([]);
@@ -142,7 +158,109 @@ export function useInbox() {
   const [dragOverStage, setDragOverStage] = useState(null);
   const [showSalePanel, setShowSalePanel] = useState(false);
 
-  // Fetch user and conversations
+  // Refs for cached auth, authoritative poll cursors, and race-condition guards
+  const authCtxRef = useRef({ userId: null, isAdmin: false });
+  const conversationsRef = useRef([]);
+  conversationsRef.current = conversations;
+  const filteredServerConvsRef = useRef([]);
+  filteredServerConvsRef.current = filteredServerConvs;
+  const messagesRef = useRef([]);
+  messagesRef.current = messages;
+  const activeConvIdRef = useRef(null);
+  activeConvIdRef.current = activeConversation?.id || null;
+  const activeFiltersRef = useRef({ hasActiveFilter: false, searchTerm: '', platformFilter: null, showUnreadOnly: false });
+
+  // Monotonic counters to discard stale async responses when switching chats or filters
+  const activeChatSessionRef = useRef(0);
+  const filterRequestIdRef = useRef(0);
+
+  // Authoritative server-confirmed incremental poll cursors (NEVER advanced by Realtime!)
+  const convPollCursorRef = useRef(null);
+  const msgPollCursorRef = useRef(null);
+  const msgInitialLoadedRef = useRef(false);
+
+  const hasActiveFilter = Boolean(searchTerm.trim() || platformFilter || showUnreadOnly);
+  activeFiltersRef.current = { hasActiveFilter, searchTerm, platformFilter, showUnreadOnly };
+  const isDemoMode = useMemo(
+    () => conversations.some(c => String(c.id).startsWith('demo-')),
+    [conversations]
+  );
+
+  // Lightweight query to compute true unread count across ALL conversations in DB (not just loaded 60)
+  const refreshUnreadTotal = useCallback(async () => {
+    const { userId, isAdmin } = authCtxRef.current;
+    if (!userId) return;
+    try {
+      let q = supabase
+        .from('inbox_conversations')
+        .select('id, unread_count')
+        .gt('unread_count', 0);
+      if (!isAdmin) q = q.eq('distributor_id', userId);
+      const { data } = await q;
+      if (data) {
+        setUnreadTotal(data.reduce((sum, r) => sum + (Number(r.unread_count) || 0), 0));
+      }
+    } catch (e) {}
+  }, [supabase]);
+
+  // Shared server-backed conversation page fetcher with composite (last_message_at, id) cursor
+  const fetchConversationsPage = useCallback(async ({
+    userId,
+    isAdmin,
+    search = '',
+    platform = null,
+    unreadOnly = false,
+    beforeCursor = null,
+  }) => {
+    const cleanSearch = sanitizePostgrestSearch(search);
+    let searchOrFilter = null;
+
+    if (cleanSearch) {
+      const { data: matchedContacts } = await supabase
+        .from('inbox_contacts')
+        .select('id')
+        .or(`display_name.ilike."%${cleanSearch}%",phone.ilike."%${cleanSearch}%"`)
+        .order('created_at', { ascending: false })
+        .limit(200);
+      const contactIds = (matchedContacts || []).map(c => c.id);
+      searchOrFilter = buildConversationSearchOrFilter(cleanSearch, contactIds);
+    }
+
+    const cursorOrFilter = buildCompositeCursorFilter('last_message_at', beforeCursor, 'before');
+    const combinedOr = combineOrFiltersWithAnd(searchOrFilter, cursorOrFilter);
+
+    let query = supabase
+      .from('inbox_conversations')
+      .select(CONV_SELECT)
+      .order('last_message_at', { ascending: false })
+      .order('id', { ascending: false })
+      .limit(CONV_PAGE_SIZE + 1);
+
+    if (!isAdmin) query = query.eq('distributor_id', userId);
+    if (platform) query = query.eq('inbox_channels.platform', platform);
+    if (unreadOnly) query = query.gt('unread_count', 0);
+    if (combinedOr) query = query.or(combinedOr);
+
+    const { data, error } = await query;
+    if (error) throw error;
+
+    const rawRows = data || [];
+    const hasMore = rawRows.length > CONV_PAGE_SIZE;
+    const pageRaw = hasMore ? rawRows.slice(0, CONV_PAGE_SIZE) : rawRows;
+    return {
+      rawRows: pageRaw,
+      mapped: pageRaw.map(mapConversationRow),
+      hasMore,
+    };
+  }, [supabase]);
+
+  // Helper to update a conversation across both main & filtered lists
+  const patchConversationInLists = useCallback((convId, updater) => {
+    setConversations(prev => prev.map(c => (c.id === convId ? updater(c) : c)));
+    setFilteredServerConvs(prev => prev.map(c => (c.id === convId ? updater(c) : c)));
+  }, []);
+
+  // Fetch user and initial conversations + Realtime + authoritative incremental poll
   useEffect(() => {
     async function init() {
       try {
@@ -152,6 +270,7 @@ export function useInbox() {
         const { data: profile } = await supabase.from('profiles').select('role').eq('id', user.id).single();
         const isAdmin = profile?.role === 'admin';
         authCtxRef.current = { userId: user.id, isAdmin };
+        setAuthReady(true);
 
         let channelQuery = supabase
           .from('inbox_channels')
@@ -162,25 +281,20 @@ export function useInbox() {
         const { data: channelData } = await channelQuery;
         setHasChannels(channelData && channelData.length > 0);
 
-        let convQuery = supabase
-          .from('inbox_conversations')
-          .select(CONV_SELECT)
-          .order('last_message_at', { ascending: false })
-          .limit(CONV_PAGE_SIZE + 1);
-        if (!isAdmin) convQuery = convQuery.eq('distributor_id', user.id);
-        const { data: convData } = await convQuery;
+        const [{ rawRows, mapped: initialMapped, hasMore }] = await Promise.all([
+          fetchConversationsPage({ userId: user.id, isAdmin }),
+          refreshUnreadTotal(),
+        ]);
 
-        if (convData && convData.length > 0) {
-          const hasMore = convData.length > CONV_PAGE_SIZE;
-          const pageRows = hasMore ? convData.slice(0, CONV_PAGE_SIZE) : convData;
-          let mapped = pageRows.map(mapConversationRow);
+        if (initialMapped.length > 0) {
+          let mapped = initialMapped;
+          convPollCursorRef.current = advancePollCursor(null, rawRows, 'last_message_at');
           setHasMoreConversations(hasMore);
 
           const convParam = searchParams.get('conv');
           if (convParam) {
             let target = mapped.find(c => c.id === convParam);
             if (!target) {
-              // Deep-linked older conversation not in top 60 -> load it individually
               let singleQ = supabase
                 .from('inbox_conversations')
                 .select(CONV_SELECT)
@@ -201,7 +315,9 @@ export function useInbox() {
         } else {
           setHasMoreConversations(false);
           if (isAdmin) {
-            setConversations(getDemoConversations());
+            const demos = getDemoConversations();
+            setConversations(demos);
+            setUnreadTotal(demos.reduce((s, c) => s + (c.unread_count || 0), 0));
           }
         }
 
@@ -241,7 +357,9 @@ export function useInbox() {
           if (fbUser) {
             const { data: fbProfile } = await supabase.from('profiles').select('role').eq('id', fbUser.id).single();
             if (fbProfile?.role === 'admin') {
-              setConversations(getDemoConversations());
+              const demos = getDemoConversations();
+              setConversations(demos);
+              setUnreadTotal(demos.reduce((s, c) => s + (c.unread_count || 0), 0));
             }
           }
         } catch (_) {}
@@ -251,7 +369,7 @@ export function useInbox() {
     }
     init();
 
-    // Realtime conversation updates
+    // Realtime conversation updates (NEVER advances convPollCursorRef!)
     const convChannel = supabase
       .channel('inbox-conversations-realtime')
       .on('postgres_changes', {
@@ -259,65 +377,107 @@ export function useInbox() {
         schema: 'public',
         table: 'inbox_conversations',
       }, async (payload) => {
+        const { userId, isAdmin } = authCtxRef.current;
+        if (!userId) return;
+        if (!isAdmin && payload.new?.distributor_id && payload.new.distributor_id !== userId) return;
+
         if (payload.eventType === 'INSERT') {
-          const { data: newConv } = await supabase
+          let singleQ = supabase
             .from('inbox_conversations')
             .select(CONV_SELECT)
-            .eq('id', payload.new.id)
-            .single();
+            .eq('id', payload.new.id);
+          if (!isAdmin) singleQ = singleQ.eq('distributor_id', userId);
+          const { data: newConv } = await singleQ.maybeSingle();
           if (newConv) {
             const mapped = mapConversationRow(newConv);
-            setConversations(prev => [mapped, ...prev.filter(c => c.id !== mapped.id)]);
+            setConversations(prev => mergeConversationsByRecency(
+              prev.filter(c => !String(c.id).startsWith('demo-')),
+              [mapped]
+            ));
+            if (activeFiltersRef.current.hasActiveFilter && matchesConversationFilters(mapped, activeFiltersRef.current)) {
+              setFilteredServerConvs(prev => mergeConversationsByRecency(prev, [mapped]));
+            }
+            refreshUnreadTotal();
           }
         } else if (payload.eventType === 'UPDATE') {
-          setConversations(prev => {
-            const exists = prev.some(c => c.id === payload.new.id);
-            if (!exists) return prev;
-            const updated = prev.map(c => {
-              if (c.id !== payload.new.id) return c;
-              return {
-                ...c,
-                last_message_at: payload.new.last_message_at,
-                last_message_preview: payload.new.last_message_preview,
-                unread_count: payload.new.unread_count,
-                funnel_stage_id: payload.new.funnel_stage_id,
-              };
-            });
-            return updated.sort((a, b) => new Date(b.last_message_at || 0) - new Date(a.last_message_at || 0));
-          });
+          const existingConv = conversationsRef.current.find(c => c.id === payload.new.id);
+          if (existingConv) {
+            const patch = {
+              id: payload.new.id,
+              last_message_at: payload.new.last_message_at,
+              last_message_preview: payload.new.last_message_preview,
+              unread_count: payload.new.unread_count,
+              funnel_stage_id: payload.new.funnel_stage_id,
+            };
+            const mergedConv = { ...existingConv, ...patch };
+            setConversations(prev => mergeConversationsByRecency(prev, [patch]));
+            if (activeFiltersRef.current.hasActiveFilter) {
+              setFilteredServerConvs(prev => {
+                const alreadyInFiltered = prev.some(c => c.id === payload.new.id);
+                if (alreadyInFiltered) {
+                  return mergeConversationsByRecency(prev, [patch]);
+                }
+                if (matchesConversationFilters(mergedConv, activeFiltersRef.current)) {
+                  return mergeConversationsByRecency(prev, [mergedConv]);
+                }
+                return prev;
+              });
+            }
+          } else {
+            // An older conversation outside the first 60 became active again -> fetch single row by PK
+            let singleQ = supabase
+              .from('inbox_conversations')
+              .select(CONV_SELECT)
+              .eq('id', payload.new.id);
+            if (!isAdmin) singleQ = singleQ.eq('distributor_id', userId);
+            const { data: revivedConv } = await singleQ.maybeSingle();
+            if (revivedConv) {
+              const mapped = mapConversationRow(revivedConv);
+              setConversations(prev => mergeConversationsByRecency(
+                prev.filter(c => !String(c.id).startsWith('demo-')),
+                [mapped]
+              ));
+              if (activeFiltersRef.current.hasActiveFilter && matchesConversationFilters(mapped, activeFiltersRef.current)) {
+                setFilteredServerConvs(prev => mergeConversationsByRecency(prev, [mapped]));
+              }
+            }
+          }
+          refreshUnreadTotal();
         }
       })
       .subscribe();
 
-    // Lightweight incremental fallback (every 20s, ONLY fetches conversations updated after newest loaded timestamp -> 0 rows when idle!)
+    // Authoritative incremental fallback (every 20s): uses server-confirmed composite (last_message_at, id) cursor
     const pollInterval = setInterval(async () => {
       if (document.visibilityState === 'hidden') return;
       const { userId, isAdmin } = authCtxRef.current;
       if (!userId) return;
       try {
-        const currentList = conversationsRef.current.filter(c => !String(c.id).startsWith('demo-'));
-        const latestAt = currentList[0]?.last_message_at || null;
-
+        const afterFilter = buildCompositeCursorFilter('last_message_at', convPollCursorRef.current, 'after');
         let pollQuery = supabase
           .from('inbox_conversations')
           .select(CONV_SELECT)
-          .order('last_message_at', { ascending: false })
-          .limit(30);
+          .order('last_message_at', { ascending: true })
+          .order('id', { ascending: true })
+          .limit(50);
         if (!isAdmin) pollQuery = pollQuery.eq('distributor_id', userId);
-        if (latestAt) pollQuery = pollQuery.gt('last_message_at', latestAt);
+        if (afterFilter) pollQuery = pollQuery.or(afterFilter);
 
         const { data: freshConvs } = await pollQuery;
         if (freshConvs && freshConvs.length > 0) {
+          convPollCursorRef.current = advancePollCursor(convPollCursorRef.current, freshConvs, 'last_message_at');
           const freshMapped = freshConvs.map(mapConversationRow);
-          setConversations(prev => {
-            const byId = new Map(prev.map(c => [c.id, c]));
-            for (const fc of freshMapped) {
-              byId.set(fc.id, { ...(byId.get(fc.id) || {}), ...fc });
+          setConversations(prev => mergeConversationsByRecency(
+            prev.filter(c => !String(c.id).startsWith('demo-')),
+            freshMapped
+          ));
+          if (activeFiltersRef.current.hasActiveFilter) {
+            const matchingFresh = freshMapped.filter(c => matchesConversationFilters(c, activeFiltersRef.current));
+            if (matchingFresh.length > 0) {
+              setFilteredServerConvs(prev => mergeConversationsByRecency(prev, matchingFresh));
             }
-            return Array.from(byId.values()).sort(
-              (a, b) => new Date(b.last_message_at || 0) - new Date(a.last_message_at || 0)
-            );
-          });
+          }
+          refreshUnreadTotal();
         }
       } catch (e) {}
     }, 20000);
@@ -328,141 +488,226 @@ export function useInbox() {
     };
   }, []);
 
-  // Load older conversations on demand ("Cargar más conversaciones")
-  const loadMoreConversations = useCallback(async () => {
-    if (loadingMoreConversations || !hasMoreConversations) return;
-    const { userId, isAdmin } = authCtxRef.current;
-    if (!userId) return;
-    const realConvs = conversationsRef.current.filter(c => !String(c.id).startsWith('demo-'));
-    const oldestAt = realConvs[realConvs.length - 1]?.last_message_at;
-    if (!oldestAt) {
-      setHasMoreConversations(false);
+  // Server-side search & filter execution (searches ALL conversations in Supabase, not just loaded 60)
+  useEffect(() => {
+    if (!authReady) return;
+    const requestId = ++filterRequestIdRef.current;
+
+    if (!hasActiveFilter) {
+      setFilteredServerConvs([]);
+      setHasMoreFilteredConvs(false);
+      setSearchingConversations(false);
       return;
     }
 
+    if (isDemoMode) {
+      setSearchingConversations(false);
+      setHasMoreFilteredConvs(false);
+      return;
+    }
+
+    const { userId, isAdmin } = authCtxRef.current;
+    if (!userId) return;
+
+    const delayMs = searchTerm.trim() ? 250 : 0;
+    setSearchingConversations(true);
+
+    const timer = setTimeout(async () => {
+      try {
+        const { mapped, hasMore } = await fetchConversationsPage({
+          userId,
+          isAdmin,
+          search: searchTerm,
+          platform: platformFilter,
+          unreadOnly: showUnreadOnly,
+        });
+        if (filterRequestIdRef.current !== requestId) return;
+        setFilteredServerConvs(mapped);
+        setHasMoreFilteredConvs(hasMore);
+      } catch (err) {
+        if (filterRequestIdRef.current !== requestId) return;
+        console.error('Error searching conversations:', err);
+      } finally {
+        if (filterRequestIdRef.current === requestId) {
+          setSearchingConversations(false);
+        }
+      }
+    }, delayMs);
+
+    return () => clearTimeout(timer);
+  }, [authReady, hasActiveFilter, isDemoMode, searchTerm, platformFilter, showUnreadOnly, fetchConversationsPage]);
+
+  // Load older conversations on demand ("Cargar más conversaciones") using composite (last_message_at, id) cursor
+  const loadMoreConversations = useCallback(async () => {
+    const activeMoreFlag = hasActiveFilter ? hasMoreFilteredConvs : hasMoreConversations;
+    if (loadingMoreConversations || !activeMoreFlag || isDemoMode) return;
+    const { userId, isAdmin } = authCtxRef.current;
+    if (!userId) return;
+
+    const sourceList = hasActiveFilter
+      ? filteredServerConvsRef.current
+      : conversationsRef.current.filter(c => !String(c.id).startsWith('demo-'));
+    const beforeCursor = extractCursor(sourceList[sourceList.length - 1], 'last_message_at');
+    if (!beforeCursor) {
+      if (hasActiveFilter) setHasMoreFilteredConvs(false);
+      else setHasMoreConversations(false);
+      return;
+    }
+
+    const requestFilterId = filterRequestIdRef.current;
     setLoadingMoreConversations(true);
     try {
-      let q = supabase
-        .from('inbox_conversations')
-        .select(CONV_SELECT)
-        .lt('last_message_at', oldestAt)
-        .order('last_message_at', { ascending: false })
-        .limit(CONV_PAGE_SIZE + 1);
-      if (!isAdmin) q = q.eq('distributor_id', userId);
-      const { data } = await q;
-      const rows = data || [];
-      const more = rows.length > CONV_PAGE_SIZE;
-      const pageRows = more ? rows.slice(0, CONV_PAGE_SIZE) : rows;
-      setHasMoreConversations(more);
-      if (pageRows.length > 0) {
-        const mapped = pageRows.map(mapConversationRow);
-        setConversations(prev => {
-          const existingIds = new Set(prev.map(c => c.id));
-          return [...prev, ...mapped.filter(c => !existingIds.has(c.id))];
-        });
+      const { mapped, hasMore } = await fetchConversationsPage({
+        userId,
+        isAdmin,
+        search: hasActiveFilter ? searchTerm : '',
+        platform: hasActiveFilter ? platformFilter : null,
+        unreadOnly: hasActiveFilter ? showUnreadOnly : false,
+        beforeCursor,
+      });
+      if (hasActiveFilter && filterRequestIdRef.current !== requestFilterId) return;
+
+      if (hasActiveFilter) {
+        setHasMoreFilteredConvs(hasMore);
+        if (mapped.length > 0) {
+          setFilteredServerConvs(prev => mergeConversationsByRecency(prev, mapped));
+        }
+      } else {
+        setHasMoreConversations(hasMore);
+        if (mapped.length > 0) {
+          setConversations(prev => mergeConversationsByRecency(prev, mapped));
+        }
       }
     } catch (err) {
       console.error('Error loading more conversations:', err);
     } finally {
       setLoadingMoreConversations(false);
     }
-  }, [loadingMoreConversations, hasMoreConversations, supabase]);
+  }, [
+    hasActiveFilter,
+    hasMoreFilteredConvs,
+    hasMoreConversations,
+    loadingMoreConversations,
+    isDemoMode,
+    searchTerm,
+    platformFilter,
+    showUnreadOnly,
+    fetchConversationsPage,
+  ]);
 
-  // Load latest 60 messages when active conversation changes + Realtime + zero-IO incremental fallback
+  // Load latest 60 messages on active conversation change + Realtime + authoritative incremental poll & status sync
   useEffect(() => {
-    if (!activeConversation) {
-      setMessages([]);
-      setHasMoreMessages(false);
+    const requestSession = ++activeChatSessionRef.current;
+    const requestConvId = activeConversation?.id || null;
+    msgPollCursorRef.current = null;
+    msgInitialLoadedRef.current = false;
+
+    // Immediately clear previous conversation's messages & pagination state to prevent cross-chat mixing
+    setMessages([]);
+    setHasMoreMessages(false);
+    setLoadingOlderMessages(false);
+
+    if (!requestConvId) {
       return;
     }
 
-    if (activeConversation.id?.startsWith('demo-')) {
-      setMessages(activeConversation.id === 'demo-1' ? getDemoMessages() : []);
-      setHasMoreMessages(false);
+    if (requestConvId.startsWith('demo-')) {
+      setMessages(requestConvId === 'demo-1' ? getDemoMessages() : []);
       return;
     }
 
     let cancelled = false;
+    const isStale = () =>
+      cancelled ||
+      activeChatSessionRef.current !== requestSession ||
+      activeConvIdRef.current !== requestConvId;
+
     async function fetchLatestMessages() {
-      const { data } = await supabase
+      const { data, error } = await supabase
         .from('inbox_messages')
         .select(MSG_SELECT)
-        .eq('conversation_id', activeConversation.id)
+        .eq('conversation_id', requestConvId)
         .order('created_at', { ascending: false })
+        .order('id', { ascending: false })
         .limit(MSG_PAGE_SIZE + 1);
-      if (cancelled) return;
+      if (isStale()) return;
+      if (error) {
+        console.error('Error fetching messages:', error);
+        return;
+      }
       const rows = data || [];
       const hasMore = rows.length > MSG_PAGE_SIZE;
       const pageRows = (hasMore ? rows.slice(0, MSG_PAGE_SIZE) : rows).reverse();
+
+      msgPollCursorRef.current = advancePollCursor(null, pageRows, 'created_at');
+      msgInitialLoadedRef.current = true;
       setHasMoreMessages(hasMore);
-      setMessages(pageRows);
+      setMessages(prev => mergeMessagesChronologically(prev, pageRows, { expectedConversationId: requestConvId }));
     }
     fetchLatestMessages();
 
+    // Realtime INSERT/UPDATE (NEVER advances msgPollCursorRef!)
     const channel = supabase
-      .channel(`messages-${activeConversation.id}`)
+      .channel(`messages-${requestConvId}`)
       .on('postgres_changes', {
         event: 'INSERT',
         schema: 'public',
         table: 'inbox_messages',
-        filter: `conversation_id=eq.${activeConversation.id}`,
+        filter: `conversation_id=eq.${requestConvId}`,
       }, (payload) => {
-        setMessages(prev => {
-          if (prev.some(m => m.id === payload.new.id)) return prev;
-          const optIdx = prev.findIndex(m => m.id?.startsWith('opt-') && m.content === payload.new.content && m.direction === payload.new.direction);
-          if (optIdx >= 0) {
-            const updated = [...prev];
-            updated[optIdx] = payload.new;
-            return updated;
-          }
-          return [...prev, payload.new];
-        });
+        if (isStale()) return;
+        setMessages(prev => mergeMessagesChronologically(prev, [payload.new], { expectedConversationId: requestConvId }));
       })
       .on('postgres_changes', {
         event: 'UPDATE',
         schema: 'public',
         table: 'inbox_messages',
-        filter: `conversation_id=eq.${activeConversation.id}`,
+        filter: `conversation_id=eq.${requestConvId}`,
       }, (payload) => {
-        setMessages(prev => prev.map(m => (m.id === payload.new.id ? { ...m, ...payload.new } : m)));
+        if (isStale()) return;
+        setMessages(prev => mergeMessagesChronologically(prev, [payload.new], { expectedConversationId: requestConvId }));
       })
       .subscribe();
 
-    // Incremental fallback (every 10s, ONLY fetches messages newer than last persisted message -> 0 rows when idle!)
+    // Authoritative incremental fallback + outbound status reconciliation (every 10s when visible)
     const msgPoll = setInterval(async () => {
       if (document.visibilityState === 'hidden') return;
-      try {
-        const persisted = messagesRef.current.filter(m => m.id && !String(m.id).startsWith('opt-'));
-        const lastCreatedAt = persisted[persisted.length - 1]?.created_at || null;
+      if (isStale() || !msgInitialLoadedRef.current) return;
 
-        let q = supabase
+      try {
+        const afterFilter = buildCompositeCursorFilter('created_at', msgPollCursorRef.current, 'after');
+        let newMsgsQuery = supabase
           .from('inbox_messages')
           .select(MSG_SELECT)
-          .eq('conversation_id', activeConversation.id)
+          .eq('conversation_id', requestConvId)
           .order('created_at', { ascending: true })
+          .order('id', { ascending: true })
           .limit(50);
-        if (lastCreatedAt) {
-          q = q.gt('created_at', lastCreatedAt);
+        if (afterFilter) {
+          newMsgsQuery = newMsgsQuery.or(afterFilter);
         }
-        const { data } = await q;
-        if (data && data.length > 0) {
-          setMessages(prev => {
-            const next = [...prev];
-            let changed = false;
-            for (const incoming of data) {
-              if (next.some(m => m.id === incoming.id)) continue;
-              const optIdx = next.findIndex(
-                m => m.id?.startsWith('opt-') && m.content === incoming.content && m.direction === incoming.direction
-              );
-              if (optIdx >= 0) {
-                next[optIdx] = incoming;
-              } else {
-                next.push(incoming);
-              }
-              changed = true;
-            }
-            return changed ? next : prev;
-          });
+
+        const pendingStatusIds = getPendingStatusMessageIds(messagesRef.current, 30);
+        const statusPromise = pendingStatusIds.length > 0
+          ? supabase
+              .from('inbox_messages')
+              .select('id, status')
+              .eq('conversation_id', requestConvId)
+              .in('id', pendingStatusIds)
+          : Promise.resolve({ data: null });
+
+        const [newMsgsRes, statusRes] = await Promise.all([newMsgsQuery, statusPromise]);
+        if (isStale()) return;
+
+        const incoming = newMsgsRes.data || [];
+        if (incoming.length > 0) {
+          msgPollCursorRef.current = advancePollCursor(msgPollCursorRef.current, incoming, 'created_at');
+          setMessages(prev => mergeMessagesChronologically(prev, incoming, { expectedConversationId: requestConvId }));
+        }
+
+        const statusRows = statusRes.data || [];
+        if (statusRows.length > 0) {
+          setMessages(prev => applyMessageStatusUpdates(prev, statusRows));
         }
       } catch (e) {}
     }, 10000);
@@ -474,85 +719,110 @@ export function useInbox() {
     };
   }, [activeConversation?.id]);
 
-  // Load older messages for the open chat on demand ("Cargar mensajes anteriores")
+  // Load older messages on demand with composite (created_at, id) cursor + strict session guard
   const loadOlderMessages = useCallback(async () => {
-    if (!activeConversation || activeConversation.id?.startsWith('demo-')) return;
+    const requestConvId = activeConversation?.id || null;
+    if (!requestConvId || requestConvId.startsWith('demo-')) return;
     if (loadingOlderMessages || !hasMoreMessages) return;
-    const oldest = messagesRef.current.find(m => m.id && !String(m.id).startsWith('opt-') && m.created_at);
-    if (!oldest?.created_at) {
+
+    const oldest = messagesRef.current.find(
+      m => m.id && !String(m.id).startsWith('opt-') && m.created_at
+    );
+    const beforeCursor = extractCursor(oldest, 'created_at');
+    if (!beforeCursor) {
       setHasMoreMessages(false);
       return;
     }
 
+    const requestSession = activeChatSessionRef.current;
+    const isStale = () =>
+      activeChatSessionRef.current !== requestSession ||
+      activeConvIdRef.current !== requestConvId;
+
     setLoadingOlderMessages(true);
     try {
-      const { data } = await supabase
+      const beforeFilter = buildCompositeCursorFilter('created_at', beforeCursor, 'before');
+      const { data, error } = await supabase
         .from('inbox_messages')
         .select(MSG_SELECT)
-        .eq('conversation_id', activeConversation.id)
-        .lt('created_at', oldest.created_at)
+        .eq('conversation_id', requestConvId)
+        .or(beforeFilter)
         .order('created_at', { ascending: false })
+        .order('id', { ascending: false })
         .limit(MSG_PAGE_SIZE + 1);
+
+      if (isStale()) return;
+      if (error) throw error;
+
       const rows = data || [];
       const more = rows.length > MSG_PAGE_SIZE;
       const olderPage = (more ? rows.slice(0, MSG_PAGE_SIZE) : rows).reverse();
       setHasMoreMessages(more);
       if (olderPage.length > 0) {
-        setMessages(prev => {
-          const existingIds = new Set(prev.map(m => m.id));
-          const uniqueOlder = olderPage.filter(m => !existingIds.has(m.id));
-          return uniqueOlder.length > 0 ? [...uniqueOlder, ...prev] : prev;
-        });
+        setMessages(prev => mergeMessagesChronologically(prev, olderPage, { expectedConversationId: requestConvId }));
       }
     } catch (err) {
-      console.error('Error loading older messages:', err);
+      if (!isStale()) {
+        console.error('Error loading older messages:', err);
+      }
     } finally {
-      setLoadingOlderMessages(false);
+      if (activeChatSessionRef.current === requestSession) {
+        setLoadingOlderMessages(false);
+      }
     }
-  }, [activeConversation, loadingOlderMessages, hasMoreMessages, supabase]);
+  }, [activeConversation?.id, loadingOlderMessages, hasMoreMessages, supabase]);
 
-  // Filter conversations
+  // Displayed conversations (server-backed when filtered/searched; demo mode falls back to local filter)
   const filteredConversations = useMemo(() => {
+    if (!hasActiveFilter) return conversations;
+    if (!isDemoMode) return filteredServerConvs;
     return conversations.filter(c => {
       const matchSearch = !searchTerm ||
         c.contact_name?.toLowerCase().includes(searchTerm.toLowerCase()) ||
+        c.contact_phone?.toLowerCase().includes(searchTerm.toLowerCase()) ||
         c.last_message_preview?.toLowerCase().includes(searchTerm.toLowerCase());
       const matchPlatform = !platformFilter || c.platform === platformFilter;
       const matchUnread = !showUnreadOnly || (c.unread_count || 0) > 0;
       return matchSearch && matchPlatform && matchUnread;
     });
-  }, [conversations, searchTerm, platformFilter, showUnreadOnly]);
+  }, [hasActiveFilter, isDemoMode, conversations, filteredServerConvs, searchTerm, platformFilter, showUnreadOnly]);
+
+  const effectiveHasMoreConversations = hasActiveFilter ? hasMoreFilteredConvs : hasMoreConversations;
 
   // Toggle chatbot
   const handleToggleBot = useCallback(async () => {
     if (!activeConversation || activeConversation.id?.startsWith('demo-')) return;
+    const convId = activeConversation.id;
     const newState = !activeConversation.chatbot_active;
-    
-    setActiveConversation(prev => ({ ...prev, chatbot_active: newState }));
-    setConversations(prev => prev.map(c => c.id === activeConversation.id ? { ...c, chatbot_active: newState } : c));
-    
+
+    setActiveConversation(prev => (prev?.id === convId ? { ...prev, chatbot_active: newState } : prev));
+    patchConversationInLists(convId, c => ({ ...c, chatbot_active: newState }));
+
     await supabase
       .from('inbox_conversations')
       .update({ chatbot_active: newState })
-      .eq('id', activeConversation.id);
-  }, [activeConversation, supabase]);
+      .eq('id', convId);
+  }, [activeConversation, supabase, patchConversationInLists]);
 
-  // Send text message
+  // Send text message (session-guarded against fast chat switching)
   const handleSendMessage = useCallback(async (content) => {
     if (!activeConversation) return;
+    const targetConvId = activeConversation.id;
+    const requestSession = activeChatSessionRef.current;
 
-    if (activeConversation.chatbot_active && !activeConversation.id?.startsWith('demo-')) {
-      setActiveConversation(prev => ({ ...prev, chatbot_active: false }));
-      setConversations(prev => prev.map(c => c.id === activeConversation.id ? { ...c, chatbot_active: false } : c));
+    if (activeConversation.chatbot_active && !targetConvId?.startsWith('demo-')) {
+      setActiveConversation(prev => (prev?.id === targetConvId ? { ...prev, chatbot_active: false } : prev));
+      patchConversationInLists(targetConvId, c => ({ ...c, chatbot_active: false }));
       await supabase
         .from('inbox_conversations')
         .update({ chatbot_active: false })
-        .eq('id', activeConversation.id);
+        .eq('id', targetConvId);
     }
 
-    if (activeConversation.id?.startsWith('demo-')) {
+    if (targetConvId?.startsWith('demo-')) {
       const newMsg = {
         id: `msg-${Date.now()}`,
+        conversation_id: targetConvId,
         direction: 'outbound',
         content,
         content_type: 'text',
@@ -562,8 +832,10 @@ export function useInbox() {
       setMessages(prev => [...prev, newMsg]);
 
       setTimeout(() => {
+        if (activeChatSessionRef.current !== requestSession) return;
         setMessages(prev => [...prev, {
           id: `msg-${Date.now() + 1}`,
+          conversation_id: targetConvId,
           direction: 'inbound',
           content: '¡Gracias! Lo voy a considerar. 😊',
           content_type: 'text',
@@ -577,6 +849,7 @@ export function useInbox() {
     const optimisticId = `opt-${Date.now()}`;
     const optimisticMsg = {
       id: optimisticId,
+      conversation_id: targetConvId,
       direction: 'outbound',
       content,
       content_type: 'text',
@@ -590,7 +863,7 @@ export function useInbox() {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          conversation_id: activeConversation.id,
+          conversation_id: targetConvId,
           content,
           content_type: 'text',
         }),
@@ -598,40 +871,53 @@ export function useInbox() {
       if (!res.ok) {
         const err = await res.json();
         console.error('Send error:', err);
-        setMessages(prev => prev.map(m => m.id === optimisticId ? { ...m, status: 'failed' } : m));
+        if (activeChatSessionRef.current === requestSession) {
+          setMessages(prev => prev.map(m => m.id === optimisticId ? { ...m, status: 'failed' } : m));
+        }
         alert(`⚠️ Error al enviar mensaje:\n${err.detail || err.error || 'Error desconocido'}\n\nPlataforma: ${err.platform || 'N/A'}`);
       } else {
         const data = await res.json();
-        if (data.message) {
-          setMessages(prev => prev.map(m => m.id === optimisticId ? { ...data.message } : m));
-        } else {
-          setMessages(prev => prev.map(m => m.id === optimisticId ? { ...m, status: 'sent' } : m));
+        if (activeChatSessionRef.current === requestSession) {
+          if (data.message) {
+            setMessages(prev => mergeMessagesChronologically(
+              prev.filter(m => m.id !== optimisticId),
+              [data.message],
+              { expectedConversationId: targetConvId }
+            ));
+          } else {
+            setMessages(prev => prev.map(m => m.id === optimisticId ? { ...m, status: 'sent' } : m));
+          }
         }
       }
     } catch (err) {
       console.error('Send error:', err);
-      setMessages(prev => prev.map(m => m.id === optimisticId ? { ...m, status: 'failed' } : m));
+      if (activeChatSessionRef.current === requestSession) {
+        setMessages(prev => prev.map(m => m.id === optimisticId ? { ...m, status: 'failed' } : m));
+      }
       alert('⚠️ Error de red al enviar mensaje. Verifica tu conexión.');
     }
-  }, [activeConversation, supabase]);
+  }, [activeConversation, supabase, patchConversationInLists]);
 
-  // Send media message
+  // Send media message (session-guarded against fast chat switching)
   const handleSendMedia = useCallback(async (mediaUrl, contentType, fileName) => {
     if (!activeConversation) return;
+    const targetConvId = activeConversation.id;
+    const requestSession = activeChatSessionRef.current;
 
-    if (activeConversation.chatbot_active && !activeConversation.id?.startsWith('demo-')) {
-      setActiveConversation(prev => ({ ...prev, chatbot_active: false }));
-      setConversations(prev => prev.map(c => c.id === activeConversation.id ? { ...c, chatbot_active: false } : c));
+    if (activeConversation.chatbot_active && !targetConvId?.startsWith('demo-')) {
+      setActiveConversation(prev => (prev?.id === targetConvId ? { ...prev, chatbot_active: false } : prev));
+      patchConversationInLists(targetConvId, c => ({ ...c, chatbot_active: false }));
       await supabase
         .from('inbox_conversations')
         .update({ chatbot_active: false })
-        .eq('id', activeConversation.id);
+        .eq('id', targetConvId);
     }
 
     const optimisticId = `opt-${Date.now()}`;
     const isImage = contentType === 'image';
     const optimisticMsg = {
       id: optimisticId,
+      conversation_id: targetConvId,
       direction: 'outbound',
       content: isImage ? mediaUrl : fileName || 'Archivo',
       content_type: contentType,
@@ -646,7 +932,7 @@ export function useInbox() {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          conversation_id: activeConversation.id,
+          conversation_id: targetConvId,
           content: mediaUrl,
           content_type: contentType,
           media_url: mediaUrl,
@@ -655,22 +941,32 @@ export function useInbox() {
       if (!res.ok) {
         const err = await res.json();
         console.error('Send media error:', err);
-        setMessages(prev => prev.map(m => m.id === optimisticId ? { ...m, status: 'failed' } : m));
+        if (activeChatSessionRef.current === requestSession) {
+          setMessages(prev => prev.map(m => m.id === optimisticId ? { ...m, status: 'failed' } : m));
+        }
         alert(`⚠️ Error al enviar archivo:\n${err.detail || err.error || 'Error desconocido'}`);
       } else {
         const data = await res.json();
-        if (data.message) {
-          setMessages(prev => prev.map(m => m.id === optimisticId ? { ...data.message } : m));
-        } else {
-          setMessages(prev => prev.map(m => m.id === optimisticId ? { ...m, status: 'sent' } : m));
+        if (activeChatSessionRef.current === requestSession) {
+          if (data.message) {
+            setMessages(prev => mergeMessagesChronologically(
+              prev.filter(m => m.id !== optimisticId),
+              [data.message],
+              { expectedConversationId: targetConvId }
+            ));
+          } else {
+            setMessages(prev => prev.map(m => m.id === optimisticId ? { ...m, status: 'sent' } : m));
+          }
         }
       }
     } catch (err) {
       console.error('Send media error:', err);
-      setMessages(prev => prev.map(m => m.id === optimisticId ? { ...m, status: 'failed' } : m));
+      if (activeChatSessionRef.current === requestSession) {
+        setMessages(prev => prev.map(m => m.id === optimisticId ? { ...m, status: 'failed' } : m));
+      }
       alert('⚠️ Error de red al enviar archivo.');
     }
-  }, [activeConversation, supabase]);
+  }, [activeConversation, supabase, patchConversationInLists]);
 
   // Delete conversation
   const handleDeleteConversation = useCallback(async (convId) => {
@@ -679,17 +975,20 @@ export function useInbox() {
       if (msgErr) throw msgErr;
       const { data: delRows, error: convErr } = await supabase.from('inbox_conversations').delete().eq('id', convId).select('id');
       if (convErr) throw convErr;
-      // Si RLS bloquea, Supabase no da error: simplemente borra 0 filas
       if (!delRows?.length) throw new Error('No se borró (sin permiso o ya no existe).');
       setConversations(prev => prev.filter(c => c.id !== convId));
-      setActiveConversation(null);
-      setMessages([]);
-      setShowMobileChat(false);
+      setFilteredServerConvs(prev => prev.filter(c => c.id !== convId));
+      if (activeConvIdRef.current === convId) {
+        setActiveConversation(null);
+        setMessages([]);
+        setShowMobileChat(false);
+      }
+      refreshUnreadTotal();
     } catch (err) {
       console.error('Delete error:', err);
       alert('Error al borrar conversación: ' + (err?.message || err));
     }
-  }, [supabase]);
+  }, [supabase, refreshUnreadTotal]);
 
   // Select conversation
   const handleSelectConversation = useCallback(async (conv) => {
@@ -697,31 +996,33 @@ export function useInbox() {
     setShowMobileChat(true);
 
     if (conv.unread_count > 0 && !conv.id?.startsWith('demo-')) {
-      setConversations(prev =>
-        prev.map(c => c.id === conv.id ? { ...c, unread_count: 0 } : c)
-      );
+      const prevUnread = Number(conv.unread_count) || 0;
+      patchConversationInLists(conv.id, c => ({ ...c, unread_count: 0 }));
+      setUnreadTotal(prev => Math.max(0, prev - prevUnread));
       await supabase
         .from('inbox_conversations')
         .update({ unread_count: 0 })
         .eq('id', conv.id);
     }
-  }, [supabase]);
+  }, [supabase, patchConversationInLists]);
 
   // Update contact notes
   const handleUpdateNotes = useCallback(async (notes) => {
     if (!activeConversation) return;
-    await supabase.from('inbox_conversations').update({ notes }).eq('id', activeConversation.id);
-    setActiveConversation(prev => ({ ...prev, notes }));
-    setConversations(prev => prev.map(c => c.id === activeConversation.id ? { ...c, notes } : c));
-  }, [activeConversation, supabase]);
+    const convId = activeConversation.id;
+    await supabase.from('inbox_conversations').update({ notes }).eq('id', convId);
+    setActiveConversation(prev => (prev?.id === convId ? { ...prev, notes } : prev));
+    patchConversationInLists(convId, c => ({ ...c, notes }));
+  }, [activeConversation, supabase, patchConversationInLists]);
 
   // Update contact tags
   const handleUpdateTags = useCallback(async (tags) => {
     if (!activeConversation) return;
-    await supabase.from('inbox_conversations').update({ tags }).eq('id', activeConversation.id);
-    setActiveConversation(prev => ({ ...prev, tags }));
-    setConversations(prev => prev.map(c => c.id === activeConversation.id ? { ...c, tags } : c));
-  }, [activeConversation, supabase]);
+    const convId = activeConversation.id;
+    await supabase.from('inbox_conversations').update({ tags }).eq('id', convId);
+    setActiveConversation(prev => (prev?.id === convId ? { ...prev, tags } : prev));
+    patchConversationInLists(convId, c => ({ ...c, tags }));
+  }, [activeConversation, supabase, patchConversationInLists]);
 
   return {
     supabase,
@@ -729,8 +1030,10 @@ export function useInbox() {
     hasChannels,
     conversations,
     setConversations,
-    hasMoreConversations,
+    hasMoreConversations: effectiveHasMoreConversations,
     loadingMoreConversations,
+    searchingConversations,
+    unreadTotal,
     loadMoreConversations,
     filteredConversations,
     activeConversation,

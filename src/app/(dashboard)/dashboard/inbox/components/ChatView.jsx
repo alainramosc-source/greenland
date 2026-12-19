@@ -149,8 +149,13 @@ export default function ChatView({
     const container = scrollContainerRef.current;
     const convId = conversation?.id || null;
     const lastMsgId = messages.length > 0 ? messages[messages.length - 1]?.id : null;
+    const switchedConv = convId !== prevConvIdRef.current;
 
-    if (pendingPrependScrollHeightRef.current !== null && container) {
+    if (switchedConv) {
+      pendingPrependScrollHeightRef.current = null;
+    }
+
+    if (!switchedConv && pendingPrependScrollHeightRef.current !== null && container) {
       // Preserve exact visual position when prepending older history at the top
       const delta = container.scrollHeight - pendingPrependScrollHeightRef.current;
       container.scrollTop += Math.max(0, delta);
@@ -160,7 +165,6 @@ export default function ChatView({
       return;
     }
 
-    const switchedConv = convId !== prevConvIdRef.current;
     const gotNewBottomMsg = lastMsgId && lastMsgId !== prevLastMsgIdRef.current;
     if (switchedConv || gotNewBottomMsg) {
       messagesEndRef.current?.scrollIntoView({ behavior: switchedConv ? 'auto' : 'smooth' });

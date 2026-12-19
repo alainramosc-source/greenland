@@ -70,7 +70,7 @@ export default function InboxPage() {
           )}
 
           {(() => {
-            const unreadTotal = inbox.conversations.reduce((s, c) => s + (c.unread_count || 0), 0);
+            const unreadTotal = inbox.unreadTotal;
             return (
               <button
                 onClick={() => inbox.setShowUnreadOnly(!inbox.showUnreadOnly)}
@@ -167,6 +167,7 @@ export default function InboxPage() {
               onPlatformFilter={inbox.setPlatformFilter}
               hasMoreConversations={inbox.hasMoreConversations}
               loadingMoreConversations={inbox.loadingMoreConversations}
+              searchingConversations={inbox.searchingConversations}
               onLoadMoreConversations={inbox.loadMoreConversations}
             />
           </div>
