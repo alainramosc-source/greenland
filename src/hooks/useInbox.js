@@ -76,6 +76,36 @@ export function formatDate(dateStr) {
   return new Date(dateStr).toLocaleDateString('es-MX', { day: '2-digit', month: 'short', year: 'numeric' });
 }
 
+const CONV_PAGE_SIZE = 60;
+const MSG_PAGE_SIZE = 60;
+
+const CONV_SELECT = `
+  id, last_message_at, last_message_preview, unread_count, funnel_stage_id, chatbot_active, tags, notes,
+  inbox_contacts!inner(display_name, phone, email, notes, created_at),
+  inbox_channels!inner(platform)
+`;
+
+const MSG_SELECT = 'id, conversation_id, direction, content, content_type, media_url, status, created_at';
+
+function mapConversationRow(c) {
+  return {
+    id: c.id,
+    contact_name: c.inbox_contacts?.display_name,
+    contact_phone: c.inbox_contacts?.phone,
+    contact_email: c.inbox_contacts?.email,
+    contact_notes: c.inbox_contacts?.notes,
+    contact_created: c.inbox_contacts?.created_at,
+    platform: c.inbox_channels?.platform,
+    last_message_at: c.last_message_at,
+    last_message_preview: c.last_message_preview,
+    unread_count: c.unread_count,
+    funnel_stage_id: c.funnel_stage_id,
+    chatbot_active: c.chatbot_active !== false,
+    tags: c.tags || [],
+    notes: c.notes || '',
+  };
+}
+
 export function useInbox() {
   const supabase = createClient();
   const router = useRouter();
@@ -85,13 +115,24 @@ export function useInbox() {
   const [loading, setLoading] = useState(true);
   const [hasChannels, setHasChannels] = useState(false);
   const [conversations, setConversations] = useState([]);
+  const [hasMoreConversations, setHasMoreConversations] = useState(false);
+  const [loadingMoreConversations, setLoadingMoreConversations] = useState(false);
   const [activeConversation, setActiveConversation] = useState(null);
   const [messages, setMessages] = useState([]);
+  const [hasMoreMessages, setHasMoreMessages] = useState(false);
+  const [loadingOlderMessages, setLoadingOlderMessages] = useState(false);
   const [templates, setTemplates] = useState([]);
   const [searchTerm, setSearchTerm] = useState('');
   const [platformFilter, setPlatformFilter] = useState(null);
   const [showUnreadOnly, setShowUnreadOnly] = useState(false);
   const [showMobileChat, setShowMobileChat] = useState(false);
+
+  // Refs for cached auth & incremental polling cursors (prevents repeated full-table Disk IO scans)
+  const authCtxRef = useRef({ userId: null, isAdmin: false });
+  const conversationsRef = useRef([]);
+  conversationsRef.current = conversations;
+  const messagesRef = useRef([]);
+  messagesRef.current = messages;
 
   // View mode: list or funnel
   const [viewMode, setViewMode] = useState('list');
@@ -110,6 +151,7 @@ export function useInbox() {
 
         const { data: profile } = await supabase.from('profiles').select('role').eq('id', user.id).single();
         const isAdmin = profile?.role === 'admin';
+        authCtxRef.current = { userId: user.id, isAdmin };
 
         let channelQuery = supabase
           .from('inbox_channels')
@@ -122,43 +164,42 @@ export function useInbox() {
 
         let convQuery = supabase
           .from('inbox_conversations')
-          .select(`
-            *,
-            inbox_contacts!inner(display_name, phone, email, notes, created_at),
-            inbox_channels!inner(platform)
-          `)
-          .order('last_message_at', { ascending: false });
+          .select(CONV_SELECT)
+          .order('last_message_at', { ascending: false })
+          .limit(CONV_PAGE_SIZE + 1);
         if (!isAdmin) convQuery = convQuery.eq('distributor_id', user.id);
         const { data: convData } = await convQuery;
 
         if (convData && convData.length > 0) {
-          const mapped = convData.map(c => ({
-            id: c.id,
-            contact_name: c.inbox_contacts.display_name,
-            contact_phone: c.inbox_contacts.phone,
-            contact_email: c.inbox_contacts.email,
-            contact_notes: c.inbox_contacts.notes,
-            contact_created: c.inbox_contacts.created_at,
-            platform: c.inbox_channels.platform,
-            last_message_at: c.last_message_at,
-            last_message_preview: c.last_message_preview,
-            unread_count: c.unread_count,
-            funnel_stage_id: c.funnel_stage_id,
-            chatbot_active: c.chatbot_active !== false,
-            tags: c.tags || [],
-            notes: c.notes || '',
-          }));
-          setConversations(mapped);
+          const hasMore = convData.length > CONV_PAGE_SIZE;
+          const pageRows = hasMore ? convData.slice(0, CONV_PAGE_SIZE) : convData;
+          let mapped = pageRows.map(mapConversationRow);
+          setHasMoreConversations(hasMore);
 
           const convParam = searchParams.get('conv');
           if (convParam) {
-            const target = mapped.find(c => c.id === convParam);
+            let target = mapped.find(c => c.id === convParam);
+            if (!target) {
+              // Deep-linked older conversation not in top 60 -> load it individually
+              let singleQ = supabase
+                .from('inbox_conversations')
+                .select(CONV_SELECT)
+                .eq('id', convParam);
+              if (!isAdmin) singleQ = singleQ.eq('distributor_id', user.id);
+              const { data: singleConv } = await singleQ.maybeSingle();
+              if (singleConv) {
+                target = mapConversationRow(singleConv);
+                mapped = [target, ...mapped];
+              }
+            }
             if (target) {
               setActiveConversation(target);
               setShowMobileChat(true);
             }
           }
+          setConversations(mapped);
         } else {
+          setHasMoreConversations(false);
           if (isAdmin) {
             setConversations(getDemoConversations());
           }
@@ -221,86 +262,65 @@ export function useInbox() {
         if (payload.eventType === 'INSERT') {
           const { data: newConv } = await supabase
             .from('inbox_conversations')
-            .select(`
-              *,
-              inbox_contacts!inner(display_name, phone, email, notes, created_at),
-              inbox_channels!inner(platform)
-            `)
+            .select(CONV_SELECT)
             .eq('id', payload.new.id)
             .single();
           if (newConv) {
-            const mapped = {
-              id: newConv.id,
-              contact_name: newConv.inbox_contacts.display_name,
-              contact_phone: newConv.inbox_contacts.phone,
-              contact_email: newConv.inbox_contacts.email,
-              contact_notes: newConv.inbox_contacts.notes,
-              contact_created: newConv.inbox_contacts.created_at,
-              platform: newConv.inbox_channels.platform,
-              last_message_at: newConv.last_message_at,
-              last_message_preview: newConv.last_message_preview,
-              unread_count: newConv.unread_count,
-              funnel_stage_id: newConv.funnel_stage_id,
-              tags: [],
-            };
+            const mapped = mapConversationRow(newConv);
             setConversations(prev => [mapped, ...prev.filter(c => c.id !== mapped.id)]);
           }
         } else if (payload.eventType === 'UPDATE') {
-          setConversations(prev => prev.map(c => {
-            if (c.id !== payload.new.id) return c;
-            return {
-              ...c,
-              last_message_at: payload.new.last_message_at,
-              last_message_preview: payload.new.last_message_preview,
-              unread_count: payload.new.unread_count,
-              funnel_stage_id: payload.new.funnel_stage_id,
-            };
-          }));
+          setConversations(prev => {
+            const exists = prev.some(c => c.id === payload.new.id);
+            if (!exists) return prev;
+            const updated = prev.map(c => {
+              if (c.id !== payload.new.id) return c;
+              return {
+                ...c,
+                last_message_at: payload.new.last_message_at,
+                last_message_preview: payload.new.last_message_preview,
+                unread_count: payload.new.unread_count,
+                funnel_stage_id: payload.new.funnel_stage_id,
+              };
+            });
+            return updated.sort((a, b) => new Date(b.last_message_at || 0) - new Date(a.last_message_at || 0));
+          });
         }
       })
       .subscribe();
 
-    // Polling fallback
+    // Lightweight incremental fallback (every 20s, ONLY fetches conversations updated after newest loaded timestamp -> 0 rows when idle!)
     const pollInterval = setInterval(async () => {
       if (document.visibilityState === 'hidden') return;
+      const { userId, isAdmin } = authCtxRef.current;
+      if (!userId) return;
       try {
-        const { data: { user: pollUser } } = await supabase.auth.getUser();
-        if (!pollUser) return;
-        const { data: pollProfile } = await supabase.from('profiles').select('role').eq('id', pollUser.id).single();
-        const isPollAdmin = pollProfile?.role === 'admin';
+        const currentList = conversationsRef.current.filter(c => !String(c.id).startsWith('demo-'));
+        const latestAt = currentList[0]?.last_message_at || null;
+
         let pollQuery = supabase
           .from('inbox_conversations')
-          .select(`
-            *,
-            inbox_contacts!inner(display_name, phone, email, notes, created_at),
-            inbox_channels!inner(platform)
-          `)
-          .order('last_message_at', { ascending: false });
-        if (!isPollAdmin) pollQuery = pollQuery.eq('distributor_id', pollUser.id);
+          .select(CONV_SELECT)
+          .order('last_message_at', { ascending: false })
+          .limit(30);
+        if (!isAdmin) pollQuery = pollQuery.eq('distributor_id', userId);
+        if (latestAt) pollQuery = pollQuery.gt('last_message_at', latestAt);
+
         const { data: freshConvs } = await pollQuery;
         if (freshConvs && freshConvs.length > 0) {
-          const mapped = freshConvs.map(c => ({
-            id: c.id,
-            contact_name: c.inbox_contacts.display_name,
-            contact_phone: c.inbox_contacts.phone,
-            contact_email: c.inbox_contacts.email,
-            contact_notes: c.inbox_contacts.notes,
-            contact_created: c.inbox_contacts.created_at,
-            platform: c.inbox_channels.platform,
-            last_message_at: c.last_message_at,
-            last_message_preview: c.last_message_preview,
-            unread_count: c.unread_count,
-            funnel_stage_id: c.funnel_stage_id,
-            tags: [],
-          }));
+          const freshMapped = freshConvs.map(mapConversationRow);
           setConversations(prev => {
-            const prevIds = prev.map(c => `${c.id}-${c.unread_count}-${c.last_message_preview}`).join(',');
-            const newIds = mapped.map(c => `${c.id}-${c.unread_count}-${c.last_message_preview}`).join(',');
-            return prevIds === newIds ? prev : mapped;
+            const byId = new Map(prev.map(c => [c.id, c]));
+            for (const fc of freshMapped) {
+              byId.set(fc.id, { ...(byId.get(fc.id) || {}), ...fc });
+            }
+            return Array.from(byId.values()).sort(
+              (a, b) => new Date(b.last_message_at || 0) - new Date(a.last_message_at || 0)
+            );
           });
         }
       } catch (e) {}
-    }, 15000);
+    }, 20000);
 
     return () => {
       supabase.removeChannel(convChannel);
@@ -308,24 +328,76 @@ export function useInbox() {
     };
   }, []);
 
-  // Load messages when active conversation changes
-  useEffect(() => {
-    if (!activeConversation) { setMessages([]); return; }
-
-    if (activeConversation.id?.startsWith('demo-')) {
-      setMessages(activeConversation.id === 'demo-1' ? getDemoMessages() : []);
+  // Load older conversations on demand ("Cargar más conversaciones")
+  const loadMoreConversations = useCallback(async () => {
+    if (loadingMoreConversations || !hasMoreConversations) return;
+    const { userId, isAdmin } = authCtxRef.current;
+    if (!userId) return;
+    const realConvs = conversationsRef.current.filter(c => !String(c.id).startsWith('demo-'));
+    const oldestAt = realConvs[realConvs.length - 1]?.last_message_at;
+    if (!oldestAt) {
+      setHasMoreConversations(false);
       return;
     }
 
-    async function fetchMessages() {
+    setLoadingMoreConversations(true);
+    try {
+      let q = supabase
+        .from('inbox_conversations')
+        .select(CONV_SELECT)
+        .lt('last_message_at', oldestAt)
+        .order('last_message_at', { ascending: false })
+        .limit(CONV_PAGE_SIZE + 1);
+      if (!isAdmin) q = q.eq('distributor_id', userId);
+      const { data } = await q;
+      const rows = data || [];
+      const more = rows.length > CONV_PAGE_SIZE;
+      const pageRows = more ? rows.slice(0, CONV_PAGE_SIZE) : rows;
+      setHasMoreConversations(more);
+      if (pageRows.length > 0) {
+        const mapped = pageRows.map(mapConversationRow);
+        setConversations(prev => {
+          const existingIds = new Set(prev.map(c => c.id));
+          return [...prev, ...mapped.filter(c => !existingIds.has(c.id))];
+        });
+      }
+    } catch (err) {
+      console.error('Error loading more conversations:', err);
+    } finally {
+      setLoadingMoreConversations(false);
+    }
+  }, [loadingMoreConversations, hasMoreConversations, supabase]);
+
+  // Load latest 60 messages when active conversation changes + Realtime + zero-IO incremental fallback
+  useEffect(() => {
+    if (!activeConversation) {
+      setMessages([]);
+      setHasMoreMessages(false);
+      return;
+    }
+
+    if (activeConversation.id?.startsWith('demo-')) {
+      setMessages(activeConversation.id === 'demo-1' ? getDemoMessages() : []);
+      setHasMoreMessages(false);
+      return;
+    }
+
+    let cancelled = false;
+    async function fetchLatestMessages() {
       const { data } = await supabase
         .from('inbox_messages')
-        .select('*')
+        .select(MSG_SELECT)
         .eq('conversation_id', activeConversation.id)
-        .order('created_at', { ascending: true });
-      setMessages(data || []);
+        .order('created_at', { ascending: false })
+        .limit(MSG_PAGE_SIZE + 1);
+      if (cancelled) return;
+      const rows = data || [];
+      const hasMore = rows.length > MSG_PAGE_SIZE;
+      const pageRows = (hasMore ? rows.slice(0, MSG_PAGE_SIZE) : rows).reverse();
+      setHasMoreMessages(hasMore);
+      setMessages(pageRows);
     }
-    fetchMessages();
+    fetchLatestMessages();
 
     const channel = supabase
       .channel(`messages-${activeConversation.id}`)
@@ -346,34 +418,98 @@ export function useInbox() {
           return [...prev, payload.new];
         });
       })
+      .on('postgres_changes', {
+        event: 'UPDATE',
+        schema: 'public',
+        table: 'inbox_messages',
+        filter: `conversation_id=eq.${activeConversation.id}`,
+      }, (payload) => {
+        setMessages(prev => prev.map(m => (m.id === payload.new.id ? { ...m, ...payload.new } : m)));
+      })
       .subscribe();
 
+    // Incremental fallback (every 10s, ONLY fetches messages newer than last persisted message -> 0 rows when idle!)
     const msgPoll = setInterval(async () => {
       if (document.visibilityState === 'hidden') return;
       try {
-        const { data } = await supabase
+        const persisted = messagesRef.current.filter(m => m.id && !String(m.id).startsWith('opt-'));
+        const lastCreatedAt = persisted[persisted.length - 1]?.created_at || null;
+
+        let q = supabase
           .from('inbox_messages')
-          .select('*')
+          .select(MSG_SELECT)
           .eq('conversation_id', activeConversation.id)
-          .order('created_at', { ascending: true });
-        if (data) {
+          .order('created_at', { ascending: true })
+          .limit(50);
+        if (lastCreatedAt) {
+          q = q.gt('created_at', lastCreatedAt);
+        }
+        const { data } = await q;
+        if (data && data.length > 0) {
           setMessages(prev => {
-            const optimistic = prev.filter(m => m.id?.startsWith('opt-'));
-            const unreplacedOpt = optimistic.filter(o => !data.some(d => d.content === o.content && d.direction === o.direction));
-            if (data.length + unreplacedOpt.length !== prev.length || data.some((m, i) => prev[i]?.id !== m.id)) {
-              return [...data, ...unreplacedOpt];
+            const next = [...prev];
+            let changed = false;
+            for (const incoming of data) {
+              if (next.some(m => m.id === incoming.id)) continue;
+              const optIdx = next.findIndex(
+                m => m.id?.startsWith('opt-') && m.content === incoming.content && m.direction === incoming.direction
+              );
+              if (optIdx >= 0) {
+                next[optIdx] = incoming;
+              } else {
+                next.push(incoming);
+              }
+              changed = true;
             }
-            return prev;
+            return changed ? next : prev;
           });
         }
       } catch (e) {}
-    }, 5000);
+    }, 10000);
 
     return () => {
+      cancelled = true;
       supabase.removeChannel(channel);
       clearInterval(msgPoll);
     };
   }, [activeConversation?.id]);
+
+  // Load older messages for the open chat on demand ("Cargar mensajes anteriores")
+  const loadOlderMessages = useCallback(async () => {
+    if (!activeConversation || activeConversation.id?.startsWith('demo-')) return;
+    if (loadingOlderMessages || !hasMoreMessages) return;
+    const oldest = messagesRef.current.find(m => m.id && !String(m.id).startsWith('opt-') && m.created_at);
+    if (!oldest?.created_at) {
+      setHasMoreMessages(false);
+      return;
+    }
+
+    setLoadingOlderMessages(true);
+    try {
+      const { data } = await supabase
+        .from('inbox_messages')
+        .select(MSG_SELECT)
+        .eq('conversation_id', activeConversation.id)
+        .lt('created_at', oldest.created_at)
+        .order('created_at', { ascending: false })
+        .limit(MSG_PAGE_SIZE + 1);
+      const rows = data || [];
+      const more = rows.length > MSG_PAGE_SIZE;
+      const olderPage = (more ? rows.slice(0, MSG_PAGE_SIZE) : rows).reverse();
+      setHasMoreMessages(more);
+      if (olderPage.length > 0) {
+        setMessages(prev => {
+          const existingIds = new Set(prev.map(m => m.id));
+          const uniqueOlder = olderPage.filter(m => !existingIds.has(m.id));
+          return uniqueOlder.length > 0 ? [...uniqueOlder, ...prev] : prev;
+        });
+      }
+    } catch (err) {
+      console.error('Error loading older messages:', err);
+    } finally {
+      setLoadingOlderMessages(false);
+    }
+  }, [activeConversation, loadingOlderMessages, hasMoreMessages, supabase]);
 
   // Filter conversations
   const filteredConversations = useMemo(() => {
@@ -593,10 +729,16 @@ export function useInbox() {
     hasChannels,
     conversations,
     setConversations,
+    hasMoreConversations,
+    loadingMoreConversations,
+    loadMoreConversations,
     filteredConversations,
     activeConversation,
     setActiveConversation,
     messages,
+    hasMoreMessages,
+    loadingOlderMessages,
+    loadOlderMessages,
     templates,
     searchTerm,
     setSearchTerm,

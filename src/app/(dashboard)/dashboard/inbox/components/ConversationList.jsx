@@ -10,7 +10,10 @@ export default function ConversationList({
   searchTerm,
   onSearchChange,
   platformFilter,
-  onPlatformFilter
+  onPlatformFilter,
+  hasMoreConversations = false,
+  loadingMoreConversations = false,
+  onLoadMoreConversations,
 }) {
   return (
     <div className="flex flex-col min-h-0 min-w-0 h-full bg-slate-900/95 backdrop-blur-xl border-r border-slate-800 text-slate-100 shadow-2xl select-none">
@@ -158,6 +161,18 @@ export default function ConversationList({
               </button>
             );
           })
+        )}
+        {hasMoreConversations && (
+          <div className="p-3 flex justify-center border-t border-slate-800/60">
+            <button
+              type="button"
+              onClick={() => onLoadMoreConversations?.()}
+              disabled={loadingMoreConversations}
+              className="w-full py-2 px-3 rounded-xl text-[11px] font-bold bg-slate-800/80 hover:bg-slate-700 text-slate-200 border border-slate-700/70 cursor-pointer disabled:opacity-60 transition-all"
+            >
+              {loadingMoreConversations ? 'Cargando conversaciones...' : 'Cargar más conversaciones'}
+            </button>
+          </div>
         )}
       </div>
     </div>

@@ -165,6 +165,9 @@ export default function InboxPage() {
               onSearchChange={inbox.setSearchTerm}
               platformFilter={inbox.platformFilter}
               onPlatformFilter={inbox.setPlatformFilter}
+              hasMoreConversations={inbox.hasMoreConversations}
+              loadingMoreConversations={inbox.loadingMoreConversations}
+              onLoadMoreConversations={inbox.loadMoreConversations}
             />
           </div>
 
@@ -173,6 +176,9 @@ export default function InboxPage() {
             <ChatView
               conversation={inbox.activeConversation}
               messages={inbox.messages}
+              hasMoreMessages={inbox.hasMoreMessages}
+              loadingOlderMessages={inbox.loadingOlderMessages}
+              onLoadOlderMessages={inbox.loadOlderMessages}
               onSendMessage={inbox.handleSendMessage}
               onSendMedia={inbox.handleSendMedia}
               templates={inbox.templates}
@@ -244,6 +250,9 @@ export default function InboxPage() {
                 <ChatView
                   conversation={inbox.activeConversation}
                   messages={inbox.messages}
+                  hasMoreMessages={inbox.hasMoreMessages}
+                  loadingOlderMessages={inbox.loadingOlderMessages}
+                  onLoadOlderMessages={inbox.loadOlderMessages}
                   onSendMessage={inbox.handleSendMessage}
                   onSendMedia={inbox.handleSendMedia}
                   templates={inbox.templates}

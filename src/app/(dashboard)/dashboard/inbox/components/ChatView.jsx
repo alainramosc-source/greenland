@@ -18,6 +18,9 @@ const STATUS_ICONS = {
 export default function ChatView({
   conversation,
   messages,
+  hasMoreMessages = false,
+  loadingOlderMessages = false,
+  onLoadOlderMessages,
   onSendMessage,
   onSendMedia,
   templates,
@@ -29,7 +32,11 @@ export default function ChatView({
   const [showTemplates, setShowTemplates] = useState(false);
   const [uploading, setUploading] = useState(false);
   const [showMenu, setShowMenu] = useState(false);
+  const scrollContainerRef = useRef(null);
   const messagesEndRef = useRef(null);
+  const prevLastMsgIdRef = useRef(null);
+  const prevConvIdRef = useRef(null);
+  const pendingPrependScrollHeightRef = useRef(null);
   const imageInputRef = useRef(null);
   const fileInputRef = useRef(null);
 
@@ -139,8 +146,35 @@ export default function ChatView({
   };
 
   useEffect(() => {
-    messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [messages]);
+    const container = scrollContainerRef.current;
+    const convId = conversation?.id || null;
+    const lastMsgId = messages.length > 0 ? messages[messages.length - 1]?.id : null;
+
+    if (pendingPrependScrollHeightRef.current !== null && container) {
+      // Preserve exact visual position when prepending older history at the top
+      const delta = container.scrollHeight - pendingPrependScrollHeightRef.current;
+      container.scrollTop += Math.max(0, delta);
+      pendingPrependScrollHeightRef.current = null;
+      prevLastMsgIdRef.current = lastMsgId;
+      prevConvIdRef.current = convId;
+      return;
+    }
+
+    const switchedConv = convId !== prevConvIdRef.current;
+    const gotNewBottomMsg = lastMsgId && lastMsgId !== prevLastMsgIdRef.current;
+    if (switchedConv || gotNewBottomMsg) {
+      messagesEndRef.current?.scrollIntoView({ behavior: switchedConv ? 'auto' : 'smooth' });
+    }
+    prevLastMsgIdRef.current = lastMsgId;
+    prevConvIdRef.current = convId;
+  }, [messages, conversation?.id]);
+
+  const handleLoadOlderClick = () => {
+    if (scrollContainerRef.current) {
+      pendingPrependScrollHeightRef.current = scrollContainerRef.current.scrollHeight;
+    }
+    onLoadOlderMessages?.();
+  };
 
   const handleSend = () => {
     if (!inputValue.trim()) return;
@@ -266,12 +300,25 @@ export default function ChatView({
 
       {/* Messages area with high-tech background pattern */}
       <div
+        ref={scrollContainerRef}
         className="flex-1 min-h-0 min-w-0 overflow-y-auto overflow-x-hidden p-3 sm:p-6 space-y-3.5 custom-scrollbar"
         style={{
           backgroundImage: 'radial-gradient(circle at 1px 1px, rgba(255,255,255,0.05) 1px, transparent 0)',
           backgroundSize: '20px 20px'
         }}
       >
+        {hasMoreMessages && messages.length > 0 && (
+          <div className="flex justify-center pb-1">
+            <button
+              type="button"
+              onClick={handleLoadOlderClick}
+              disabled={loadingOlderMessages}
+              className="px-3.5 py-1.5 rounded-full text-[11px] font-bold bg-slate-800/90 hover:bg-slate-700 text-slate-200 border border-slate-700/80 shadow-sm cursor-pointer disabled:opacity-60 transition-all"
+            >
+              {loadingOlderMessages ? 'Cargando mensajes anteriores...' : '↑ Cargar mensajes anteriores'}
+            </button>
+          </div>
+        )}
         {messages.length === 0 ? (
           <div className="flex items-center justify-center h-full">
             <p className="text-xs font-bold text-slate-400 bg-slate-800/80 px-4 py-2 rounded-xl border border-slate-700/60 shadow-sm">
