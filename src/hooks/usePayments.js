@@ -4,7 +4,7 @@ import {
   fetchDistributorOrderBalances,
   fetchDistributorContainerBalances,
 } from '@/lib/distributor-order-balances';
-import { todayMX } from '@/utils/formatters';
+import { formatDateOnly, todayMX } from '@/utils/formatters';
 
 import { createClient } from '@/utils/supabase/client';
 import { useEffect, useState } from 'react';
@@ -700,6 +700,26 @@ export function usePayments() {
     XLSX.writeFile(wb, `reporte_pagos_${todayMX()}.xlsx`);
   };
 
+  const exportCashMovementsXLSX = (movements) => {
+    if (!movements.length) {
+      alert('No hay movimientos de caja para exportar con los filtros seleccionados.');
+      return;
+    }
+    const rows = movements.map(m => ({
+      'Fecha': formatDateOnly(m.movement_date || m.created_at),
+      'Tipo': ['entry', 'entrada', 'ingreso'].includes(m.type) ? 'Entrada' : 'Salida',
+      'Monto': Number(m.amount || 0),
+      'Concepto': m.concept || '',
+      'Responsable': m.responsible || '',
+      'Estado de aprobación': m.approval_status || '',
+      'Referencia': m.reference_number || m.reference || m.reference_id || '',
+      'Notas': m.notes || '',
+    }));
+    const wb = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(rows), 'Movimientos de Caja');
+    XLSX.writeFile(wb, `movimientos_caja_${todayMX()}.xlsx`);
+  };
+
   
   
   const handleDeleteMovement = async (movementId) => {
@@ -772,6 +792,6 @@ export function usePayments() {
     cajaDateFrom, setCajaDateFrom, cajaDateTo, setCajaDateTo, cajaSubTab, setCajaSubTab, dailySearchTerm, setDailySearchTerm,
     orderMap, setOrderMap, currentUserId, setCurrentUserId, currentUserName, setCurrentUserName, currentUserEmail, setCurrentUserEmail,
     fetchData, handleApprovePayment: handleApprove, handleRejectPayment: handleReject, handleRegisterEntry, handleRegisterExit,
-    handleSignExit, handleEditMovement, handleDeleteMovement, handlePerformAudit, handleApplyAudit, parseBankCSV, parsePDFStatement, exportPaymentsXLSX, handleViewReceipt
+    handleSignExit, handleEditMovement, handleDeleteMovement, handlePerformAudit, handleApplyAudit, parseBankCSV, parsePDFStatement, exportPaymentsXLSX, exportCashMovementsXLSX, handleViewReceipt
   };
 }

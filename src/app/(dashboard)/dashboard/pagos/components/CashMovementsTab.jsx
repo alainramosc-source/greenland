@@ -219,7 +219,7 @@ export default function CashMovementsTab({
           )}
 
           <button
-            onClick={onExportExcel}
+            onClick={() => onExportExcel(filteredMovements)}
             className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-slate-100 text-slate-700 hover:bg-slate-200 text-xs font-bold transition-colors"
           >
             <Download size={14} />

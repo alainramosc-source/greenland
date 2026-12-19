@@ -30,7 +30,7 @@ export default function AdminPagosPage() {
     showAuditModal, setShowAuditModal, auditForm, setAuditForm, auditSubmitting, handlePerformAudit,
     cashAudits = [],
     handleSignExit,
-    exportPaymentsXLSX,
+    exportPaymentsXLSX, exportCashMovementsXLSX,
     fetchData, handleApprovePayment, handleRejectPayment, handleApplyAudit, orderMap = {},
     parseBankCSV, parsePDFStatement, handleViewReceipt
   } = usePayments();
@@ -242,7 +242,7 @@ export default function AdminPagosPage() {
           currentUserId={currentUserId}
           currentUserName={currentUserName}
           currentUserEmail={currentUserEmail}
-          onExportExcel={exportPaymentsXLSX}
+          onExportExcel={exportCashMovementsXLSX}
           actionLoading={actionLoading}
           onApplyAudit={handleApplyAudit}
         />
