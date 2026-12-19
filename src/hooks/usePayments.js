@@ -107,21 +107,40 @@ export function usePayments() {
 
   const fetchData = async () => {
     setLoading(true);
-    const { data: payData } = await supabase
-      .from('distributor_payments')
-      .select('*, profiles!distributor_id(full_name, client_number), orders(id, order_number, total_amount)')
-      .order('created_at', { ascending: false });
-    if (payData) setPayments(payData);
-
     try {
-      const [distributors, { balances: orderBalances, orderNumbers }, { containerBalances }] = await Promise.all([
+      const [
+        payData,
+        distributors,
+        { balances: orderBalances, orderNumbers },
+        { containerBalances },
+        unmatchedData,
+        cashData,
+        auditData,
+      ] = await Promise.all([
+        fetchAllById(() => supabase
+          .from('distributor_payments')
+          .select('*, profiles!distributor_id(full_name, client_number), orders(id, order_number, total_amount)')),
         fetchAllById(() => supabase
           .from('profiles')
           .select('id, full_name, client_number')
           .eq('role', 'distributor')),
         fetchDistributorOrderBalances(supabase),
         fetchDistributorContainerBalances(supabase),
+        fetchAllById(() => supabase
+          .from('bank_movements')
+          .select('*')
+          .eq('match_status', 'unmatched')),
+        fetchAllById(() => supabase
+          .from('cash_movements')
+          .select('*')),
+        fetchAllById(() => supabase
+          .from('cash_audits')
+          .select('*')),
       ]);
+
+      payData.sort((a, b) => new Date(b.created_at || 0) - new Date(a.created_at || 0));
+      setPayments(payData);
+
       setOrderMap(orderNumbers);
       setBalances(distributors.map(distributor => {
         const orderBalance = orderBalances.get(distributor.id);
@@ -143,32 +162,23 @@ export function usePayments() {
           balance: Math.round((totalOrders - totalPaid) * 100) / 100,
         };
       }));
+
+      unmatchedData.sort((a, b) => new Date(b.uploaded_at || 0) - new Date(a.uploaded_at || 0));
+      setUnmatchedFromDB(unmatchedData);
+
+      cashData.sort((a, b) => {
+        const dA = (a.movement_date || a.created_at || '').split('T')[0];
+        const dB = (b.movement_date || b.created_at || '').split('T')[0];
+        if (dB !== dA) return dB.localeCompare(dA);
+        return new Date(b.created_at || 0) - new Date(a.created_at || 0);
+      });
+      setCashMovements(cashData);
+
+      auditData.sort((a, b) => new Date(b.created_at || 0) - new Date(a.created_at || 0));
+      setCashAudits(auditData);
     } catch (error) {
-      console.error('Error al cargar saldos por distribuidor:', error);
+      console.error('Error al cargar datos de pagos y caja:', error);
     }
-
-    // Fetch unmatched bank movements
-    const { data: unmatchedData } = await supabase
-      .from('bank_movements')
-      .select('*')
-      .eq('match_status', 'unmatched')
-      .order('uploaded_at', { ascending: false });
-    if (unmatchedData) setUnmatchedFromDB(unmatchedData);
-
-    // Fetch cash movements
-    const { data: cashData } = await supabase
-      .from('cash_movements')
-      .select('*')
-      .order('movement_date', { ascending: false })
-      .order('created_at', { ascending: false });
-    if (cashData) setCashMovements(cashData);
-
-    // Fetch cash audits
-    const { data: auditData } = await supabase
-      .from('cash_audits')
-      .select('*')
-      .order('created_at', { ascending: false });
-    if (auditData) setCashAudits(auditData);
 
     setLoading(false);
   };

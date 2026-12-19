@@ -40,10 +40,17 @@ export default function CashMovementsTab({
     return true;
   });
 
+  const isEntryType = (t) => t === 'entry' || t === 'entrada' || t === 'ingreso';
+  const isExitType = (t) => t === 'exit' || t === 'salida' || t === 'egreso';
+
   // 2. Period KPIs (totalEntries, totalExits, saldoDebido) matching MAIN
-  const totalEntries = filteredCashByDate.filter(m => m.type === 'entry').reduce((s, m) => s + Number(m.amount || 0), 0);
-  const totalExits = filteredCashByDate.filter(m => (m.type === 'exit' || m.type === 'salida' || m.type === 'egreso') && m.approval_status === 'approved').reduce((s, m) => s + Number(m.amount || 0), 0);
-  const saldoDebido = totalEntries - totalExits;
+  const totalEntries = Math.round(
+    filteredCashByDate.filter(m => isEntryType(m.type)).reduce((s, m) => s + Number(m.amount || 0), 0) * 100
+  ) / 100;
+  const totalExits = Math.round(
+    filteredCashByDate.filter(m => isExitType(m.type) && m.approval_status === 'approved').reduce((s, m) => s + Number(m.amount || 0), 0) * 100
+  ) / 100;
+  const saldoDebido = Math.round((totalEntries - totalExits) * 100) / 100;
 
   // 3. Global balance anchored to latest applied audit matching MAIN
   const latestAppliedAudit = (cashAudits || [])
@@ -61,9 +68,13 @@ export default function CashMovementsTab({
       })
     : cashMovements;
 
-  const activeEntries = activeCash.filter(m => m.type === 'entry').reduce((s, m) => s + Number(m.amount || 0), 0);
-  const activeExits = activeCash.filter(m => (m.type === 'exit' || m.type === 'salida' || m.type === 'egreso') && m.approval_status === 'approved').reduce((s, m) => s + Number(m.amount || 0), 0);
-  const globalBalance = auditBaseBalance + activeEntries - activeExits;
+  const activeEntries = Math.round(
+    activeCash.filter(m => isEntryType(m.type)).reduce((s, m) => s + Number(m.amount || 0), 0) * 100
+  ) / 100;
+  const activeExits = Math.round(
+    activeCash.filter(m => isExitType(m.type) && m.approval_status === 'approved').reduce((s, m) => s + Number(m.amount || 0), 0) * 100
+  ) / 100;
+  const globalBalance = Math.round((auditBaseBalance + activeEntries - activeExits) * 100) / 100;
 
   // Filtered movements for search
   const filteredMovements = filteredCashByDate.filter(m => {
@@ -229,7 +240,11 @@ export default function CashMovementsTab({
           <p className={`text-2xl font-black ${globalBalance >= 0 ? 'text-slate-900' : 'text-red-600'}`}>
             ${globalBalance.toLocaleString('es-MX', { minimumFractionDigits: 2 })}
           </p>
-          <p className="text-[10px] text-slate-400 mt-1">Histórico total</p>
+          <p className="text-[10px] text-slate-400 mt-1">
+            {latestAppliedAudit
+              ? `Anclado a arqueo ${formatDateOnly(latestAppliedAudit.audit_date || latestAppliedAudit.created_at)} ($${auditBaseBalance.toLocaleString('es-MX', { minimumFractionDigits: 2 })}) · ${activeCash.length} movs posteriores`
+              : `Histórico completo (${cashMovements.length} movs)`}
+          </p>
         </div>
 
         <div className="bg-white/60 backdrop-blur-md border border-white/50 shadow-sm rounded-2xl p-5">
