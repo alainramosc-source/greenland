@@ -115,8 +115,10 @@ export default function MvePanel({
   fallbackInvoiceUsd = 0,
   onChangeAmbiente,
   onNotify,
+  defaultExpanded = false,
+  alwaysOpen = false,
 }) {
-  const [expanded, setExpanded] = useState(false);
+  const [expanded, setExpanded] = useState(Boolean(defaultExpanded || alwaysOpen));
   const [copiedVucem, setCopiedVucem] = useState(false);
   const [copiedCadena, setCopiedCadena] = useState(false);
   const [showXmlPreview, setShowXmlPreview] = useState(false);
@@ -401,30 +403,28 @@ export default function MvePanel({
         text: `En preparación · Art. 81: ${readiness.mandatoryOkCount}/${readiness.mandatoryTotal}`,
       };
 
+  const isExpanded = alwaysOpen || expanded;
+
   return (
     <section className="bg-white border border-slate-200/90 rounded-2xl shadow-sm overflow-hidden">
-      {/* Compact Collapsible Header — keeps the main screen clean & uncluttered */}
-      <button
-        type="button"
-        onClick={() => setExpanded((v) => !v)}
-        className="w-full p-4 sm:p-5 flex flex-wrap items-center justify-between gap-3 text-left bg-gradient-to-r from-indigo-50/70 via-white to-white hover:from-indigo-50 border-none cursor-pointer transition-colors"
-      >
-        <div className="space-y-0.5">
-          <div className="flex flex-wrap items-center gap-2">
-            <span className="text-[10px] font-extrabold uppercase tracking-wider text-indigo-700">
-              MVE Electrónica 2027 · RGCE 1.5.1 · Formato E2 · Art. 81 RLA · Circular BSL048/2025
-            </span>
-            <span className={`px-2 py-0.5 rounded-full border text-[10px] font-black ${statusPill.cls}`}>
-              {statusPill.text}
-            </span>
+      {/* Header — collapsible when inline, static when inside dedicated MVE subtab */}
+      {alwaysOpen ? (
+        <div className="w-full p-4 sm:p-5 flex flex-wrap items-center justify-between gap-3 text-left bg-gradient-to-r from-indigo-50/70 via-white to-white">
+          <div className="space-y-0.5">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-[10px] font-extrabold uppercase tracking-wider text-indigo-700">
+                MVE Electrónica 2027 · RGCE 1.5.1 · Formato E2 · Art. 81 RLA · Circular BSL048/2025
+              </span>
+              <span className={`px-2 py-0.5 rounded-full border text-[10px] font-black ${statusPill.cls}`}>
+                {statusPill.text}
+              </span>
+            </div>
+            <h3 className="text-sm sm:text-base font-black text-slate-900 m-0 flex items-center gap-1.5">
+              <Scale className="w-4 h-4 text-indigo-700" />
+              <span>Manifestación de Valor Electrónica (MVE · Formato E2) y Expediente Art. 81</span>
+            </h3>
           </div>
-          <h3 className="text-sm sm:text-base font-black text-slate-900 m-0 flex items-center gap-1.5">
-            <Scale className="w-4 h-4 text-indigo-700" />
-            <span>Manifestación de Valor Electrónica (MVE · Formato E2) y Expediente Art. 81</span>
-          </h3>
-        </div>
 
-        <div className="flex flex-wrap items-center gap-3">
           <div className="text-right font-mono text-xs">
             <div className="text-[10px] font-sans font-bold text-slate-500 uppercase">
               Valor en Aduana E2
@@ -435,21 +435,55 @@ export default function MvePanel({
                 : fmtUsd(summary.totalValorAduanaUsd)}
             </div>
           </div>
-          <span className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl bg-indigo-700 text-white text-xs font-extrabold">
-            {expanded ? (
-              <>
-                <ChevronUp className="w-3.5 h-3.5" /> Ocultar MVE
-              </>
-            ) : (
-              <>
-                <ChevronDown className="w-3.5 h-3.5" /> Abrir MVE E2
-              </>
-            )}
-          </span>
         </div>
-      </button>
+      ) : (
+        <button
+          type="button"
+          onClick={() => setExpanded((v) => !v)}
+          className="w-full p-4 sm:p-5 flex flex-wrap items-center justify-between gap-3 text-left bg-gradient-to-r from-indigo-50/70 via-white to-white hover:from-indigo-50 border-none cursor-pointer transition-colors"
+        >
+          <div className="space-y-0.5">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-[10px] font-extrabold uppercase tracking-wider text-indigo-700">
+                MVE Electrónica 2027 · RGCE 1.5.1 · Formato E2 · Art. 81 RLA · Circular BSL048/2025
+              </span>
+              <span className={`px-2 py-0.5 rounded-full border text-[10px] font-black ${statusPill.cls}`}>
+                {statusPill.text}
+              </span>
+            </div>
+            <h3 className="text-sm sm:text-base font-black text-slate-900 m-0 flex items-center gap-1.5">
+              <Scale className="w-4 h-4 text-indigo-700" />
+              <span>Manifestación de Valor Electrónica (MVE · Formato E2) y Expediente Art. 81</span>
+            </h3>
+          </div>
 
-      {expanded && (
+          <div className="flex flex-wrap items-center gap-3">
+            <div className="text-right font-mono text-xs">
+              <div className="text-[10px] font-sans font-bold text-slate-500 uppercase">
+                Valor en Aduana E2
+              </div>
+              <div className="font-black text-slate-900">
+                {summary.totalValorAduanaMxn > 0
+                  ? fmtMxn(summary.totalValorAduanaMxn)
+                  : fmtUsd(summary.totalValorAduanaUsd)}
+              </div>
+            </div>
+            <span className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl bg-indigo-700 text-white text-xs font-extrabold">
+              {isExpanded ? (
+                <>
+                  <ChevronUp className="w-3.5 h-3.5" /> Ocultar MVE
+                </>
+              ) : (
+                <>
+                  <ChevronDown className="w-3.5 h-3.5" /> Abrir MVE E2
+                </>
+              )}
+            </span>
+          </div>
+        </button>
+      )}
+
+      {isExpanded && (
         <div className="p-4 sm:p-5 border-t border-slate-200 space-y-5">
           {/* Top Action Bar */}
           <div className="flex flex-wrap items-center justify-between gap-2 p-3 rounded-xl bg-indigo-50/60 border border-indigo-200">

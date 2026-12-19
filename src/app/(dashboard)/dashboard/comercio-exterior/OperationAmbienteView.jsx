@@ -13,10 +13,15 @@ import {
   Trash2,
   Upload,
   Eye,
+  EyeOff,
   Copy,
+  ArrowLeft,
   ArrowRight,
   Save,
   Building2,
+  Calculator,
+  ChevronDown,
+  ChevronUp,
   Scale,
   FileCheck,
   Clock,
@@ -70,6 +75,10 @@ import {
 } from '@/lib/comercio-exterior/export-letters-pdf.mjs';
 import { savePurchaseOrderShipmentsWithCas } from '@/lib/comercio-exterior/shipment-persistence.mjs';
 import { calculateTerminalStorageStatus } from '@/lib/comercio-exterior/customs-clearance.mjs';
+import {
+  createDefaultMveData,
+  evaluateMveArt81Readiness,
+} from '@/lib/comercio-exterior/mve.mjs';
 import CustomsClearanceTracker from './CustomsClearanceTracker';
 import ShipmentControlTower from './ShipmentControlTower';
 import SendBrokerPackageModal from './SendBrokerPackageModal';
@@ -553,6 +562,11 @@ export default function OperationAmbienteView({
   );
   const [orders, setOrders] = useState(purchaseOrders);
   const [subView, setSubView] = useState('tower'); // 'tower' (General Table) | 'detail' (Single Operation Ambiente)
+  const [activeDetailTab, setActiveDetailTab] = useState('operacion'); // 'operacion' | 'contenedores' | 'puerto' | 'expediente' | 'cartas' | 'mve'
+  const [verifierExpanded, setVerifierExpanded] = useState(null); // null = auto (collapsed if 8/8 green, open if alerts)
+  const [showAllVerifierRows, setShowAllVerifierRows] = useState(false);
+  const [showLetterPreview, setShowLetterPreview] = useState(false);
+  const [dispatchPickerAction, setDispatchPickerAction] = useState(null); // 'broker' | 'quoter' | null
   const [selectedPoId, setSelectedPoId] = useState(() => purchaseOrders[0]?.id || '');
   const [selectedShipmentId, setSelectedShipmentId] = useState('emb-1');
   const [shipmentsList, setShipmentsList] = useState([]);
@@ -783,12 +797,16 @@ export default function OperationAmbienteView({
     setAmbiente(found);
     setIsDirty(false);
     setSaveError('');
+    setVerifierExpanded(null);
+    setShowAllVerifierRows(false);
+    setDispatchPickerAction(null);
   };
 
   const handleSwitchSubView = async (nextView) => {
     if (isDirtyRef.current) {
       await handleSaveAmbiente(true);
     }
+    setDispatchPickerAction(null);
     setSubView(nextView);
   };
 
@@ -799,6 +817,9 @@ export default function OperationAmbienteView({
     const poObj = (latestOrdersRef.current || orders).find((o) => o.id === poId);
     selectedShipmentIdRef.current = targetShId || 'emb-1';
     setSelectedPoId(poId);
+    setVerifierExpanded(null);
+    setShowAllVerifierRows(false);
+    setDispatchPickerAction(null);
     if (poObj) {
       hydrateFromPo(poObj, targetShId || 'emb-1');
     }
@@ -2059,6 +2080,132 @@ export default function OperationAmbienteView({
     return merged;
   })();
 
+  const effectiveDispatches = useMemo(
+    () =>
+      dispatches.length > 0
+        ? dispatches
+        : [
+            {
+              dispatchCode: '-00',
+              containerListStr: '',
+              totalGrossWeightKg: 0,
+              totalPackages: 0,
+              allocatedOceanPureUsd: Number(ambiente.oceanFreightPureUsd || 0),
+              allocatedOceanCarrierUsd: Number(ambiente.oceanCarrierChargesUsd || 0),
+              allocatedInsuranceUsd: Number(ambiente.insuranceUsd || 0),
+            },
+          ],
+    [
+      dispatches,
+      ambiente.oceanFreightPureUsd,
+      ambiente.oceanCarrierChargesUsd,
+      ambiente.insuranceUsd,
+    ]
+  );
+
+  const regla318OkCount = useMemo(
+    () => (compliance.regla318Checks || []).filter((c) => c.status === 'ok').length,
+    [compliance.regla318Checks]
+  );
+
+  const regla318State = compliance.needsRefacturacion
+    ? 'red'
+    : compliance.needsCarta318 || regla318OkCount < 8
+    ? 'amber'
+    : 'green';
+
+  const isVerifierOpen =
+    verifierExpanded !== null ? verifierExpanded : regla318State !== 'green';
+
+  const activePortClock = useMemo(() => {
+    const clAll = ambiente?.clearanceByScope?.ALL;
+    if (!clAll?.groundDate) return null;
+    const term =
+      (normalizedImporter.terminalTariffs || []).find((t) => t.id === clAll.terminalId) ||
+      (normalizedImporter.terminalTariffs || [])[0];
+    return calculateTerminalStorageStatus({
+      groundDate: clAll.groundDate,
+      dispatchDate: clAll.portExitDate || clAll.dispatchAppointmentDate,
+      terminal: term,
+      containerCount: Math.max(1, (ambiente.containers || []).length),
+    });
+  }, [ambiente?.clearanceByScope?.ALL, ambiente?.containers, normalizedImporter.terminalTariffs]);
+
+  const vaultSlotStats = useMemo(() => {
+    const total = REQUIRED_DOCUMENT_SLOTS.length;
+    const filled = REQUIRED_DOCUMENT_SLOTS.filter((slot) =>
+      currentPoDocs.some((d) => d.file_type === slot.type)
+    ).length;
+    return { filled, total };
+  }, [currentPoDocs]);
+
+  const mveReadinessSummary = useMemo(() => {
+    if (!selectedPO) return { mandatoryOkCount: 0, mandatoryTotal: 7, isReadyToTransmit: false, mnvaFolio: '' };
+    const mveData = createDefaultMveData(ambiente, selectedPO, selectedSupplier);
+    const readiness = evaluateMveArt81Readiness({
+      mve: mveData,
+      ambiente,
+      shipmentDocs: currentPoDocs,
+      supplierContract: supplierContract2027,
+    });
+    return {
+      ...readiness,
+      mnvaFolio: mveData.mnvaFolio || '',
+    };
+  }, [ambiente, selectedPO, selectedSupplier, currentPoDocs, supplierContract2027]);
+
+  const quickOpOptions = useMemo(() => {
+    const active = [];
+    const pending = [];
+    for (const po of orders) {
+      const sup = manufacturers.find((m) => String(m.id) === String(po.supplier_id));
+      const poShipments =
+        po.id === selectedPO?.id && shipmentsList.length > 0
+          ? shipmentsList
+          : extractShipmentsFromPO(po, sup, normalizedImporter);
+      const ops = Array.from(
+        new Set(
+          poShipments
+            .map((sh) => String(sh.operationNumber || '').trim())
+            .filter(Boolean)
+        )
+      );
+      const docInfo = poDocStatusById.get(po.id) || { status: 'pending' };
+      const prefix = ops.length > 0 ? `${ops.join(' / ')} · ` : '';
+      const supShort = sup?.shortName || sup?.name || 'Fabricante';
+      const label = `${prefix}${po.po_number} · ${supShort}`;
+      const entry = { id: po.id, label, defaultShipmentId: poShipments[0]?.shipmentId || 'emb-1' };
+      if (docInfo.status === 'complete' || docInfo.status === 'partial' || ops.length > 0) {
+        active.push(entry);
+      } else {
+        pending.push(entry);
+      }
+    }
+    return { active, pending };
+  }, [orders, manufacturers, selectedPO?.id, shipmentsList, normalizedImporter, poDocStatusById]);
+
+  const handleHeaderReportToBroker = () => {
+    if (effectiveDispatches.length > 1) {
+      setDispatchPickerAction('broker');
+    } else {
+      setBrokerModalDispatch(effectiveDispatches[0]);
+    }
+  };
+
+  const handleHeaderOpenQuoter = () => {
+    if (effectiveDispatches.length > 1) {
+      setDispatchPickerAction('quoter');
+    } else {
+      onSendDispatchToQuoter?.({
+        po: selectedPO,
+        supplier: selectedSupplier,
+        ambiente,
+        dispatch: effectiveDispatches[0],
+        poItems: effectiveShipmentItems,
+      });
+    }
+  };
+
   return (
     <div className="space-y-4">
       {toast && (
@@ -2068,491 +2215,417 @@ export default function OperationAmbienteView({
         </div>
       )}
 
-      {/* SELECTOR DE SUB-VISTA: TORRE DE CONTROL GENERAL vs AMBIENTE INDIVIDUAL POR OC */}
-      <div className="bg-white border border-slate-200/90 rounded-2xl p-3 shadow-sm flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <span className="text-[10px] font-extrabold uppercase tracking-wider text-[#6a9a04]">
-            Trazabilidad Integral de Comercio Exterior (Torre de Control · Regla 3.1.8 · Art. 81 RLA)
-          </span>
-          <h2 className="text-sm sm:text-base font-black text-slate-900 m-0">
-            {subView === 'tower'
-              ? `Torre de Control e Histórico General de Importaciones (${orders.length})`
-              : `Ambiente Individual · ${selectedPO?.po_number || 'Operación'}`}
-          </h2>
-        </div>
-
-        <div className="flex flex-wrap items-center gap-1.5">
-          <button
-            type="button"
-            onClick={() => handleSwitchSubView('tower')}
-            className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-black border cursor-pointer transition-all ${
-              subView === 'tower'
-                ? 'bg-slate-900 text-[#a3e635] border-slate-900 shadow-sm'
-                : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
-            }`}
-          >
-            <Ship className="w-3.5 h-3.5" />
-            <span>Torre de Control (Tabla General)</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => handleSwitchSubView('detail')}
-            className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-black border cursor-pointer transition-all ${
-              subView === 'detail'
-                ? 'bg-[#6a9a04] text-white border-[#6a9a04] shadow-sm'
-                : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
-            }`}
-          >
-            <FolderOpen className="w-3.5 h-3.5" />
-            <span>Ambiente Individual ({selectedPO?.po_number || 'PO'})</span>
-          </button>
-        </div>
-      </div>
-
       {subView === 'tower' ? (
-        <ShipmentControlTower
-          orders={orders}
-          manufacturers={manufacturers}
-          importerProfile={normalizedImporter}
-          onPersistOrderAmbiente={handlePersistOrderAmbiente}
-          onSelectOrderToAmbiente={async (poId, shId) => {
-            await handleSwitchPo(poId, shId || 'emb-1');
-            setSubView('detail');
-          }}
-        />
+        <>
+          <div className="bg-white border border-slate-200/90 rounded-2xl p-3 shadow-sm flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <span className="text-[10px] font-extrabold uppercase tracking-wider text-[#6a9a04]">
+                Trazabilidad Integral de Comercio Exterior
+              </span>
+              <h2 className="text-sm sm:text-base font-black text-slate-900 m-0">
+                Torre de Control e Histórico General de Importaciones ({orders.length})
+              </h2>
+            </div>
+
+            {selectedPO && (
+              <button
+                type="button"
+                onClick={() => handleSwitchSubView('detail')}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-black border bg-slate-50 hover:bg-[#6a9a04] text-slate-800 hover:text-white border-slate-200 hover:border-[#6a9a04] cursor-pointer transition-all"
+              >
+                <FolderOpen className="w-3.5 h-3.5" />
+                <span>
+                  Abrir Expediente ({ambiente.operationNumber ? `${ambiente.operationNumber} · ` : ''}
+                  {selectedPO.po_number})
+                </span>
+              </button>
+            )}
+          </div>
+
+          <ShipmentControlTower
+            orders={orders}
+            manufacturers={manufacturers}
+            importerProfile={normalizedImporter}
+            onPersistOrderAmbiente={handlePersistOrderAmbiente}
+            onSelectOrderToAmbiente={async (poId, shId) => {
+              await handleSwitchPo(poId, shId || 'emb-1');
+              setActiveDetailTab('operacion');
+              setSubView('detail');
+              if (typeof window !== 'undefined') {
+                window.scrollTo({ top: 0, behavior: 'smooth' });
+              }
+            }}
+          />
+        </>
       ) : (
       <>
-      {/* 1. BANDEJA DE OPERACIONES ACTIVAS POR ORDEN DE COMPRA */}
-      <section className="bg-white border border-slate-200/90 rounded-2xl p-4 sm:p-5 shadow-sm space-y-3">
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div>
-            <span className="text-[10px] font-extrabold uppercase tracking-wider text-[#6a9a04]">
-              Selector Rápido de Operación
-            </span>
-            <h2 className="text-base sm:text-lg font-black text-slate-900 m-0">
-              Bandeja de Operaciones y Ambientes por Orden de Compra ({filteredOrders.length}
-              {filteredOrders.length !== orders.length ? ` de ${orders.length}` : ''})
-            </h2>
-          </div>
-          <div className="flex flex-wrap items-center gap-2">
-            <div className="relative">
-              <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-              <input
-                type="text"
-                value={traySearch}
-                onChange={(e) => setTraySearch(e.target.value)}
-                placeholder="Buscar Op#, PO, Factura, BL o Contenedor..."
-                className="w-64 pl-8 pr-7 py-1.5 rounded-xl border border-slate-300 bg-slate-50 focus:bg-white text-xs font-semibold text-slate-800"
-              />
-              {traySearch && (
-                <button
-                  type="button"
-                  onClick={() => setTraySearch('')}
-                  title="Limpiar búsqueda"
-                  className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700 bg-transparent border-none cursor-pointer p-0"
-                >
-                  <X className="w-3.5 h-3.5" />
-                </button>
-              )}
-            </div>
-            <button
-              type="button"
-              onClick={() => handleSwitchSubView('tower')}
-              className="px-3 py-1.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-800 text-xs font-bold border border-slate-200 cursor-pointer"
-            >
-              ← Volver a Torre de Control
-            </button>
-          </div>
-        </div>
-
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex flex-wrap items-center gap-1.5">
-            <button
-              type="button"
-              onClick={() => {
-                setStageFilter('all');
-                setDocStatusFilter('all');
-              }}
-              className={`px-2.5 py-1 rounded-lg text-xs font-bold border cursor-pointer ${
-                stageFilter === 'all' && docStatusFilter === 'all'
-                  ? 'bg-slate-900 text-white border-slate-900'
-                  : 'bg-slate-50 text-slate-600 border-slate-200'
-              }`}
-            >
-              Todas ({orders.length})
-            </button>
-            <button
-              type="button"
-              onClick={() => setDocStatusFilter((f) => (f === 'pending' ? 'all' : 'pending'))}
-              className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border cursor-pointer ${
-                docStatusFilter === 'pending'
-                  ? 'bg-amber-600 text-white border-amber-600'
-                  : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-50'
-              }`}
-            >
-              Pendientes Docs ({docStatusCounts.pending})
-            </button>
-            <button
-              type="button"
-              onClick={() => setDocStatusFilter((f) => (f === 'completed' ? 'all' : 'completed'))}
-              className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border cursor-pointer ${
-                docStatusFilter === 'completed'
-                  ? 'bg-emerald-700 text-white border-emerald-700'
-                  : 'bg-emerald-50 text-emerald-800 border-emerald-200 hover:bg-emerald-100/70'
-              }`}
-            >
-              ✓ Documentadas ({docStatusCounts.completed})
-            </button>
-            <span className="h-4 w-px bg-slate-200 mx-0.5 hidden sm:inline-block" />
-            {OPERATION_STAGES.map((st) => (
-              <button
-                key={st.id}
-                type="button"
-                onClick={() => setStageFilter(st.id)}
-                className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border cursor-pointer ${
-                  stageFilter === st.id
-                    ? 'bg-[#6a9a04] text-white border-[#6a9a04]'
-                    : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-50'
-                }`}
-              >
-                {st.label}
-              </button>
-            ))}
-          </div>
-          <div className="flex flex-wrap items-center gap-2.5 text-[10px] font-bold text-slate-500">
-            <span className="inline-flex items-center gap-1">
-              <span className="w-2.5 h-2.5 rounded-full bg-white border border-slate-400 inline-block" /> Pendiente
-            </span>
-            <span className="inline-flex items-center gap-1">
-              <span className="w-2.5 h-2.5 rounded-full bg-amber-300 border border-amber-500 inline-block" /> Parcial
-            </span>
-            <span className="inline-flex items-center gap-1">
-              <span className="w-2.5 h-2.5 rounded-full bg-emerald-400 border border-emerald-600 inline-block" /> Documentada
-            </span>
-          </div>
-        </div>
-
-        {filteredOrders.length === 0 ? (
-          <div className="p-8 text-center text-slate-400 border border-dashed border-slate-200 rounded-xl">
-            <FolderOpen className="w-8 h-8 mx-auto mb-2 opacity-40" />
-            <p className="text-xs font-bold m-0">
-              No hay Órdenes de Compra en esta etapa. Crea una OC en Cobertura / Compras o selecciona "Todas".
-            </p>
-          </div>
-        ) : (
-          <div className="grid grid-cols-1 md:grid-cols-3 lg:grid-cols-4 gap-2.5">
-            {filteredOrders.map((po) => {
-              const sup = manufacturers.find((m) => String(m.id) === String(po.supplier_id));
-              const isSelected = po.id === selectedPO?.id;
-              const poShipments =
-                isSelected && shipmentsList.length > 0
-                  ? shipmentsList
-                  : extractShipmentsFromPO(po, sup, normalizedImporter);
-              const primaryAmb = isSelected ? ambiente : poShipments[0];
-              const stObj =
-                OPERATION_STAGES.find((s) => s.id === primaryAmb.stage) || OPERATION_STAGES[0];
-              const rawOpNumbers = poShipments
-                .map((sh) => String(sh.operationNumber || '').trim())
-                .filter(Boolean);
-              const seenOps = new Set();
-              const uniqueOpNumbers = [];
-              for (const op of rawOpNumbers) {
-                const k = op.toUpperCase();
-                if (!seenOps.has(k)) {
-                  seenOps.add(k);
-                  uniqueOpNumbers.push(op);
-                }
-              }
-              const opHeaderLabel =
-                uniqueOpNumbers.length > 0 ? `${uniqueOpNumbers.join(' / ')} · ` : '';
-              const hasDuplicateOp =
-                rawOpNumbers.length > uniqueOpNumbers.length;
-              const hostedIn = consolidatedHostByPoId.get(String(po.id)) || null;
-              const isBlankConsolidatedChild =
-                Boolean(hostedIn) &&
-                poShipments.length === 1 &&
-                !primaryAmb.invoiceNumber &&
-                !primaryAmb.blNumber &&
-                (primaryAmb.containers || []).length === 0;
-              const linkedChildPoNumbers = Array.from(
-                new Set(
-                  poShipments.flatMap((sh) =>
-                    (sh.linkedPoIds || [])
-                      .map((lid) => orders.find((o) => String(o.id) === String(lid))?.po_number)
-                      .filter(Boolean)
-                  )
-                )
-              );
-
-              const docInfo = poDocStatusById.get(po.id) || { status: 'pending', bucket: 'pending' };
-              const cardDocTone = isBlankConsolidatedChild
-                ? 'bg-indigo-50/55 border-indigo-200 hover:bg-indigo-50/85'
-                : docInfo.status === 'complete'
-                ? 'bg-emerald-50/85 border-emerald-300 hover:bg-emerald-50'
-                : docInfo.status === 'partial'
-                ? 'bg-amber-50/75 border-amber-300 hover:bg-amber-50'
-                : 'bg-white border-slate-200 hover:border-slate-300';
-
-              return (
-                <div
-                  key={po.id}
-                  role="button"
-                  tabIndex={0}
-                  onClick={() => handleSwitchPo(po.id, poShipments[0]?.shipmentId || 'emb-1')}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter' || e.key === ' ') {
-                      e.preventDefault();
-                      handleSwitchPo(po.id, poShipments[0]?.shipmentId || 'emb-1');
-                    }
-                  }}
-                  className={`text-left p-3 rounded-xl border transition-all cursor-pointer ${cardDocTone} ${
-                    isSelected
-                      ? 'ring-2 ring-[#6a9a04] border-[#6a9a04] shadow-md'
-                      : ''
-                  }`}
-                >
-                  <div className="flex items-start justify-between gap-1.5">
-                    <span className="font-mono font-black text-xs text-slate-900 leading-snug">
-                      {opHeaderLabel}
-                      {po.po_number}
-                    </span>
-                    {isBlankConsolidatedChild ? (
-                      <span className="text-[10px] font-extrabold px-2 py-0.5 rounded-full bg-indigo-100 border border-indigo-300 text-indigo-900 shrink-0">
-                        Consolidada en {hostedIn.operationNumber || hostedIn.hostPoNumber}
-                      </span>
-                    ) : docInfo.status === 'complete' ? (
-                      <span className="text-[10px] font-extrabold px-2 py-0.5 rounded-full bg-emerald-600 text-white shrink-0">
-                        ✓ {poShipments.length > 1 ? `${poShipments.length} Emb.` : 'Documentada'}
-                      </span>
-                    ) : docInfo.status === 'partial' ? (
-                      <span className="text-[10px] font-extrabold px-2 py-0.5 rounded-full bg-amber-500 text-white shrink-0">
-                        {poShipments.length > 1 ? `${poShipments.length} Emb. · Parcial` : 'Parcial'}
-                      </span>
-                    ) : (
-                      <span className="text-[10px] font-extrabold px-2 py-0.5 rounded-full bg-slate-100 border border-slate-200 text-slate-600 shrink-0">
-                        {stObj.label}
-                      </span>
-                    )}
-                  </div>
-                  <div className="flex items-center justify-between gap-1 mt-1">
-                    <span className="text-xs font-bold text-[#6a9a04] truncate">
-                      {sup?.shortName || sup?.name || 'Fabricante por asignar'}
-                    </span>
-                    {linkedChildPoNumbers.length > 0 && (
-                      <span
-                        title={`Consolidada con: ${linkedChildPoNumbers.join(', ')}`}
-                        className="text-[9.5px] font-mono font-extrabold px-1.5 py-0.5 rounded bg-indigo-100 text-indigo-900 border border-indigo-200 shrink-0"
-                      >
-                        + {linkedChildPoNumbers.join(', ')}
-                      </span>
-                    )}
-                  </div>
-
-                  {poShipments.length > 1 ? (
-                    <div className="mt-1.5 space-y-1">
-                      {poShipments.map((sh) => {
-                        const isActiveSh = isSelected && sh.shipmentId === ambiente.shipmentId;
-                        const brokerSuffixMatch = String(sh.customsBrokerRef || '').match(/(-\d{2})\s*$/);
-                        const suffixTag = brokerSuffixMatch
-                          ? brokerSuffixMatch[1]
-                          : sh.shipmentLabel || `Emb. ${sh.shipmentIndex}`;
-                        const pillTitle = sh.operationNumber
-                          ? hasDuplicateOp
-                            ? `${sh.operationNumber} (${suffixTag})`
-                            : sh.operationNumber
-                          : sh.shipmentLabel || `Emb. ${sh.shipmentIndex}`;
-                        return (
-                          <button
-                            key={sh.shipmentId}
-                            type="button"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              handleSwitchPo(po.id, sh.shipmentId);
-                            }}
-                            className={`w-full flex items-center justify-between gap-1 px-2 py-1 rounded-lg border text-[10px] font-mono cursor-pointer transition-all ${
-                              isActiveSh
-                                ? 'bg-violet-700 text-white border-violet-700 font-extrabold'
-                                : 'bg-white text-slate-700 border-slate-200 hover:border-violet-400 hover:bg-violet-50'
-                            }`}
-                          >
-                            <span className="truncate font-bold">
-                              {pillTitle}
-                              {' · '}
-                              {sh.invoiceNumber || 'Sin fact.'}
-                            </span>
-                            <span className={`shrink-0 ${isActiveSh ? 'text-violet-100' : 'text-slate-400'}`}>
-                              {sh.blNumber ? `BL ${sh.blNumber.slice(-6)}` : `${(sh.containers || []).length} CNT`}
-                            </span>
-                          </button>
-                        );
-                      })}
-                    </div>
-                  ) : isBlankConsolidatedChild ? (
-                    <div className="mt-1.5 space-y-1">
-                      <div className="flex items-center justify-between text-[10px] text-indigo-800 font-mono font-semibold">
-                        <span>Fact: {hostedIn.invoiceNumber || 'Pendiente'}</span>
-                        <span>BL: {hostedIn.blNumber || 'Pendiente'}</span>
-                      </div>
-                      <button
-                        type="button"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          handleSwitchPo(hostedIn.hostPoId, hostedIn.shipmentId);
-                        }}
-                        className="w-full text-left px-2 py-0.5 rounded-md bg-white/90 hover:bg-indigo-100 border border-indigo-200 text-[10px] font-bold text-indigo-900 cursor-pointer flex items-center justify-between"
-                      >
-                        <span>
-                          Integrada en {hostedIn.operationNumber ? `${hostedIn.operationNumber} · ` : ''}
-                          {hostedIn.hostPoNumber}
-                        </span>
-                        <ArrowRight className="w-3 h-3 shrink-0" />
-                      </button>
-                    </div>
-                  ) : (
-                    <div className="flex items-center justify-between text-[10px] text-slate-500 mt-1.5 font-mono">
-                      <span>Fact: {primaryAmb.invoiceNumber || 'Pendiente'}</span>
-                      <span>BL: {primaryAmb.blNumber || 'Pendiente'}</span>
-                    </div>
-                  )}
-
-                  {(() => {
-                    const storageBadges = poShipments
-                      .map((sh) => {
-                        const clAll = sh.clearanceByScope?.ALL;
-                        if (!clAll?.groundDate) return null;
-                        const term =
-                          (normalizedImporter.terminalTariffs || []).find(
-                            (t) => t.id === clAll.terminalId
-                          ) || (normalizedImporter.terminalTariffs || [])[0];
-                        const st = calculateTerminalStorageStatus({
-                          groundDate: clAll.groundDate,
-                          dispatchDate: clAll.portExitDate || clAll.dispatchAppointmentDate,
-                          terminal: term,
-                          containerCount: Math.max(1, (sh.containers || []).length),
-                        });
-                        return { sh, st };
-                      })
-                      .filter(Boolean);
-                    if (storageBadges.length === 0) return null;
-                    return (
-                      <div className="mt-1.5 flex flex-wrap gap-1">
-                        {storageBadges.map(({ sh, st }) => {
-                          const pillCls =
-                            st.status === 'storage_incurred'
-                              ? 'bg-rose-100 text-rose-800 border-rose-300'
-                              : st.status === 'critical_last_day'
-                              ? 'bg-orange-100 text-orange-900 border-orange-300'
-                              : st.status === 'warning'
-                              ? 'bg-amber-100 text-amber-900 border-amber-300'
-                              : 'bg-emerald-100 text-emerald-800 border-emerald-200';
-                          const prefix =
-                            poShipments.length > 1
-                              ? `${sh.operationNumber || sh.shipmentLabel || `Emb.${sh.shipmentIndex}`}: `
-                              : '';
-                          return (
-                            <span
-                              key={sh.shipmentId}
-                              className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full border text-[10px] font-extrabold ${pillCls}`}
-                            >
-                              <Clock className="w-2.5 h-2.5" />
-                              <span>
-                                {prefix}
-                                {st.label}
-                              </span>
-                            </span>
-                          );
-                        })}
-                      </div>
-                    );
-                  })()}
-                </div>
-              );
-            })}
-          </div>
-        )}
-      </section>
-
-      {/* 2. FICHA DEL AMBIENTE DE LA OPERACIÓN SELECCIONADA */}
+      {/* 2. ESPACIO DE TRABAJO DE LA OPERACIÓN SELECCIONADA */}
       {selectedPO && (
         <div className="space-y-4">
-          {/* Barra superior de control del Ambiente */}
-          <section className="bg-white border border-slate-200/90 rounded-2xl p-4 sm:p-5 shadow-sm space-y-4">
-            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 pb-3">
-              <div>
-                <div className="flex items-center gap-2 flex-wrap">
-                  <span className="text-xs font-mono font-black px-2.5 py-1 rounded-lg bg-slate-900 text-[#a3e635]">
-                    {selectedPO.po_number}
+          {/* CABECERA PERSISTENTE DE LA OPERACIÓN (2 renglones compactos + 6 subpestañas) */}
+          <section className="bg-white border border-slate-200/90 rounded-2xl shadow-sm overflow-hidden">
+            {/* Renglón 1: Navegación, selector rápido de Op, resumen clave y acciones globales */}
+            <div className="p-3.5 sm:px-5 sm:py-3.5 flex flex-wrap items-center justify-between gap-3 border-b border-slate-100">
+              <div className="flex flex-wrap items-center gap-2 min-w-0">
+                <button
+                  type="button"
+                  onClick={() => handleSwitchSubView('tower')}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-800 text-xs font-black border border-slate-200 cursor-pointer shrink-0 transition-colors"
+                >
+                  <ArrowLeft className="w-3.5 h-3.5" />
+                  <span>Torre de Control</span>
+                </button>
+
+                <select
+                  aria-label="Cambiar de operación"
+                  value={selectedPO.id}
+                  onChange={(e) => {
+                    const nextId = e.target.value;
+                    const opt = [...quickOpOptions.active, ...quickOpOptions.pending].find(
+                      (o) => String(o.id) === String(nextId)
+                    );
+                    handleSwitchPo(nextId, opt?.defaultShipmentId || 'emb-1');
+                  }}
+                  className="max-w-[300px] sm:max-w-[360px] px-3 py-1.5 rounded-xl bg-slate-900 text-[#a3e635] font-mono text-xs font-black border border-slate-800 cursor-pointer"
+                >
+                  {quickOpOptions.active.length > 0 && (
+                    <optgroup label={`Operaciones Activas / Documentadas (${quickOpOptions.active.length})`}>
+                      {quickOpOptions.active.map((o) => (
+                        <option key={o.id} value={o.id} className="bg-white text-slate-900">
+                          {o.label}
+                        </option>
+                      ))}
+                    </optgroup>
+                  )}
+                  {quickOpOptions.pending.length > 0 && (
+                    <optgroup label={`OC Pendientes / Históricas (${quickOpOptions.pending.length})`}>
+                      {quickOpOptions.pending.map((o) => (
+                        <option key={o.id} value={o.id} className="bg-white text-slate-900">
+                          {o.label}
+                        </option>
+                      ))}
+                    </optgroup>
+                  )}
+                </select>
+
+                <div className="hidden xl:flex items-center gap-1.5 text-xs text-slate-600 pl-1">
+                  <span className="font-bold text-slate-900">
+                    USD ${totalShipmentUsd.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
                   </span>
-                  <h3 className="text-base sm:text-lg font-black text-slate-900 m-0">
-                    Ambiente de Operación · {selectedSupplier?.name || 'Fabricante'}
-                  </h3>
+                  <span className="text-slate-300">·</span>
                   {supplierContract2027?.status === 'signed' ? (
-                    <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-emerald-100 text-emerald-800 text-[10px] font-extrabold border border-emerald-200">
-                      <CheckCircle2 className="w-3 h-3" /> Contrato Marco 2027 Firmado y Sellado ({supplierContract2027.contractNumber})
+                    <span
+                      title={`Contrato Marco 2027 Firmado (${supplierContract2027.contractNumber})`}
+                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 text-[10px] font-extrabold border border-emerald-200"
+                    >
+                      <CheckCircle2 className="w-3 h-3" /> Contrato OK
                     </span>
                   ) : (
-                    <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-rose-100 text-rose-800 text-[10px] font-extrabold border border-rose-200">
-                      <AlertTriangle className="w-3 h-3" /> Contrato Marco 2027 Pendiente de Firma/Sello en Portal
+                    <span
+                      title="Contrato Marco 2027 Pendiente de Firma/Sello en Portal"
+                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-rose-100 text-rose-800 text-[10px] font-extrabold border border-rose-200"
+                    >
+                      <AlertTriangle className="w-3 h-3" /> Sin Contrato 2027
                     </span>
                   )}
                   {ambiente.supplierAccepted ? (
-                    <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-emerald-100 text-emerald-800 text-[10px] font-extrabold border border-emerald-200">
-                      <CheckCircle2 className="w-3 h-3" /> OC Confirmada por Fabricante (Art. 81 RLA)
+                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 text-[10px] font-extrabold border border-emerald-200">
+                      <CheckCircle2 className="w-3 h-3" /> OC Confirmada
                     </span>
                   ) : (
-                    <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-amber-100 text-amber-800 text-[10px] font-extrabold border border-amber-200">
-                      <Clock className="w-3 h-3" /> Pendiente Acuse de Aceptación de OC
+                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-amber-100 text-amber-800 text-[10px] font-extrabold border border-amber-200">
+                      <Clock className="w-3 h-3" /> Acuse OC Pend.
                     </span>
                   )}
                 </div>
-                <p className="text-xs text-slate-500 mt-1 m-0">
-                  Total Embarque ({ambiente.shipmentLabel || 'Emb. 1'}):{' '}
-                  <strong className="text-slate-900">
-                    USD ${totalShipmentUsd.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
-                  </strong>{' '}
-                  (Total OC: USD ${totalPoUsd.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}) · Tax ID Fabricante:{' '}
-                  <span className="font-mono font-bold">{selectedSupplier?.taxId || 'Sin capturar'}</span> · C.P.{' '}
-                  <span className="font-mono font-bold">{selectedSupplier?.zipCode || '—'}</span>
-                </p>
               </div>
 
-              <div className="flex flex-wrap items-center gap-2">
+              <div className="flex flex-wrap items-center gap-1.5">
                 <select
                   aria-label="Etapa de la operación"
                   value={ambiente.stage || 'po_issued'}
                   onChange={(e) => setAmbField('stage', e.target.value)}
-                  className="px-3 py-1.5 rounded-xl border border-slate-300 bg-slate-50 text-xs font-extrabold text-slate-800"
+                  className="px-2.5 py-1.5 rounded-xl border border-slate-300 bg-slate-50 text-xs font-extrabold text-slate-800"
                 >
                   {OPERATION_STAGES.map((st) => (
                     <option key={st.id} value={st.id}>
-                      Etapa: {st.label}
+                      {st.label}
                     </option>
                   ))}
                 </select>
 
                 <button
                   type="button"
+                  onClick={handleHeaderReportToBroker}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-blue-700 hover:bg-blue-800 text-white text-xs font-extrabold border-none cursor-pointer shadow-xs"
+                >
+                  <Mail className="w-3.5 h-3.5" />
+                  <span>Reportar al AA</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={handleHeaderOpenQuoter}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-violet-700 hover:bg-violet-800 text-white text-xs font-extrabold border-none cursor-pointer shadow-xs"
+                >
+                  <Calculator className="w-3.5 h-3.5" />
+                  <span>Cotizador / Glosa</span>
+                </button>
+
+                <button
+                  type="button"
                   onClick={() => handleSaveAmbiente(false)}
                   disabled={saving}
-                  className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-xl text-xs font-extrabold text-white bg-[#6a9a04] hover:bg-[#5a8503] border-none cursor-pointer shadow-sm"
+                  className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl text-xs font-black text-white bg-[#6a9a04] hover:bg-[#5a8503] border-none cursor-pointer shadow-xs"
                 >
                   <Save className="w-3.5 h-3.5" />
-                  {saving ? 'Guardando...' : 'Guardar Ambiente'}
+                  <span>{saving ? 'Guardando...' : 'Guardar'}</span>
                 </button>
+
                 {isDirty && !saving ? (
                   <span className="text-[10px] font-extrabold px-2 py-0.5 rounded-full bg-amber-100 text-amber-900 border border-amber-300">
-                    ● Cambios sin guardar
+                    ● Sin guardar
                   </span>
                 ) : lastSavedAt && !saveError ? (
                   <span className="text-[10px] font-extrabold px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 border border-emerald-200">
-                    ✓ Guardado en BD ({lastSavedAt})
+                    ✓ {lastSavedAt}
                   </span>
                 ) : null}
               </div>
             </div>
 
+            {/* Renglón 2: Embarques de la OC + Chips de alertas/estado clicables */}
+            <div className="px-3.5 sm:px-5 py-2.5 bg-slate-50/70 border-b border-slate-100 flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="text-[10px] font-black uppercase tracking-wider text-slate-500 mr-0.5">
+                  Embarques:
+                </span>
+                {shipmentsList.map((sh) => {
+                  const isAct = sh.shipmentId === ambiente.shipmentId;
+                  const refSuffixMatch = String(sh.customsBrokerRef || '').match(/(-\d{2})\s*$/);
+                  const refSuffix = refSuffixMatch ? refSuffixMatch[1] : '';
+                  return (
+                    <div key={sh.shipmentId} className="inline-flex items-center">
+                      <button
+                        type="button"
+                        onClick={() => handleSelectShipmentAdmin(sh.shipmentId)}
+                        className={`px-2.5 py-1 rounded-lg text-[11px] font-extrabold border cursor-pointer transition-all ${
+                          isAct
+                            ? 'bg-violet-700 text-white border-violet-700 shadow-xs'
+                            : 'bg-white text-slate-700 border-slate-200 hover:bg-violet-50 hover:border-violet-300'
+                        }`}
+                      >
+                        {sh.shipmentLabel || `Emb. ${sh.shipmentIndex}`}
+                        {sh.operationNumber ? ` · ${sh.operationNumber}` : ''}
+                        {refSuffix ? ` (${refSuffix})` : ''} · {(sh.containers || []).length} CNT
+                      </button>
+                      {shipmentsList.length > 1 && isAct && (
+                        <button
+                          type="button"
+                          onClick={() => handleRemovePartialShipmentAdmin(sh.shipmentId)}
+                          title="Eliminar este embarque parcial"
+                          className="ml-0.5 p-1 rounded text-rose-500 hover:bg-rose-100 bg-transparent border-none cursor-pointer"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      )}
+                    </div>
+                  );
+                })}
+                <button
+                  type="button"
+                  onClick={handleAddPartialShipmentAdmin}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-white hover:bg-slate-900 hover:text-white text-slate-700 text-[11px] font-bold border border-slate-300 cursor-pointer transition-colors"
+                >
+                  <Plus className="w-3 h-3" />
+                  <span>Embarque</span>
+                </button>
+                <span className="text-[10.5px] font-mono font-bold text-slate-500 ml-1">
+                  Saldo OC:{' '}
+                  {poFulfillment.totalShipped === 0 ? (
+                    <span className="text-slate-700">Pend. {poFulfillment.totalOrdered.toLocaleString('es-MX')}</span>
+                  ) : poFulfillment.netDiff === 0 && (poFulfillment.varianceItems || []).length === 0 ? (
+                    <span className="text-emerald-700 font-black">✓ Exacto</span>
+                  ) : (
+                    <span className="text-amber-700 font-black">
+                      {poFulfillment.netDiff > 0 ? '+' : ''}
+                      {poFulfillment.netDiff.toLocaleString('es-MX')} PZA
+                    </span>
+                  )}
+                </span>
+              </div>
+
+              {/* Semáforos clicables: llevan directo a su subpestaña */}
+              <div className="flex flex-wrap items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setActiveDetailTab('operacion');
+                    setVerifierExpanded(true);
+                  }}
+                  className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full border text-[10.5px] font-extrabold cursor-pointer ${
+                    regla318State === 'red'
+                      ? 'bg-rose-100 text-rose-900 border-rose-300'
+                      : regla318State === 'amber'
+                      ? 'bg-amber-100 text-amber-900 border-amber-300'
+                      : 'bg-emerald-100 text-emerald-900 border-emerald-200'
+                  }`}
+                >
+                  {regla318State === 'red' ? (
+                    <AlertTriangle className="w-3 h-3" />
+                  ) : (
+                    <CheckCircle2 className="w-3 h-3" />
+                  )}
+                  <span>
+                    {regla318State === 'red'
+                      ? '3.1.8: Refacturar'
+                      : `${regla318OkCount}/8 Regla 3.1.8`}
+                  </span>
+                </button>
+
+                {activePortClock && (
+                  <button
+                    type="button"
+                    onClick={() => setActiveDetailTab('puerto')}
+                    className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full border text-[10.5px] font-extrabold cursor-pointer ${
+                      activePortClock.status === 'storage_incurred'
+                        ? 'bg-rose-100 text-rose-800 border-rose-300'
+                        : activePortClock.status === 'critical_last_day'
+                        ? 'bg-orange-100 text-orange-900 border-orange-300'
+                        : activePortClock.status === 'warning'
+                        ? 'bg-amber-100 text-amber-900 border-amber-300'
+                        : 'bg-emerald-100 text-emerald-800 border-emerald-200'
+                    }`}
+                  >
+                    <Clock className="w-3 h-3" />
+                    <span>{activePortClock.label}</span>
+                  </button>
+                )}
+
+                <button
+                  type="button"
+                  onClick={() => setActiveDetailTab('expediente')}
+                  className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full border bg-white hover:bg-slate-100 text-slate-700 border-slate-200 text-[10.5px] font-extrabold cursor-pointer"
+                >
+                  <FolderOpen className="w-3 h-3 text-[#6a9a04]" />
+                  <span>
+                    Expediente {vaultSlotStats.filled}/{vaultSlotStats.total}
+                  </span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setActiveDetailTab('mve')}
+                  className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full border text-[10.5px] font-extrabold cursor-pointer ${
+                    mveReadinessSummary.mnvaFolio
+                      ? 'bg-emerald-100 text-emerald-900 border-emerald-200'
+                      : mveReadinessSummary.isReadyToTransmit
+                      ? 'bg-blue-100 text-blue-900 border-blue-200'
+                      : 'bg-indigo-50 text-indigo-900 border-indigo-200'
+                  }`}
+                >
+                  <Scale className="w-3 h-3" />
+                  <span>
+                    {mveReadinessSummary.mnvaFolio
+                      ? `MVE ✓ ${mveReadinessSummary.mnvaFolio}`
+                      : `MVE ${mveReadinessSummary.mandatoryOkCount}/${mveReadinessSummary.mandatoryTotal}`}
+                  </span>
+                </button>
+              </div>
+            </div>
+
+            {/* Renglón 3: Subnavegación de 6 subpestañas enfocadas */}
+            <div className="px-3.5 sm:px-5 py-2 bg-white flex flex-wrap items-center gap-1.5">
+              {[
+                {
+                  id: 'operacion',
+                  label: 'Operación',
+                  icon: FileText,
+                  badge: regla318State === 'red' ? '!' : regla318State === 'amber' ? `${regla318OkCount}/8` : null,
+                  badgeTone:
+                    regla318State === 'red'
+                      ? 'bg-rose-600 text-white'
+                      : 'bg-amber-100 text-amber-900',
+                },
+                {
+                  id: 'contenedores',
+                  label: 'Contenedores',
+                  icon: Package,
+                  badge: String((ambiente.containers || []).length),
+                  badgeTone: 'bg-slate-200/80 text-slate-700',
+                },
+                {
+                  id: 'puerto',
+                  label: 'Puerto y Despacho',
+                  icon: Ship,
+                  badge:
+                    activePortClock?.status === 'storage_incurred'
+                      ? 'Almac.'
+                      : activePortClock?.status === 'critical_last_day' || activePortClock?.status === 'warning'
+                      ? 'Alerta'
+                      : null,
+                  badgeTone:
+                    activePortClock?.status === 'storage_incurred'
+                      ? 'bg-rose-600 text-white'
+                      : 'bg-amber-500 text-white',
+                },
+                {
+                  id: 'expediente',
+                  label: 'Expediente',
+                  icon: FolderOpen,
+                  badge: `${vaultSlotStats.filled}/${vaultSlotStats.total}`,
+                  badgeTone: 'bg-slate-200/80 text-slate-700',
+                },
+                {
+                  id: 'cartas',
+                  label: 'Cartas Aduanales',
+                  icon: FileCheck,
+                  badge: needsClarificationLetter ? '3' : '2',
+                  badgeTone: 'bg-slate-200/80 text-slate-700',
+                },
+                {
+                  id: 'mve',
+                  label: 'MVE',
+                  icon: Scale,
+                  badge: mveReadinessSummary.mnvaFolio
+                    ? '✓'
+                    : `${mveReadinessSummary.mandatoryOkCount}/${mveReadinessSummary.mandatoryTotal}`,
+                  badgeTone: mveReadinessSummary.mnvaFolio
+                    ? 'bg-emerald-600 text-white'
+                    : 'bg-indigo-100 text-indigo-900',
+                },
+              ].map((tab) => {
+                const Icon = tab.icon;
+                const isActive = activeDetailTab === tab.id;
+                return (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    onClick={() => setActiveDetailTab(tab.id)}
+                    className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-black border cursor-pointer transition-all ${
+                      isActive
+                        ? 'bg-slate-900 text-[#a3e635] border-slate-900 shadow-xs'
+                        : 'bg-slate-50 text-slate-700 border-slate-200/80 hover:bg-slate-100'
+                    }`}
+                  >
+                    <Icon className="w-3.5 h-3.5" />
+                    <span>{tab.label}</span>
+                    {tab.badge && (
+                      <span
+                        className={`px-1.5 py-0.5 rounded-full text-[9.5px] font-black leading-none ${
+                          isActive ? 'bg-white/15 text-white' : tab.badgeTone
+                        }`}
+                      >
+                        {tab.badge}
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+
             {saveError && (
-              <div className="p-3 rounded-xl bg-rose-50 border border-rose-300 text-rose-900 text-xs font-bold flex items-center justify-between gap-2">
+              <div className="mx-4 mb-3 p-3 rounded-xl bg-rose-50 border border-rose-300 text-rose-900 text-xs font-bold flex items-center justify-between gap-2">
                 <span className="inline-flex items-center gap-1.5">
                   <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0" />
                   <span>Error al guardar en base de datos: {saveError}</span>
@@ -2566,90 +2639,39 @@ export default function OperationAmbienteView({
                 </button>
               </div>
             )}
+          </section>
 
-            {/* Selector de Embarques Parciales (1 OC -> N Embarques independientes) + Saldo de OC */}
-            <div className="p-3 rounded-xl bg-violet-50/70 border border-violet-200 space-y-2.5">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex flex-wrap items-center gap-1.5">
-                  <span className="text-[10px] font-black uppercase tracking-wider text-violet-900 mr-1">
-                    Embarques de {selectedPO.po_number}:
-                  </span>
-                  {shipmentsList.map((sh) => {
-                    const isAct = sh.shipmentId === ambiente.shipmentId;
-                    const refSuffixMatch = String(sh.customsBrokerRef || '').match(/(-\d{2})\s*$/);
-                    const refSuffix = refSuffixMatch ? refSuffixMatch[1] : '';
-                    return (
-                      <div key={sh.shipmentId} className="inline-flex items-center">
-                        <button
-                          type="button"
-                          onClick={() => handleSelectShipmentAdmin(sh.shipmentId)}
-                          className={`px-3 py-1 rounded-lg text-xs font-extrabold border cursor-pointer transition-all ${
-                            isAct
-                              ? 'bg-violet-700 text-white border-violet-700 shadow-xs'
-                              : 'bg-white text-violet-950 border-violet-200 hover:bg-violet-100'
-                          }`}
-                        >
-                          {sh.shipmentLabel || `Emb. ${sh.shipmentIndex}`}
-                          {sh.operationNumber ? ` · ${sh.operationNumber}` : ''}
-                          {refSuffix ? ` (${refSuffix})` : ''} ·{' '}
-                          {sh.invoiceNumber || 'Sin factura'} ({(sh.containers || []).length} CNT)
-                        </button>
-                        {shipmentsList.length > 1 && isAct && (
-                          <button
-                            type="button"
-                            onClick={() => handleRemovePartialShipmentAdmin(sh.shipmentId)}
-                            title="Eliminar este embarque parcial"
-                            className="ml-1 p-1 rounded text-rose-500 hover:bg-rose-100 bg-transparent border-none cursor-pointer"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
-                        )}
-                      </div>
-                    );
-                  })}
-                  <button
-                    type="button"
-                    onClick={handleAddPartialShipmentAdmin}
-                    className="inline-flex items-center gap-1 px-3 py-1 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold border-none cursor-pointer"
-                  >
-                    <Plus className="w-3.5 h-3.5" />
-                    <span>+ Nuevo Embarque Parcial</span>
-                  </button>
-                </div>
-
-                <div className="text-[11px] font-mono font-bold text-violet-950 flex flex-wrap items-center gap-1.5">
-                  <span>
-                    Saldo OC: Ordenado {poFulfillment.totalOrdered.toLocaleString('es-MX')} · Embarcado{' '}
-                    {poFulfillment.totalShipped.toLocaleString('es-MX')}
-                    {poFulfillment.totalExternalShipped > 0
-                      ? ` (${poFulfillment.totalExternalShipped.toLocaleString('es-MX')} en otra PO)`
-                      : ''}{' '}
-                    ·
-                  </span>
-                  {poFulfillment.totalShipped === 0 ? (
-                    <span className="text-slate-600 font-black">
-                      Pendiente {poFulfillment.totalOrdered.toLocaleString('es-MX')} PZA
-                    </span>
-                  ) : poFulfillment.netDiff === 0 && (poFulfillment.varianceItems || []).length === 0 ? (
-                    <span className="text-emerald-700 font-black">✓ Exacto (0 dif.)</span>
-                  ) : (
-                    <>
-                      <span className="text-amber-700 font-black">
-                        Dif. {poFulfillment.netDiff > 0 ? '+' : ''}
-                        {poFulfillment.netDiff.toLocaleString('es-MX')} PZA
-                      </span>
-                      {(poFulfillment.varianceItems || []).length > 0 && (
-                        <span className="px-1.5 py-0.5 rounded bg-amber-100/90 border border-amber-300 text-amber-900 text-[10px] font-extrabold">
-                          {poFulfillment.varianceItems
-                            .map((v) => `${v.sku} ${v.diff > 0 ? '+' : ''}${v.diff}`)
-                            .join(' · ')}
-                        </span>
-                      )}
-                    </>
-                  )}
-                </div>
+          {/* SUBPESTAÑA 1: OPERACIÓN (Partidas, Consolidación, Bloques A/B/C y Verificador 3.1.8) */}
+          {activeDetailTab === 'operacion' && (
+          <>
+          <section className="bg-white border border-slate-200/90 rounded-2xl p-4 sm:p-5 shadow-sm space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-3">
+              <div>
+                <h3 className="text-sm sm:text-base font-black text-slate-900 m-0">
+                  {selectedSupplier?.name || 'Fabricante'} · {ambiente.shipmentLabel || 'Emb. 1'}
+                  {ambiente.operationNumber ? ` (${ambiente.operationNumber})` : ''}
+                </h3>
+                <p className="text-xs text-slate-500 mt-0.5 m-0">
+                  Total Embarque:{' '}
+                  <strong className="text-slate-900">
+                    USD ${totalShipmentUsd.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                  </strong>{' '}
+                  (Total OC: USD ${totalPoUsd.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}) · Tax ID:{' '}
+                  <span className="font-mono font-bold">{selectedSupplier?.taxId || 'Sin capturar'}</span> · C.P.{' '}
+                  <span className="font-mono font-bold">{selectedSupplier?.zipCode || '—'}</span>
+                </p>
               </div>
+              <button
+                type="button"
+                onClick={() => setActiveDetailTab('expediente')}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-[#6a9a04]/10 hover:bg-[#6a9a04]/20 text-[#4f7403] border border-[#6a9a04]/30 text-xs font-extrabold cursor-pointer transition-colors"
+              >
+                <Upload className="w-3.5 h-3.5" />
+                <span>Subir PDFs / Auto-llenar ({vaultSlotStats.filled}/{vaultSlotStats.total})</span>
+              </button>
+            </div>
 
+            <div className="p-3 rounded-xl bg-violet-50/70 border border-violet-200 space-y-2.5">
               {/* CONSOLIDACIÓN MULTI-PO: Vincular 2+ Órdenes de Compra en este mismo embarque / BL / Factura */}
               <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-xl bg-white/90 border border-indigo-200/80">
                 <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
@@ -3325,90 +3347,143 @@ export default function OperationAmbienteView({
             </div>
           </section>
 
-          {/* 3. AUDITORÍA NORMATIVA DE LOS 8 REQUISITOS DE LA FACTURA (REGLA 3.1.8 RGCE) Y ART. 81 RLA */}
-          <section className="bg-white border border-slate-200/90 rounded-2xl p-4 sm:p-5 shadow-sm space-y-3">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div>
+          {/* 3. AUDITORÍA NORMATIVA DE LOS 8 REQUISITOS DE LA FACTURA (REGLA 3.1.8 RGCE) — PANEL INTELIGENTE DESPLEGABLE */}
+          <section className="bg-white border border-slate-200/90 rounded-2xl shadow-sm overflow-hidden">
+            <button
+              type="button"
+              onClick={() => setVerifierExpanded(!isVerifierOpen)}
+              className={`w-full p-4 sm:px-5 sm:py-3.5 flex flex-wrap items-center justify-between gap-2 text-left border-none cursor-pointer transition-colors ${
+                regla318State === 'red'
+                  ? 'bg-rose-50/80 hover:bg-rose-50'
+                  : regla318State === 'amber'
+                  ? 'bg-amber-50/70 hover:bg-amber-50'
+                  : 'bg-emerald-50/60 hover:bg-emerald-50'
+              }`}
+            >
+              <div className="min-w-0">
                 <span className="text-[10px] font-extrabold uppercase tracking-wider text-violet-700">
-                  Prevención de Multas COVE ($26,160 a $43,620 MXN · Arts. 184-A/B LA) y MVE (Art. 185 II LA)
+                  Prevención de Multas COVE ($26,160 a $43,620 MXN) y MVE (Art. 185 II LA)
                 </span>
                 <h3 className="text-sm sm:text-base font-black text-slate-900 m-0">
-                  Verificador de los 8 Requisitos Obligatorios de la Factura (Regla 3.1.8 RGCE) y Contrato/OC (Art. 81 RLA)
+                  Verificador de los 8 Requisitos de la Factura (Regla 3.1.8 RGCE) y Art. 81 RLA
                 </h3>
               </div>
 
-              {compliance.needsRefacturacion ? (
-                <span className="inline-flex items-center gap-1 px-3 py-1 rounded-full bg-rose-100 text-rose-900 text-xs font-extrabold border border-rose-300">
-                  <AlertTriangle className="w-3.5 h-3.5" /> Exige Refacturación del Proveedor (No subsanable con Carta 3.1.8)
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                {regla318State === 'red' ? (
+                  <span className="inline-flex items-center gap-1 px-3 py-1 rounded-full bg-rose-100 text-rose-900 text-xs font-extrabold border border-rose-300">
+                    <AlertTriangle className="w-3.5 h-3.5" /> Requiere corrección / Refacturación
+                  </span>
+                ) : regla318State === 'amber' ? (
+                  <span className="inline-flex items-center gap-1 px-3 py-1 rounded-full bg-amber-100 text-amber-900 text-xs font-extrabold border border-amber-300">
+                    <FileCheck className="w-3.5 h-3.5" /> {regla318OkCount}/8 completos · {8 - regla318OkCount} pendiente(s)
+                  </span>
+                ) : (
+                  <span className="inline-flex items-center gap-1 px-3 py-1 rounded-full bg-emerald-100 text-emerald-900 text-xs font-extrabold border border-emerald-300">
+                    <CheckCircle2 className="w-3.5 h-3.5" /> 8/8 Requisitos Completos
+                  </span>
+                )}
+                <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-white/90 border border-slate-200 text-[11px] font-bold text-slate-700">
+                  {isVerifierOpen ? (
+                    <>
+                      <ChevronUp className="w-3.5 h-3.5" /> Ocultar
+                    </>
+                  ) : (
+                    <>
+                      <ChevronDown className="w-3.5 h-3.5" /> Ver detalle
+                    </>
+                  )}
                 </span>
-              ) : compliance.needsCarta318 ? (
-                <span className="inline-flex items-center gap-1 px-3 py-1 rounded-full bg-amber-100 text-amber-900 text-xs font-extrabold border border-amber-300">
-                  <FileCheck className="w-3.5 h-3.5" /> Subsanable con Carta Regla 3.1.8 RGCE ({compliance.fixableItems.length} punto(s))
-                </span>
-              ) : (
-                <span className="inline-flex items-center gap-1 px-3 py-1 rounded-full bg-emerald-100 text-emerald-900 text-xs font-extrabold border border-emerald-300">
-                  <CheckCircle2 className="w-3.5 h-3.5" /> 8/8 Requisitos Regla 3.1.8 Completos
-                </span>
-              )}
-            </div>
+              </div>
+            </button>
 
-            <div className="overflow-x-auto border border-slate-200 rounded-xl">
-              <table className="w-full text-left border-collapse text-xs">
-                <thead className="bg-slate-100 text-slate-600 text-[10px] font-extrabold uppercase tracking-wider">
-                  <tr>
-                    <th className="py-2 px-3">Requisito Regla 3.1.8 RGCE / Art. 36-A LA</th>
-                    <th className="py-2 px-3">Dato Registrado en el Ambiente</th>
-                    <th className="py-2 px-3">Dictamen / Acción Legal</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-100">
-                  {compliance.regla318Checks.map((chk) => (
-                    <tr
-                      key={chk.num}
-                      className={
-                        chk.status === 'refacturar'
-                          ? 'bg-rose-50/80'
-                          : chk.status === 'fixable_318'
-                          ? 'bg-amber-50/60'
-                          : 'hover:bg-slate-50/70'
-                      }
-                    >
-                      <td className="py-2 px-3 font-bold text-slate-800">
-                        {chk.field}
-                        <span className="block text-[10px] font-normal text-slate-500">
-                          {chk.requirement}
-                        </span>
-                      </td>
-                      <td className="py-2 px-3 font-mono text-[11px] text-slate-800">
-                        {chk.value}
-                      </td>
-                      <td className="py-2 px-3">
-                        {chk.status === 'ok' ? (
-                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 text-[10px] font-extrabold border border-emerald-200">
-                            ✓ {chk.remedy}
-                          </span>
-                        ) : chk.status === 'fixable_318' ? (
-                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-amber-100 text-amber-900 text-[10px] font-extrabold border border-amber-300">
-                            ✓ {chk.remedy}
-                          </span>
-                        ) : chk.status === 'refacturar' ? (
-                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-rose-100 text-rose-900 text-[10px] font-extrabold border border-rose-300">
-                            ⚠ {chk.remedy}
-                          </span>
-                        ) : (
-                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-slate-100 text-slate-700 text-[10px] font-bold border border-slate-300">
-                            Pendiente: {chk.remedy}
-                          </span>
-                        )}
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
+            {isVerifierOpen && (() => {
+              const pendingChecks = compliance.regla318Checks.filter((c) => c.status !== 'ok');
+              const showingFilteredPending =
+                regla318State !== 'green' && pendingChecks.length > 0 && !showAllVerifierRows;
+              const rowsToShow = showingFilteredPending ? pendingChecks : compliance.regla318Checks;
+              return (
+                <div className="p-4 sm:p-5 border-t border-slate-200 space-y-2.5">
+                  {regla318State !== 'green' && pendingChecks.length > 0 && pendingChecks.length < 8 && (
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                      <span className="font-bold text-slate-600">
+                        {showingFilteredPending
+                          ? `Mostrando solo los ${pendingChecks.length} requisito(s) que requieren atención:`
+                          : 'Mostrando los 8 requisitos completos:'}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setShowAllVerifierRows((v) => !v)}
+                        className="px-2.5 py-1 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-800 text-[11px] font-bold border border-slate-200 cursor-pointer"
+                      >
+                        {showingFilteredPending ? 'Ver todos los 8 requisitos' : 'Mostrar solo pendientes'}
+                      </button>
+                    </div>
+                  )}
+
+                  <div className="overflow-x-auto border border-slate-200 rounded-xl">
+                    <table className="w-full text-left border-collapse text-xs">
+                      <thead className="bg-slate-100 text-slate-600 text-[10px] font-extrabold uppercase tracking-wider">
+                        <tr>
+                          <th className="py-2 px-3">Requisito Regla 3.1.8 RGCE / Art. 36-A LA</th>
+                          <th className="py-2 px-3">Dato Registrado en el Ambiente</th>
+                          <th className="py-2 px-3">Dictamen / Acción Legal</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100">
+                        {rowsToShow.map((chk) => (
+                          <tr
+                            key={chk.num}
+                            className={
+                              chk.status === 'refacturar'
+                                ? 'bg-rose-50/80'
+                                : chk.status === 'fixable_318'
+                                ? 'bg-amber-50/60'
+                                : 'hover:bg-slate-50/70'
+                            }
+                          >
+                            <td className="py-2 px-3 font-bold text-slate-800">
+                              {chk.field}
+                              <span className="block text-[10px] font-normal text-slate-500">
+                                {chk.requirement}
+                              </span>
+                            </td>
+                            <td className="py-2 px-3 font-mono text-[11px] text-slate-800">
+                              {chk.value}
+                            </td>
+                            <td className="py-2 px-3">
+                              {chk.status === 'ok' ? (
+                                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 text-[10px] font-extrabold border border-emerald-200">
+                                  ✓ {chk.remedy}
+                                </span>
+                              ) : chk.status === 'fixable_318' ? (
+                                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-amber-100 text-amber-900 text-[10px] font-extrabold border border-amber-300">
+                                  ✓ {chk.remedy}
+                                </span>
+                              ) : chk.status === 'refacturar' ? (
+                                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-rose-100 text-rose-900 text-[10px] font-extrabold border border-rose-300">
+                                  ⚠ {chk.remedy}
+                                </span>
+                              ) : (
+                                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-slate-100 text-slate-700 text-[10px] font-bold border border-slate-300">
+                                  Pendiente: {chk.remedy}
+                                </span>
+                              )}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              );
+            })()}
           </section>
+          </>
+          )}
 
-          {/* 4. DESGLOSE DE CONTENEDORES DEL PACKING LIST Y ARMADOR DE DESPACHOS (-00, -01) */}
+          {/* SUBPESTAÑA 2: CONTENEDORES Y ARMADO DE DESPACHOS (-00, -01) */}
+          {activeDetailTab === 'contenedores' && (
           <section className="bg-white border border-slate-200/90 rounded-2xl p-4 sm:p-5 shadow-sm space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div>
@@ -3670,8 +3745,10 @@ export default function OperationAmbienteView({
               ))}
             </div>
           </section>
+          )}
 
-          {/* 4B. SEGUIMIENTO MARÍTIMO Y DESPACHO ADUANERO (RELOJ 7 DÍAS LIBRES · CONTECON / TIMSA / SSA) */}
+          {/* SUBPESTAÑA 3: PUERTO Y DESPACHO (RELOJ 7 DÍAS LIBRES · CONTECON / TIMSA / SSA) */}
+          {activeDetailTab === 'puerto' && (
           <CustomsClearanceTracker
             ambiente={ambiente}
             onChangeAmbiente={updateAmbienteDirty}
@@ -3681,8 +3758,10 @@ export default function OperationAmbienteView({
             customsBrokers={normalizedImporter.customsBrokers}
             onOpenImporterSettings={onOpenImporterSettings}
           />
+          )}
 
-          {/* 4C. MANIFESTACIÓN DE VALOR ELECTRÓNICA (MVE · FORMATO E2 · RGCE 1.5.1 · ART. 81 RLA) */}
+          {/* SUBPESTAÑA 6: MANIFESTACIÓN DE VALOR ELECTRÓNICA (MVE · FORMATO E2 · ART. 81 RLA) */}
+          {activeDetailTab === 'mve' && (
           <MvePanel
             po={selectedPO}
             ambiente={ambiente}
@@ -3693,19 +3772,35 @@ export default function OperationAmbienteView({
             fallbackInvoiceUsd={totalShipmentUsd}
             onChangeAmbiente={updateAmbienteDirty}
             onNotify={showToast}
+            defaultExpanded
+            alwaysOpen
           />
+          )}
 
-          {/* 5. BÓVEDA DOCUMENTAL POR ACTOR Y GENERADOR DE LAS 3 CARTAS ADUANALES */}
-          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-            {/* Bóveda Documental */}
+          {/* SUBPESTAÑA 4: EXPEDIENTE / BÓVEDA DOCUMENTAL POR ACTOR (ANCHO COMPLETO) */}
+          {activeDetailTab === 'expediente' && (
             <section className="bg-white border border-slate-200/90 rounded-2xl p-4 sm:p-5 shadow-sm space-y-3">
-              <div>
-                <span className="text-[10px] font-extrabold uppercase tracking-wider text-[#6a9a04]">
-                  Expediente Electrónico Único (Art. 59 LA y Art. 81 RLA)
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <span className="text-[10px] font-extrabold uppercase tracking-wider text-[#6a9a04]">
+                    Expediente Electrónico Único (Art. 59 LA y Art. 81 RLA)
+                  </span>
+                  <h3 className="text-sm sm:text-base font-black text-slate-900 m-0">
+                    Bóveda Documental por Actor (Compras · Fabricante · Forwarder · Agencia)
+                  </h3>
+                </div>
+                <span
+                  className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-full border text-xs font-extrabold ${
+                    vaultSlotStats.filled === vaultSlotStats.total
+                      ? 'bg-emerald-100 text-emerald-900 border-emerald-300'
+                      : 'bg-slate-100 text-slate-800 border-slate-200'
+                  }`}
+                >
+                  <FolderOpen className="w-3.5 h-3.5 text-[#6a9a04]" />
+                  <span>
+                    {vaultSlotStats.filled} de {vaultSlotStats.total} apartados con archivo ({currentPoDocs.length} total)
+                  </span>
                 </span>
-                <h3 className="text-sm sm:text-base font-black text-slate-900 m-0">
-                  Bóveda Documental por Actor (Compras · Fabricante · Forwarder · Agencia)
-                </h3>
               </div>
 
               {/* Carga Múltiple con Auto-Clasificación (Drag & Drop o selección múltiple) */}
@@ -3841,8 +3936,10 @@ export default function OperationAmbienteView({
                 })}
               </div>
             </section>
+          )}
 
-            {/* Generador Automático de las 3 Cartas Aduanales en Hoja Membretada y Firmada */}
+          {/* SUBPESTAÑA 5: CARTAS ADUANALES EN HOJA MEMBRETADA Y FIRMADA */}
+          {activeDetailTab === 'cartas' && (
             <section className="bg-white border border-slate-200/90 rounded-2xl p-4 sm:p-5 shadow-sm space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div>
@@ -4090,20 +4187,52 @@ export default function OperationAmbienteView({
                 </div>
               )}
 
-              {/* Vista Previa Real en Hoja Membretada (Proporcional Carta 1:1 con PDF y Zona Segura Automática) */}
-              <CustomsLetterSheetPreview
-                letterModel={letterModel}
-                generatedLetter={generatedLetter}
-                activeLetterType={activeLetterType}
-                normalizedImporter={normalizedImporter}
-              />
+              {/* Vista Previa Real en Hoja Membretada bajo demanda (colapsada por defecto para reducir ruido visual) */}
+              <div className="border border-slate-200 rounded-xl overflow-hidden bg-slate-50/70">
+                <button
+                  type="button"
+                  onClick={() => setShowLetterPreview((v) => !v)}
+                  className="w-full px-3.5 py-2.5 flex items-center justify-between gap-2 bg-slate-100/80 hover:bg-slate-100 text-xs font-extrabold text-slate-800 border-none cursor-pointer transition-colors"
+                >
+                  <span className="inline-flex items-center gap-1.5">
+                    {showLetterPreview ? (
+                      <EyeOff className="w-3.5 h-3.5 text-violet-700" />
+                    ) : (
+                      <Eye className="w-3.5 h-3.5 text-violet-700" />
+                    )}
+                    <span>
+                      {showLetterPreview
+                        ? 'Ocultar vista previa en hoja membretada'
+                        : 'Ver vista previa en hoja membretada (Carta 1:1 con PDF)'}
+                    </span>
+                  </span>
+                  {showLetterPreview ? (
+                    <ChevronUp className="w-4 h-4 text-slate-500" />
+                  ) : (
+                    <ChevronDown className="w-4 h-4 text-slate-500" />
+                  )}
+                </button>
+                {showLetterPreview && (
+                  <div className="p-3 bg-white border-t border-slate-200 max-w-2xl mx-auto">
+                    <CustomsLetterSheetPreview
+                      letterModel={letterModel}
+                      generatedLetter={generatedLetter}
+                      activeLetterType={activeLetterType}
+                      normalizedImporter={normalizedImporter}
+                    />
+                  </div>
+                )}
+              </div>
             </section>
-          </div>
+          )}
 
-          {/* Barra fija inferior de Auto-Guardado y Guardar Ambiente siempre visible */}
+          {/* Barra fija inferior de Auto-Guardado y Guardar siempre visible */}
           <div className="sticky bottom-3 z-30 bg-slate-900/95 backdrop-blur-sm text-white border border-slate-700 rounded-2xl px-4 py-2.5 shadow-xl flex flex-wrap items-center justify-between gap-3">
             <div className="flex items-center gap-2.5 text-xs">
-              <span className="font-mono font-black text-[#a3e635]">{selectedPO.po_number}</span>
+              <span className="font-mono font-black text-[#a3e635]">
+                {ambiente.operationNumber ? `${ambiente.operationNumber} · ` : ''}
+                {selectedPO.po_number}
+              </span>
               <span className="text-slate-300">·</span>
               {saving ? (
                 <span className="text-amber-300 font-bold">Guardando cambios automáticamente...</span>
@@ -4113,8 +4242,8 @@ export default function OperationAmbienteView({
                 <span className="text-emerald-300 font-bold inline-flex items-center gap-1">
                   <CheckCircle2 className="w-3.5 h-3.5" />
                   {lastSavedAt
-                    ? `Todos los cambios guardados (${lastSavedAt})`
-                    : 'Auto-guardado activo · Todos los cambios al día'}
+                    ? `Guardado (${lastSavedAt})`
+                    : 'Auto-guardado activo · Todo al día'}
                 </span>
               )}
             </div>
@@ -4132,11 +4261,11 @@ export default function OperationAmbienteView({
               </button>
               <button
                 type="button"
-                onClick={() => setBrokerModalDispatch(dispatches[0] || { dispatchCode: '-00' })}
+                onClick={handleHeaderReportToBroker}
                 className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl bg-blue-700 hover:bg-blue-600 text-white text-xs font-extrabold border-none cursor-pointer shadow-sm"
               >
                 <Mail className="w-3.5 h-3.5" />
-                <span>Reportar a AA</span>
+                <span>Reportar al AA</span>
               </button>
               <button
                 type="button"
@@ -4145,13 +4274,93 @@ export default function OperationAmbienteView({
                 className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-xl bg-[#6a9a04] hover:bg-[#5a8503] text-white text-xs font-black border-none cursor-pointer shadow-sm"
               >
                 <Save className="w-3.5 h-3.5" />
-                <span>{saving ? 'Guardando...' : 'Guardar Ambiente'}</span>
+                <span>{saving ? 'Guardando...' : 'Guardar'}</span>
               </button>
             </div>
           </div>
         </div>
       )}
       </>
+      )}
+
+      {/* Selector rápido de Despacho cuando hay múltiples despachos (-00, -01) al usar Reportar al AA / Cotizador */}
+      {selectedPO && dispatchPickerAction && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-900/55 backdrop-blur-xs flex items-center justify-center p-4"
+          onClick={() => setDispatchPickerAction(null)}
+        >
+          <div
+            className="bg-white border border-slate-200 rounded-2xl shadow-2xl max-w-lg w-full p-5 space-y-3"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start justify-between gap-2">
+              <div>
+                <span className="text-[10px] font-extrabold uppercase tracking-wider text-violet-700">
+                  Múltiples Despachos en {ambiente.operationNumber || selectedPO.po_number}
+                </span>
+                <h3 className="text-base font-black text-slate-900 m-0">
+                  {dispatchPickerAction === 'broker'
+                    ? 'Selecciona el despacho para Reportar al AA'
+                    : 'Selecciona el despacho para abrir en Cotizador / Glosa'}
+                </h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setDispatchPickerAction(null)}
+                className="p-1 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-100 bg-transparent border-none cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="space-y-2">
+              {effectiveDispatches.map((dsp) => (
+                <button
+                  key={dsp.dispatchCode}
+                  type="button"
+                  onClick={() => {
+                    const action = dispatchPickerAction;
+                    setDispatchPickerAction(null);
+                    if (action === 'broker') {
+                      setBrokerModalDispatch(dsp);
+                    } else {
+                      onSendDispatchToQuoter?.({
+                        po: selectedPO,
+                        supplier: selectedSupplier,
+                        ambiente,
+                        dispatch: dsp,
+                        poItems: effectiveShipmentItems,
+                      });
+                    }
+                  }}
+                  className="w-full text-left p-3 rounded-xl border border-slate-200 hover:border-violet-400 hover:bg-violet-50/70 bg-slate-50/60 transition-all cursor-pointer flex items-center justify-between gap-3"
+                >
+                  <div className="space-y-0.5 min-w-0">
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <span className="font-mono font-black text-xs text-slate-900">
+                        Despacho{' '}
+                        {String(ambiente.customsBrokerRef || selectedPO.po_number || '').replace(
+                          /-\d{2}$/,
+                          ''
+                        )}
+                        {dsp.dispatchCode}
+                      </span>
+                      <span className="text-[10px] font-mono font-bold px-2 py-0.5 rounded bg-white border border-violet-200 text-violet-800">
+                        {dsp.containerListStr || 'Sin contenedores asignados'}
+                      </span>
+                    </div>
+                    <p className="text-[11px] font-mono text-slate-600 m-0">
+                      {dsp.totalPackages.toLocaleString('es-MX')} bultos ·{' '}
+                      {dsp.totalGrossWeightKg.toLocaleString('es-MX')} kg · Flete USD $
+                      {dsp.allocatedOceanPureUsd.toLocaleString('es-MX')}
+                    </p>
+                  </div>
+                  <ArrowRight className="w-4 h-4 text-violet-700 shrink-0" />
+                </button>
+              ))}
+            </div>
+          </div>
+        </div>
       )}
 
       {/* Modal Bloque B: Reportar Paquete de Despacho a Agente Aduanal (Outlook .eml + Resend) */}

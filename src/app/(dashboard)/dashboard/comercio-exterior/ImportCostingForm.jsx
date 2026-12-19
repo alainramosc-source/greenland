@@ -2209,7 +2209,7 @@ export default function ImportCostingForm({
         </div>
       )}
 
-      {/* SELECTOR DE MÓDULO: 1) BANDEJA DE OPERACIONES / AMBIENTE POR OC vs 2) COTIZADOR DUAL Y MATRIZ DE GLOSA */}
+      {/* SELECTOR DE MÓDULO: 1) TORRE DE CONTROL vs 2) COTIZADOR vs 3) PERFIL DEL IMPORTADOR */}
       <div className="bg-white border border-slate-200/90 rounded-2xl p-2 shadow-sm flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap items-center gap-1.5">
           <button
@@ -2222,8 +2222,15 @@ export default function ImportCostingForm({
             }`}
           >
             <Layers className="w-4 h-4" />
-            <span>
-              1. Torre de Control y Ambientes por OC ({purchaseOrders.length})
+            <span>Torre de Control</span>
+            <span
+              className={`px-1.5 py-0.5 rounded-full text-[10px] font-black ${
+                activeModuleTab === 'ambiente'
+                  ? 'bg-white/20 text-white'
+                  : 'bg-slate-200 text-slate-700'
+              }`}
+            >
+              {purchaseOrders.length}
             </span>
           </button>
           <button
@@ -2236,9 +2243,7 @@ export default function ImportCostingForm({
             }`}
           >
             <Calculator className="w-4 h-4" />
-            <span>
-              2. Cotizador Dual Landed Cost y Matriz de Glosa del Pedimento
-            </span>
+            <span>Cotizador</span>
           </button>
           <button
             type="button"
@@ -2250,17 +2255,15 @@ export default function ImportCostingForm({
             }`}
           >
             <Building2 className="w-4 h-4" />
-            <span>
-              3. Perfil del Importador (Membrete · Firma · Marcas · Aduanas)
-            </span>
+            <span>Perfil del Importador</span>
           </button>
         </div>
         <span className="text-[11px] font-bold text-slate-500 px-2">
           {activeModuleTab === 'ambiente'
-            ? 'Cumplimiento Regla 3.1.8 RGCE · Art. 81/81-A RLA · Packing List por Contenedor · Cartas Aduanales'
+            ? 'Operaciones · Contenedores · Puerto · Expediente · Cartas · MVE'
             : activeModuleTab === 'importer'
-            ? 'Datos Fiscales · Firma Digitalizada · Hoja Membretada · Marcas · Aduanas y Patentes'
-            : 'Simulador Dual Comercial / Aduana · Lector PDF de Proformas · Exportador Excel (.xlsx)'}
+            ? 'Datos Fiscales · Firma · Membrete · Marcas · Aduanas'
+            : 'Landed Cost · Glosa de Proforma · Excel'}
         </span>
       </div>
 
