@@ -4,7 +4,8 @@ import React, { useState, useEffect, useMemo, useRef } from 'react';
 import {
   Globe, DollarSign, TrendingUp, Package, Truck, Ship, ShieldCheck,
   AlertTriangle, CheckCircle2, Plus, Trash2, Copy, Save, RotateCcw,
-  Calculator, FileText, Eye, EyeOff, Scale, Layers, Info, Download, Building2
+  Calculator, FileText, Eye, EyeOff, Scale, Layers, Info, Download, Building2,
+  ChevronDown, ChevronUp, ArrowRight
 } from 'lucide-react';
 import {
   PRESET_SCENARIOS,
@@ -214,6 +215,8 @@ export default function ImportCostingForm({
   initialSavedScenarios = EMPTY_ARRAY,
 }) {
   const [activeModuleTab, setActiveModuleTab] = useState('quoter');
+  const [activeQuoterTab, setActiveQuoterTab] = useState('costeo'); // 'costeo' | 'precios' | 'glosa'
+  const [glosaPanelOverrides, setGlosaPanelOverrides] = useState({});
   const [livePurchaseOrders, setLivePurchaseOrders] = useState(() => purchaseOrders);
   const [liveServiceSuppliers, setLiveServiceSuppliers] = useState(() => serviceSuppliers);
   const [refreshingTariffs, setRefreshingTariffs] = useState(false);
@@ -1162,6 +1165,7 @@ export default function ImportCostingForm({
       const data = await res.json();
       if (data?.fields) {
         applyExtractedProformaFields(data.fields, file.name);
+        setGlosaPanelOverrides({});
       } else {
         showToast(data?.error || 'No se pudo leer la proforma PDF');
       }
@@ -1177,11 +1181,13 @@ export default function ImportCostingForm({
     if (!proformaPasteText.trim()) return;
     const fields = parseProformaText(proformaPasteText);
     applyExtractedProformaFields(fields, 'Texto pegado');
+    setGlosaPanelOverrides({});
     setProformaPasteText('');
     setShowPasteProforma(false);
   };
 
   const handleClearGlosaFields = () => {
+    setGlosaPanelOverrides({});
     setScenario((prev) => ({
       ...prev,
       pedimentoNumber: '',
@@ -2026,6 +2032,99 @@ export default function ImportCostingForm({
   const hasAnyGlosaIssue = glosaDecision.status === 'rejected';
   const glosaCommentsText = glosaDecision.instructionsText;
 
+  const glosaPanelStats = useMemo(() => {
+    const hasHeader = Boolean(
+      String(scenario.pedimentoNumber || '').trim() && String(scenario.customsOffice || '').trim()
+    );
+    const header = {
+      ok: hasHeader ? 1 : 0,
+      pending: hasHeader ? 0 : 1,
+      errors: 0,
+    };
+    const values = {
+      ok: glosaValueChecks.filter((c) => c.hasDeclared && !c.isMismatch).length,
+      pending: glosaValueChecks.filter((c) => !c.hasDeclared).length,
+      errors: glosaValueChecks.filter((c) => c.isMismatch).length,
+    };
+    const transport = {
+      ok: glosaDocChecks.transport.filter((r) => r.isMatch).length,
+      pending: glosaDocChecks.transport.filter((r) => r.status === 'pending').length,
+      errors: glosaDocChecks.transport.filter((r) => r.isMismatch).length,
+    };
+    const commercial = {
+      ok:
+        glosaDocChecks.commercial.filter((r) => r.isMatch).length +
+        (glosaDocChecks.importer?.isMatch ? 1 : 0),
+      pending:
+        glosaDocChecks.commercial.filter((r) => r.status === 'pending').length +
+        (glosaDocChecks.importer?.status === 'pending' ? 1 : 0),
+      errors:
+        glosaDocChecks.commercial.filter((r) => r.isMismatch).length +
+        (glosaDocChecks.importer?.isMismatch ? 1 : 0),
+    };
+    const mve = mveCrossAudit
+      ? {
+          ok: mveCrossAudit.checks.filter((c) => c.status === 'matches').length,
+          pending: mveCrossAudit.checks.filter((c) => c.status !== 'matches' && c.status !== 'differs')
+            .length,
+          errors: mveCrossAudit.mismatches.length,
+        }
+      : { ok: 0, pending: 0, errors: 0 };
+    const partidas = {
+      ok: partidaComparisons.filter((p) => p.isMatch).length,
+      pending: partidaComparisons.filter((p) => !p.decPartida).length,
+      errors:
+        partidaComparisons.filter((p) => p.isMismatch).length +
+        (partidaCountMismatch ? 1 : 0) +
+        (model.fractionPendingSkus?.length || 0) +
+        (model.igiPendingSkus?.length || 0),
+    };
+    return {
+      header,
+      values,
+      transport,
+      commercial,
+      mve,
+      partidas,
+      summary: {
+        ok: allChecksStats.totalMatched,
+        errors: allChecksStats.totalMismatched + mve.errors,
+        pending: values.pending + transport.pending + commercial.pending + partidas.pending,
+      },
+    };
+  }, [
+    scenario.pedimentoNumber,
+    scenario.customsOffice,
+    glosaValueChecks,
+    glosaDocChecks,
+    mveCrossAudit,
+    partidaComparisons,
+    partidaCountMismatch,
+    model.fractionPendingSkus,
+    model.igiPendingSkus,
+    allChecksStats,
+  ]);
+
+  const isGlosaPanelOpen = (key) => {
+    if (glosaPanelOverrides[key] !== undefined) return glosaPanelOverrides[key];
+    const st = glosaPanelStats[key];
+    if (!st) return true;
+    if (st.errors > 0) return true;
+    if (st.ok > 0 && st.pending === 0 && st.errors === 0) return false;
+    return true;
+  };
+
+  const toggleGlosaPanel = (key) => {
+    const currentlyOpen = isGlosaPanelOpen(key);
+    setGlosaPanelOverrides((prev) => ({ ...prev, [key]: !currentlyOpen }));
+  };
+
+  const handleCopyGlosaText = () => {
+    navigator.clipboard?.writeText(glosaCommentsText);
+    setCopiedGlosa(true);
+    setTimeout(() => setCopiedGlosa(false), 2000);
+  };
+
   const visibleLines = hideZeroRows
     ? model.lines.filter((l) => l.qty > 0)
     : model.lines;
@@ -2512,7 +2611,7 @@ export default function ImportCostingForm({
           </div>
         </div>
 
-        {/* Status banner explaining active allocation rule */}
+        {/* Status banner explaining active allocation rule + Shared Executive KPI Strip + 3 Focused Subtabs */}
         <div className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2 rounded-xl bg-slate-50 border border-slate-200/80 text-[11px]">
           <div className="flex items-center gap-2 text-slate-700">
             <Info className="w-4 h-4 text-[#6a9a04] shrink-0" />
@@ -2530,18 +2629,155 @@ export default function ImportCostingForm({
               </span>
             )}
           </div>
-          <button
-            type="button"
-            onClick={() => setHideZeroRows((v) => !v)}
-            className="inline-flex items-center gap-1 text-[11px] font-bold text-slate-600 hover:text-slate-900 bg-white px-2.5 py-1 rounded-lg border border-slate-200 cursor-pointer"
+          {activeQuoterTab === 'costeo' && (
+            <button
+              type="button"
+              onClick={() => setHideZeroRows((v) => !v)}
+              className="inline-flex items-center gap-1 text-[11px] font-bold text-slate-600 hover:text-slate-900 bg-white px-2.5 py-1 rounded-lg border border-slate-200 cursor-pointer"
+            >
+              {hideZeroRows ? <Eye className="w-3.5 h-3.5" /> : <EyeOff className="w-3.5 h-3.5" />}
+              <span>{hideZeroRows ? 'Mostrar SKUs en 0' : 'Ocultar SKUs en 0'}</span>
+            </button>
+          )}
+        </div>
+
+        {/* Tira Compartida de 4 Indicadores + 3 Subpestañas del Cotizador */}
+        <div className="pt-2.5 border-t border-slate-100 flex flex-wrap items-center justify-between gap-3">
+          {/* 3 Subpestañas enfocadas */}
+          <div
+            role="tablist"
+            aria-label="Secciones del cotizador"
+            className="flex flex-wrap items-center gap-1.5"
           >
-            {hideZeroRows ? <Eye className="w-3.5 h-3.5" /> : <EyeOff className="w-3.5 h-3.5" />}
-            <span>{hideZeroRows ? 'Mostrar SKUs en 0' : 'Ocultar SKUs en 0'}</span>
-          </button>
+            {[
+              {
+                id: 'costeo',
+                label: 'Costeo y Aduana',
+                icon: Calculator,
+                badge: `${model.totalUnits.toLocaleString('es-MX')} pzas`,
+                badgeTone: 'bg-slate-200/80 text-slate-700',
+              },
+              {
+                id: 'precios',
+                label: 'Precios y Rentabilidad',
+                icon: TrendingUp,
+                badge: fmtPct(model.overallMarginPct, 1),
+                badgeTone:
+                  model.overallMarginPct >= 20
+                    ? 'bg-emerald-100 text-emerald-800'
+                    : model.overallMarginPct > 0
+                    ? 'bg-amber-100 text-amber-800'
+                    : 'bg-slate-200/80 text-slate-700',
+              },
+              {
+                id: 'glosa',
+                label: 'Glosa de Proforma',
+                icon: ShieldCheck,
+                badge:
+                  glosaDecision.status === 'rejected'
+                    ? `⚠ ${glosaPanelStats.summary.errors} obs.`
+                    : glosaDecision.status === 'approved'
+                    ? `✓ ${glosaPanelStats.summary.ok} OK`
+                    : 'Pendiente',
+                badgeTone:
+                  glosaDecision.status === 'rejected'
+                    ? 'bg-rose-600 text-white'
+                    : glosaDecision.status === 'approved'
+                    ? 'bg-emerald-600 text-white'
+                    : 'bg-amber-100 text-amber-900',
+              },
+            ].map((tab) => {
+              const Icon = tab.icon;
+              const isActive = activeQuoterTab === tab.id;
+              return (
+                <button
+                  key={tab.id}
+                  type="button"
+                  role="tab"
+                  aria-selected={isActive}
+                  onClick={() => setActiveQuoterTab(tab.id)}
+                  className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-black border cursor-pointer transition-all ${
+                    isActive
+                      ? 'bg-slate-900 text-[#a3e635] border-slate-900 shadow-xs'
+                      : 'bg-slate-50 text-slate-700 border-slate-200/90 hover:bg-slate-100'
+                  }`}
+                >
+                  <Icon className="w-3.5 h-3.5" />
+                  <span>{tab.label}</span>
+                  <span
+                    className={`px-1.5 py-0.5 rounded-full text-[9.5px] font-black leading-none ${
+                      isActive ? 'bg-white/15 text-white' : tab.badgeTone
+                    }`}
+                  >
+                    {tab.badge}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+
+          {/* 4 Indicadores Ejecutivos Compartidos (visibles en las 3 subpestañas) */}
+          <div className="flex flex-wrap items-center gap-2 text-[11px] font-mono">
+            <button
+              type="button"
+              onClick={() => setActiveQuoterTab('costeo')}
+              className="px-2.5 py-1 rounded-xl bg-slate-900 text-white border border-slate-800 cursor-pointer text-left hover:bg-slate-800 transition-colors"
+            >
+              <span className="text-[9px] font-sans font-bold uppercase text-slate-400 block leading-none">
+                Costo Aterrizado
+              </span>
+              <span className="font-black text-[#a3e635]">{fmtMxn(model.totalLandedCostMxn)}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveQuoterTab('precios')}
+              className="px-2.5 py-1 rounded-xl bg-emerald-50 text-emerald-950 border border-emerald-200 cursor-pointer text-left hover:bg-emerald-100/70 transition-colors"
+            >
+              <span className="text-[9px] font-sans font-bold uppercase text-emerald-700 block leading-none">
+                Utilidad ({fmtPct(model.overallMarginPct, 1)})
+              </span>
+              <span className="font-black">{fmtMxn(model.grossProfitMxn)}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveQuoterTab('costeo')}
+              className="px-2.5 py-1 rounded-xl bg-amber-50 text-amber-950 border border-amber-200 cursor-pointer text-left hover:bg-amber-100/70 transition-colors"
+            >
+              <span className="text-[9px] font-sans font-bold uppercase text-amber-700 block leading-none">
+                Fondeo Banco
+              </span>
+              <span className="font-black">{fmtMxn(model.totalBankFundingMxn)}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveQuoterTab('glosa')}
+              className={`px-2.5 py-1 rounded-xl border cursor-pointer text-left transition-colors ${
+                glosaDecision.status === 'rejected'
+                  ? 'bg-rose-50 text-rose-900 border-rose-300 hover:bg-rose-100'
+                  : glosaDecision.status === 'approved'
+                  ? 'bg-emerald-50 text-emerald-900 border-emerald-300 hover:bg-emerald-100'
+                  : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
+              }`}
+            >
+              <span className="text-[9px] font-sans font-bold uppercase opacity-75 block leading-none">
+                Glosa Proforma
+              </span>
+              <span className="font-sans font-black">
+                {glosaDecision.status === 'rejected'
+                  ? `⚠ ${glosaPanelStats.summary.errors} obs.`
+                  : glosaDecision.status === 'approved'
+                  ? '✓ Aprobada'
+                  : 'Pendiente'}
+              </span>
+            </button>
+          </div>
         </div>
       </header>
 
-      {/* 2. DUAL SYNCHRONIZED WORKSPACE: LEFT = COMMERCIAL & PROFITABILITY | RIGHT = PEDIMENTO & AGENCY */}
+      {/* ===================================================================
+          SUBPESTAÑA 1: COSTEO Y ADUANA (MODELO DUAL SINCRONIZADO)
+         =================================================================== */}
+      {activeQuoterTab === 'costeo' && (
       <div className="grid grid-cols-1 xl:grid-cols-12 gap-5 items-start">
         {/* ===================================================================
             LEFT PANEL (7 COLS): COSTOS COMERCIALES, PARTIDAS (CXU) Y RENTABILIDAD
@@ -2966,19 +3202,19 @@ export default function ImportCostingForm({
             </div>
           </section>
 
-          {/* B) SKU TABLE: QTY, UNIT COST USD, TOTAL USD, %, IGI %, m3, CXU, PRECIO VENTA, UTILIDAD, % UTILIDAD */}
+          {/* B) SKU TABLE: QTY, UNIT COST USD, TOTAL USD, %, IGI %, m3, CXU (clean capture up to landed unit cost) */}
           <section className="bg-white border border-slate-200/90 rounded-2xl p-4 sm:p-5 shadow-sm space-y-4">
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
               <div>
                 <h3 className="text-base font-black text-slate-900 m-0">
-                  Desglose por Modelo (SKU): Costo Unitario (CXU) y Utilidad
+                  Desglose por Modelo (SKU): Costo Unitario (CXU)
                 </h3>
                 <p className="text-xs text-slate-500 m-0 mt-0.5">
                   Las partidas con cantidad 0 se conservan en la plantilla pero se excluyen automáticamente del reparto
                 </p>
               </div>
 
-              {/* Add SKU from catalog or custom row */}
+              {/* Add SKU from catalog, custom row, or jump to Precios */}
               <div className="flex flex-wrap items-center gap-2">
                 {products.length > 0 && (
                   <div className="flex items-center gap-1.5">
@@ -2990,7 +3226,7 @@ export default function ImportCostingForm({
                         setSelectedCatalogId(val);
                         if (val) addCatalogProductById(val);
                       }}
-                      className="px-2.5 py-1.5 rounded-xl border border-slate-200 bg-slate-50 text-xs font-semibold text-slate-800 max-w-[240px]"
+                      className="px-2.5 py-1.5 rounded-xl border border-slate-200 bg-slate-50 text-xs font-semibold text-slate-800 max-w-[220px]"
                     >
                       <option value="">+ Agregar SKU del Catálogo...</option>
                       {products.map((p) => (
@@ -3008,6 +3244,14 @@ export default function ImportCostingForm({
                 >
                   <Plus className="w-3.5 h-3.5" /> Renglón libre
                 </button>
+                <button
+                  type="button"
+                  onClick={() => setActiveQuoterTab('precios')}
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl border border-emerald-200 bg-emerald-50 hover:bg-emerald-100 text-xs font-extrabold text-emerald-900 cursor-pointer"
+                >
+                  <span>Precios y Márgenes</span>
+                  <ArrowRight className="w-3.5 h-3.5" />
+                </button>
               </div>
             </div>
 
@@ -3015,7 +3259,7 @@ export default function ImportCostingForm({
               <table className="w-full text-left border-collapse text-xs">
                 <thead className="bg-slate-100 text-slate-600 text-[10px] font-extrabold uppercase tracking-wider">
                   <tr>
-                    <th className="py-2.5 px-2.5 min-w-[155px]">Modelo / SKU</th>
+                    <th className="py-2.5 px-2.5 min-w-[165px]">Modelo / SKU</th>
                     <th className="py-2.5 px-2 text-right w-20">QTY</th>
                     <th className="py-2.5 px-2 text-right w-24">Unit USD</th>
                     <th className="py-2.5 px-2 text-right">Total USD</th>
@@ -3026,18 +3270,6 @@ export default function ImportCostingForm({
                     </th>
                     <th className="py-2.5 px-2.5 text-right bg-slate-200/70 text-slate-900 font-black">
                       CXU (MXN)
-                    </th>
-                    <th className="py-2.5 px-2 text-right w-24 bg-emerald-50/70 text-emerald-900">
-                      Precio Venta
-                    </th>
-                    <th className="py-2.5 px-2.5 text-right bg-emerald-50/70 text-emerald-900">
-                      Venta Total
-                    </th>
-                    <th className="py-2.5 px-2.5 text-right bg-emerald-50/70 text-emerald-900">
-                      Utilidad/u
-                    </th>
-                    <th className="py-2.5 px-2 text-right bg-emerald-50/70 text-emerald-900">
-                      % Util.
                     </th>
                     <th className="py-2.5 px-1.5 text-center w-8"></th>
                   </tr>
@@ -3197,63 +3429,6 @@ export default function ImportCostingForm({
                           )}
                         </td>
 
-                        {/* Sale Price MXN */}
-                        <td className="py-2 px-2 text-right bg-emerald-50/30">
-                          <input
-                            type="number"
-                            min="0"
-                            step="1"
-                            aria-label={`Precio venta ${line.name}`}
-                            value={line.salePriceMxn}
-                            onChange={(e) => updateLine(line.id, 'salePriceMxn', e.target.value)}
-                            className="w-20 px-2 py-1 text-right rounded-lg border border-emerald-200 bg-white text-xs font-mono font-bold text-emerald-950"
-                          />
-                          {model.salePricesIncludeVat && line.salePriceNetMxn > 0 && (
-                            <div className="text-[9px] font-mono text-emerald-700 mt-0.5">
-                              s/IVA: {fmtMxn(line.salePriceNetMxn)}
-                            </div>
-                          )}
-                        </td>
-
-                        {/* Total Sale MXN */}
-                        <td className="py-2 px-2.5 text-right bg-emerald-50/30 font-bold text-emerald-900">
-                          {isZero ? '$0.00' : fmtMxn(line.totalSaleMxn)}
-                        </td>
-
-                        {/* Unit Profit MXN */}
-                        <td className="py-2 px-2.5 text-right bg-emerald-50/30 font-bold">
-                          {isZero || line.unitProfitMxn == null ? (
-                            <span className="text-slate-400">—</span>
-                          ) : (
-                            <span
-                              className={
-                                line.unitProfitMxn >= 0 ? 'text-emerald-700' : 'text-rose-600'
-                              }
-                            >
-                              {fmtMxn(line.unitProfitMxn)}
-                            </span>
-                          )}
-                        </td>
-
-                        {/* % Margin */}
-                        <td className="py-2 px-2 text-right bg-emerald-50/30 font-black">
-                          {isZero || line.marginPct == null ? (
-                            <span className="text-slate-400">—</span>
-                          ) : (
-                            <span
-                              className={`px-1.5 py-0.5 rounded text-[10px] ${
-                                line.marginPct >= 20
-                                  ? 'bg-emerald-100 text-emerald-800'
-                                  : line.marginPct > 0
-                                  ? 'bg-amber-100 text-amber-800'
-                                  : 'bg-rose-100 text-rose-800'
-                              }`}
-                            >
-                              {fmtPct(line.marginPct, 2)}
-                            </span>
-                          )}
-                        </td>
-
                         {/* Remove line */}
                         <td className="py-2 px-1.5 text-center">
                           <button
@@ -3287,184 +3462,7 @@ export default function ImportCostingForm({
                     <td className="py-2.5 px-2.5 text-right bg-slate-200/80">
                       {fmtMxn(model.totalLandedCostMxn)}
                     </td>
-                    <td className="py-2.5 px-2 text-right bg-emerald-100/70">—</td>
-                    <td className="py-2.5 px-2.5 text-right bg-emerald-100/70 text-emerald-950">
-                      {fmtMxn(model.totalSaleMxn)}
-                    </td>
-                    <td className="py-2.5 px-2.5 text-right bg-emerald-100/70 text-emerald-900">
-                      {fmtMxn(model.grossProfitMxn)}
-                    </td>
-                    <td className="py-2.5 px-2 text-right bg-emerald-100/70 text-emerald-900">
-                      {fmtPct(model.overallMarginPct, 2)}
-                    </td>
                     <td></td>
-                  </tr>
-                </tfoot>
-              </table>
-            </div>
-          </section>
-
-          {/* C) DEDICATED PRICING & PROFITABILITY TABLE (Exact match to Excel rows 20-37: CXU, PRECIO VENTA, SALE COST, UTILIDAD, % UTILIDAD, TOTAL SALE, GROSS PROFIT) */}
-          <section
-            aria-label="Cuadro de precios y utilidad"
-            className="bg-white border border-emerald-200/90 rounded-2xl p-4 sm:p-5 shadow-sm space-y-4"
-          >
-            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-emerald-100 pb-3">
-              <div>
-                <span className="text-[10px] font-extrabold uppercase tracking-wider text-[#6a9a04]">
-                  Cuadro Comercial · Simulación de Precios y Márgenes
-                </span>
-                <h3 className="text-base font-black text-slate-900 m-0">
-                  Cuadro de Precios de Venta y Utilidad por Modelo (CXU vs. Venta)
-                </h3>
-              </div>
-              <div className="flex flex-wrap items-center gap-2">
-                <label className="inline-flex items-center gap-1.5 text-[11px] font-bold text-slate-700 bg-slate-50 px-2.5 py-1 rounded-xl border border-slate-200 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={model.salePricesIncludeVat}
-                    onChange={(e) => setField('salePricesIncludeVat', e.target.checked)}
-                    className="w-3.5 h-3.5 accent-[#6a9a04] cursor-pointer"
-                  />
-                  <span>Precios capturados incluyen 16% IVA (desglosar a Venta Neta SIN IVA)</span>
-                </label>
-                <div className="flex items-center gap-2 text-xs font-bold text-emerald-800 bg-emerald-50 px-3 py-1 rounded-xl border border-emerald-200">
-                  <TrendingUp className="w-4 h-4 text-[#6a9a04]" />
-                  <span>Margen Real: {fmtPct(model.overallMarginPct, 2)}</span>
-                </div>
-              </div>
-            </div>
-
-            <div className="overflow-x-auto border border-slate-200 rounded-xl">
-              <table className="w-full text-left border-collapse text-xs">
-                <thead className="bg-slate-100 text-slate-600 text-[10px] font-extrabold uppercase tracking-wider">
-                  <tr>
-                    <th className="py-2.5 px-3">Modelo / SKU</th>
-                    <th className="py-2.5 px-2 text-right">QTY</th>
-                    <th className="py-2.5 px-3 text-right bg-slate-200/70 text-slate-900">
-                      CXU (SIN IVA)
-                    </th>
-                    <th className="py-2.5 px-3 text-right bg-emerald-50 text-emerald-950">
-                      {model.salePricesIncludeVat ? 'Precio Lista (c/IVA)' : 'Precio Venta (MXN)'}
-                    </th>
-                    <th className="py-2.5 px-3 text-right">
-                      {model.salePricesIncludeVat ? 'Venta Neta (SIN IVA)' : 'Venta Total (SALE COST)'}
-                    </th>
-                    <th className="py-2.5 px-3 text-right">
-                      Utilidad / pza (UXU)
-                    </th>
-                    <th className="py-2.5 px-3 text-right">
-                      Utilidad Total Modelo
-                    </th>
-                    <th className="py-2.5 px-3 text-right">
-                      % Utilidad
-                    </th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-100 font-mono">
-                  {model.lines.filter((l) => l.qty > 0).length === 0 ? (
-                    <tr>
-                      <td colSpan={8} className="py-6 text-center font-sans text-slate-400">
-                        Agrega SKUs con cantidad mayor a 0 para simular precios de venta y utilidad.
-                      </td>
-                    </tr>
-                  ) : (
-                    model.lines
-                      .filter((l) => l.qty > 0)
-                      .map((line) => {
-                        const totalModelProfit =
-                          line.unitProfitMxn != null ? line.unitProfitMxn * line.qty : null;
-                        return (
-                          <tr key={`price-${line.id}`} className="hover:bg-emerald-50/20">
-                            <td className="py-2.5 px-3 font-sans">
-                              <div className="font-bold text-slate-900">{line.name}</div>
-                              <div className="text-[10px] font-mono text-slate-400">
-                                {line.sku} · Costo total lote: {fmtMxn(line.totalLineLandedMxn)}
-                              </div>
-                            </td>
-                            <td className="py-2.5 px-2 text-right font-bold text-slate-700">
-                              {line.qty.toLocaleString('es-MX')}
-                            </td>
-                            <td className="py-2.5 px-3 text-right bg-slate-100/80 font-black text-slate-900">
-                              {fmtMxn(line.cxuMxn)}
-                            </td>
-                            <td className="py-2.5 px-3 text-right bg-emerald-50/40">
-                              <input
-                                type="number"
-                                min="0"
-                                step="1"
-                                aria-label={`Cuadro precio venta ${line.name}`}
-                                value={line.salePriceMxn}
-                                onChange={(e) => updateLine(line.id, 'salePriceMxn', e.target.value)}
-                                className="w-24 px-2.5 py-1 text-right rounded-lg border border-emerald-300 bg-white text-xs font-mono font-black text-emerald-950 focus:outline-none focus:ring-2 focus:ring-[#6a9a04]/30"
-                              />
-                              {model.salePricesIncludeVat && line.salePriceNetMxn > 0 && (
-                                <div className="text-[10px] font-mono text-emerald-700 mt-0.5">
-                                  Neto s/IVA: {fmtMxn(line.salePriceNetMxn)}
-                                </div>
-                              )}
-                            </td>
-                            <td className="py-2.5 px-3 text-right font-black text-slate-900">
-                              {fmtMxn(line.totalSaleMxn)}
-                            </td>
-                            <td
-                              className={`py-2.5 px-3 text-right font-bold ${
-                                (line.unitProfitMxn || 0) >= 0 ? 'text-emerald-700' : 'text-rose-600'
-                              }`}
-                            >
-                              {line.unitProfitMxn != null ? fmtMxn(line.unitProfitMxn) : '—'}
-                            </td>
-                            <td
-                              className={`py-2.5 px-3 text-right font-black ${
-                                (totalModelProfit || 0) >= 0 ? 'text-emerald-800' : 'text-rose-600'
-                              }`}
-                            >
-                              {totalModelProfit != null ? fmtMxn(totalModelProfit) : '—'}
-                            </td>
-                            <td className="py-2.5 px-3 text-right">
-                              {line.marginPct != null ? (
-                                <span
-                                  className={`px-2 py-0.5 rounded-full text-[11px] font-black ${
-                                    line.marginPct >= 20
-                                      ? 'bg-emerald-100 text-emerald-800'
-                                      : line.marginPct > 0
-                                      ? 'bg-amber-100 text-amber-800'
-                                      : 'bg-rose-100 text-rose-800'
-                                  }`}
-                                >
-                                  {fmtPct(line.marginPct, 2)}
-                                </span>
-                              ) : (
-                                '—'
-                              )}
-                            </td>
-                          </tr>
-                        );
-                      })
-                  )}
-                </tbody>
-                <tfoot className="bg-slate-900 text-white font-mono text-xs">
-                  <tr className="border-b border-slate-800">
-                    <td colSpan={4} className="py-2.5 px-3 font-sans font-bold text-slate-300">
-                      TOTAL SALE (INGRESO TOTAL POR VENTA DEL DESPACHO)
-                    </td>
-                    <td className="py-2.5 px-3 text-right font-black text-sm text-white">
-                      {fmtMxn(model.totalSaleMxn)}
-                    </td>
-                    <td colSpan={3} className="py-2.5 px-3 text-right font-sans text-[11px] text-slate-400">
-                      Costo Total Aterrizado: {fmtMxn(model.totalLandedCostMxn)}
-                    </td>
-                  </tr>
-                  <tr className="bg-emerald-950">
-                    <td colSpan={4} className="py-3 px-3 font-sans font-black text-[#a3e635]">
-                      GROSS PROFIT (UTILIDAD BRUTA TOTAL = TOTAL SALE − COSTO TOTAL)
-                    </td>
-                    <td colSpan={3} className="py-3 px-3 text-right font-black text-base text-[#a3e635]">
-                      {fmtMxn(model.grossProfitMxn)}
-                    </td>
-                    <td className="py-3 px-3 text-right font-black text-sm text-emerald-300">
-                      {fmtPct(model.overallMarginPct, 2)}
-                    </td>
                   </tr>
                 </tfoot>
               </table>
@@ -3473,7 +3471,7 @@ export default function ImportCostingForm({
         </div>
 
         {/* ===================================================================
-            RIGHT PANEL (5 COLS): REVISIÓN PEDIMENTO (IMPUESTOS + GASTOS) + GLOSA
+            RIGHT PANEL (5 COLS): REVISIÓN PEDIMENTO (IMPUESTOS + GASTOS)
            =================================================================== */}
         <div className="xl:col-span-5 space-y-4">
           {/* A) REVISIÓN PEDIMENTO (IMPUESTOS + GASTOS) */}
@@ -3955,52 +3953,337 @@ export default function ImportCostingForm({
               </div>
             </div>
           </section>
+        </div>
+      </div>
+      )}
 
-          {/* B) MATRIZ COMPLETA DE GLOSA DEL PEDIMENTO (5 BLOQUES: ENCABEZADO, VALORES, IMPORTADOR/PROVEEDOR, LOGÍSTICA/BL/CONTENEDORES, PARTIDAS/CLASIFICACIÓN) */}
+      {/* ===================================================================
+          SUBPESTAÑA 2: PRECIOS Y RENTABILIDAD (SIMULADOR COMERCIAL A ANCHO COMPLETO)
+         =================================================================== */}
+      {activeQuoterTab === 'precios' && (
+        <div className="space-y-4">
+          <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+            <div className="rounded-2xl bg-slate-900 text-white p-4 shadow-sm">
+              <p className="text-[10px] font-bold uppercase tracking-wider text-slate-300 m-0">
+                COSTO TOTAL ATERRIZADO
+              </p>
+              <p className="text-lg sm:text-xl font-black font-mono mt-1 m-0 text-[#a3e635]">
+                {fmtMxn(model.totalLandedCostMxn)}
+              </p>
+              <p className="text-[10px] text-slate-400 mt-0.5 m-0">
+                NIF C-4 · 100% sin IVA · {model.totalUnits.toLocaleString('es-MX')} pzas
+              </p>
+            </div>
+            <div className="rounded-2xl bg-white border border-emerald-200 p-4 shadow-sm">
+              <p className="text-[10px] font-bold uppercase tracking-wider text-emerald-800 m-0">
+                {model.salePricesIncludeVat ? 'VENTA NETA (SIN IVA)' : 'VENTA TOTAL ESTIMADA'}
+              </p>
+              <p className="text-lg sm:text-xl font-black font-mono mt-1 m-0 text-emerald-950">
+                {fmtMxn(model.totalSaleMxn)}
+              </p>
+              <p className="text-[10px] text-emerald-700 mt-0.5 m-0">
+                {model.salePricesIncludeVat
+                  ? `Cobranza c/IVA: ${fmtMxn(model.totalSaleGrossMxn)}`
+                  : 'Ingreso esperado del despacho'}
+              </p>
+            </div>
+            <div className="rounded-2xl bg-white border border-[#6a9a04]/30 p-4 shadow-sm">
+              <p className="text-[10px] font-bold uppercase tracking-wider text-[#4f7403] m-0">
+                UTILIDAD BRUTA REAL
+              </p>
+              <p
+                className={`text-lg sm:text-xl font-black font-mono mt-1 m-0 ${
+                  model.grossProfitMxn >= 0 ? 'text-[#4f7403]' : 'text-rose-600'
+                }`}
+              >
+                {fmtMxn(model.grossProfitMxn)}
+              </p>
+              <p className="text-[10px] text-slate-500 mt-0.5 m-0">Venta Neta − Costo Aterrizado</p>
+            </div>
+            <div className="rounded-2xl bg-emerald-50/80 border border-emerald-200 p-4 shadow-sm">
+              <p className="text-[10px] font-bold uppercase tracking-wider text-emerald-800 m-0">
+                MARGEN REAL DEL DESPACHO
+              </p>
+              <p className="text-lg sm:text-xl font-black font-mono mt-1 m-0 text-emerald-950">
+                {fmtPct(model.overallMarginPct, 2)}
+              </p>
+              <p className="text-[10px] text-emerald-700 mt-0.5 m-0">
+                Sincronizado en vivo con Costeo y Aduana
+              </p>
+            </div>
+          </div>
+
+          <section
+            aria-label="Cuadro de precios y utilidad"
+            className="bg-white border border-emerald-200/90 rounded-2xl p-4 sm:p-5 shadow-sm space-y-4"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-emerald-100 pb-3">
+              <div>
+                <span className="text-[10px] font-extrabold uppercase tracking-wider text-[#6a9a04]">
+                  Cuadro Comercial · Simulación de Precios y Márgenes
+                </span>
+                <h3 className="text-base font-black text-slate-900 m-0">
+                  Cuadro de Precios de Venta y Utilidad por Modelo (CXU vs. Venta)
+                </h3>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <label className="inline-flex items-center gap-1.5 text-[11px] font-bold text-slate-700 bg-slate-50 px-2.5 py-1 rounded-xl border border-slate-200 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={model.salePricesIncludeVat}
+                    onChange={(e) => setField('salePricesIncludeVat', e.target.checked)}
+                    className="w-3.5 h-3.5 accent-[#6a9a04] cursor-pointer"
+                  />
+                  <span>Precios capturados incluyen 16% IVA (desglosar a Venta Neta SIN IVA)</span>
+                </label>
+                <div className="flex items-center gap-2 text-xs font-bold text-emerald-800 bg-emerald-50 px-3 py-1 rounded-xl border border-emerald-200">
+                  <TrendingUp className="w-4 h-4 text-[#6a9a04]" />
+                  <span>Margen Real: {fmtPct(model.overallMarginPct, 2)}</span>
+                </div>
+              </div>
+            </div>
+
+            <div className="overflow-x-auto border border-slate-200 rounded-xl">
+              <table className="w-full text-left border-collapse text-xs">
+                <thead className="bg-slate-100 text-slate-600 text-[10px] font-extrabold uppercase tracking-wider">
+                  <tr>
+                    <th className="py-2.5 px-3">Modelo / SKU</th>
+                    <th className="py-2.5 px-2 text-right">QTY</th>
+                    <th className="py-2.5 px-3 text-right bg-slate-200/70 text-slate-900">
+                      CXU (SIN IVA)
+                    </th>
+                    <th className="py-2.5 px-3 text-right bg-emerald-50 text-emerald-950">
+                      {model.salePricesIncludeVat ? 'Precio Lista (c/IVA)' : 'Precio Venta (MXN)'}
+                    </th>
+                    <th className="py-2.5 px-3 text-right">
+                      {model.salePricesIncludeVat ? 'Venta Neta (SIN IVA)' : 'Venta Total (SALE COST)'}
+                    </th>
+                    <th className="py-2.5 px-3 text-right">Utilidad / pza (UXU)</th>
+                    <th className="py-2.5 px-3 text-right">Utilidad Total Modelo</th>
+                    <th className="py-2.5 px-3 text-right">% Utilidad</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100 font-mono">
+                  {model.lines.filter((l) => l.qty > 0).length === 0 ? (
+                    <tr>
+                      <td colSpan={8} className="py-8 text-center font-sans text-slate-400">
+                        Agrega SKUs con cantidad mayor a 0 en <strong>Costeo y Aduana</strong> para simular precios de venta y utilidad.
+                      </td>
+                    </tr>
+                  ) : (
+                    model.lines
+                      .filter((l) => l.qty > 0)
+                      .map((line) => {
+                        const totalModelProfit =
+                          line.unitProfitMxn != null ? line.unitProfitMxn * line.qty : null;
+                        return (
+                          <tr key={`price-${line.id}`} className="hover:bg-emerald-50/20">
+                            <td className="py-2.5 px-3 font-sans">
+                              <div className="font-bold text-slate-900">{line.name}</div>
+                              <div className="text-[10px] font-mono text-slate-400">
+                                {line.sku} · Costo total lote: {fmtMxn(line.totalLineLandedMxn)}
+                              </div>
+                            </td>
+                            <td className="py-2.5 px-2 text-right font-bold text-slate-700">
+                              {line.qty.toLocaleString('es-MX')}
+                            </td>
+                            <td className="py-2.5 px-3 text-right bg-slate-100/80 font-black text-slate-900">
+                              {fmtMxn(line.cxuMxn)}
+                            </td>
+                            <td className="py-2.5 px-3 text-right bg-emerald-50/40">
+                              <input
+                                type="number"
+                                min="0"
+                                step="1"
+                                aria-label={`Cuadro precio venta ${line.name}`}
+                                value={line.salePriceMxn}
+                                onChange={(e) => updateLine(line.id, 'salePriceMxn', e.target.value)}
+                                className="w-28 px-2.5 py-1 text-right rounded-lg border border-emerald-300 bg-white text-xs font-mono font-black text-emerald-950 focus:outline-none focus:ring-2 focus:ring-[#6a9a04]/30"
+                              />
+                              {model.salePricesIncludeVat && line.salePriceNetMxn > 0 && (
+                                <div className="text-[10px] font-mono text-emerald-700 mt-0.5">
+                                  Neto s/IVA: {fmtMxn(line.salePriceNetMxn)}
+                                </div>
+                              )}
+                            </td>
+                            <td className="py-2.5 px-3 text-right font-black text-slate-900">
+                              {fmtMxn(line.totalSaleMxn)}
+                            </td>
+                            <td
+                              className={`py-2.5 px-3 text-right font-bold ${
+                                (line.unitProfitMxn || 0) >= 0 ? 'text-emerald-700' : 'text-rose-600'
+                              }`}
+                            >
+                              {line.unitProfitMxn != null ? fmtMxn(line.unitProfitMxn) : '—'}
+                            </td>
+                            <td
+                              className={`py-2.5 px-3 text-right font-black ${
+                                (totalModelProfit || 0) >= 0 ? 'text-emerald-800' : 'text-rose-600'
+                              }`}
+                            >
+                              {totalModelProfit != null ? fmtMxn(totalModelProfit) : '—'}
+                            </td>
+                            <td className="py-2.5 px-3 text-right">
+                              {line.marginPct != null ? (
+                                <span
+                                  className={`px-2 py-0.5 rounded-full text-[11px] font-black ${
+                                    line.marginPct >= 20
+                                      ? 'bg-emerald-100 text-emerald-800'
+                                      : line.marginPct > 0
+                                      ? 'bg-amber-100 text-amber-800'
+                                      : 'bg-rose-100 text-rose-800'
+                                  }`}
+                                >
+                                  {fmtPct(line.marginPct, 2)}
+                                </span>
+                              ) : (
+                                '—'
+                              )}
+                            </td>
+                          </tr>
+                        );
+                      })
+                  )}
+                </tbody>
+                <tfoot className="bg-slate-900 text-white font-mono text-xs">
+                  <tr className="border-b border-slate-800">
+                    <td colSpan={4} className="py-2.5 px-3 font-sans font-bold text-slate-300">
+                      TOTAL SALE (INGRESO TOTAL POR VENTA DEL DESPACHO)
+                    </td>
+                    <td className="py-2.5 px-3 text-right font-black text-sm text-white">
+                      {fmtMxn(model.totalSaleMxn)}
+                    </td>
+                    <td colSpan={3} className="py-2.5 px-3 text-right font-sans text-[11px] text-slate-400">
+                      Costo Total Aterrizado: {fmtMxn(model.totalLandedCostMxn)}
+                    </td>
+                  </tr>
+                  <tr className="bg-emerald-950">
+                    <td colSpan={4} className="py-3 px-3 font-sans font-black text-[#a3e635]">
+                      GROSS PROFIT (UTILIDAD BRUTA TOTAL = TOTAL SALE − COSTO TOTAL)
+                    </td>
+                    <td colSpan={3} className="py-3 px-3 text-right font-black text-base text-[#a3e635]">
+                      {fmtMxn(model.grossProfitMxn)}
+                    </td>
+                    <td className="py-3 px-3 text-right font-black text-sm text-emerald-300">
+                      {fmtPct(model.overallMarginPct, 2)}
+                    </td>
+                  </tr>
+                </tfoot>
+              </table>
+            </div>
+          </section>
+        </div>
+      )}
+
+      {/* ===================================================================
+          SUBPESTAÑA 3: GLOSA DE PROFORMA (100% ANCHO COMPLETO + PANELES DESPLEGABLES)
+         =================================================================== */}
+      {activeQuoterTab === 'glosa' && (
           <section
             aria-label="Matriz de glosa del pedimento"
             className="bg-white border border-slate-200/90 rounded-2xl p-4 sm:p-5 shadow-sm space-y-4"
           >
-            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-3">
+            {/* Cabecera ejecutiva de Glosa con resumen OK/Pendientes/Discrepancias + Copiar Pliego siempre visible */}
+            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 pb-3">
               <div>
                 <span className="text-[10px] font-extrabold uppercase tracking-wider text-violet-700">
-                  Auditoría Aduanal · Cotejo Campo por Campo vs. Proforma, BL y Factura
+                  Auditoría Aduanal a Ancho Completo · Cotejo Campo por Campo vs. Proforma, BL y Factura
                 </span>
-                <h3 className="text-base font-black text-slate-900 m-0">
-                  Matriz Completa de Glosa del Pedimento
-                </h3>
+                <div className="flex flex-wrap items-center gap-2 mt-0.5">
+                  <h3 className="text-base sm:text-lg font-black text-slate-900 m-0">
+                    Matriz Completa de Glosa del Pedimento
+                  </h3>
+                  {glosaDecision.status === 'rejected' ? (
+                    <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[10.5px] font-extrabold bg-rose-100 text-rose-800 border border-rose-200">
+                      <AlertTriangle className="w-3.5 h-3.5" /> Observaciones detectadas
+                    </span>
+                  ) : glosaDecision.status === 'approved' ? (
+                    <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[10.5px] font-extrabold bg-emerald-100 text-emerald-800 border border-emerald-200">
+                      <CheckCircle2 className="w-3.5 h-3.5" /> Glosa aprobada
+                    </span>
+                  ) : (
+                    <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[10.5px] font-extrabold bg-amber-100 text-amber-800 border border-amber-200">
+                      <Info className="w-3.5 h-3.5" /> Cotejo pendiente
+                    </span>
+                  )}
+                </div>
               </div>
-              {glosaDecision.status === 'rejected' ? (
-                <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[10px] font-extrabold bg-rose-100 text-rose-800 border border-rose-200">
-                  <AlertTriangle className="w-3.5 h-3.5" /> Observaciones detectadas
+
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="px-2.5 py-1 rounded-xl bg-emerald-50 border border-emerald-200 text-[11px] font-black text-emerald-800">
+                  ✓ {glosaPanelStats.summary.ok} correctos
                 </span>
-              ) : glosaDecision.status === 'approved' ? (
-                <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[10px] font-extrabold bg-emerald-100 text-emerald-800 border border-emerald-200">
-                  <CheckCircle2 className="w-3.5 h-3.5" /> Glosa aprobada
+                <span className="px-2.5 py-1 rounded-xl bg-amber-50 border border-amber-200 text-[11px] font-black text-amber-900">
+                  {glosaPanelStats.summary.pending} pendientes
                 </span>
-              ) : (
-                <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[10px] font-extrabold bg-amber-100 text-amber-800 border border-amber-200">
-                  <Info className="w-3.5 h-3.5" /> Cotejo pendiente
+                <span
+                  className={`px-2.5 py-1 rounded-xl border text-[11px] font-black ${
+                    glosaPanelStats.summary.errors > 0
+                      ? 'bg-rose-100 border-rose-300 text-rose-900'
+                      : 'bg-slate-50 border-slate-200 text-slate-500'
+                  }`}
+                >
+                  ⚠ {glosaPanelStats.summary.errors} discrepancias
                 </span>
-              )}
+                <button
+                  type="button"
+                  onClick={() =>
+                    setGlosaPanelOverrides({
+                      header: true,
+                      values: true,
+                      transport: true,
+                      commercial: true,
+                      mve: true,
+                      partidas: true,
+                    })
+                  }
+                  className="px-2.5 py-1.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-[11px] font-bold border border-slate-200 cursor-pointer"
+                >
+                  Expandir todos
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setGlosaPanelOverrides({})}
+                  className="px-2.5 py-1.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-[11px] font-bold border border-slate-200 cursor-pointer"
+                  title="Colapsa automáticamente los apartados 100% OK y mantiene abiertos los que tienen alertas o pendientes"
+                >
+                  Colapsar ✓ OK
+                </button>
+                <button
+                  type="button"
+                  onClick={handleCopyGlosaText}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl bg-[#6a9a04] hover:bg-[#5a8303] text-white text-xs font-black border-none cursor-pointer shadow-xs"
+                >
+                  <Copy className="w-3.5 h-3.5" />
+                  <span>{copiedGlosa ? '✓ Pliego copiado' : 'Copiar pliego de glosa'}</span>
+                </button>
+              </div>
             </div>
 
-            {/* BARRA DE CARGA DE PROFORMA DE CUALQUIER OPERACIÓN NUEVA (PDF O TEXTO) */}
-            <div className="p-3 rounded-xl bg-violet-50/70 border border-violet-200/80 space-y-2.5">
+            {/* BARRA DE CARGA DE PROFORMA + REFERENCIAS EN VIVO DEL COTIZADOR */}
+            <div className="p-3.5 rounded-xl bg-violet-50/70 border border-violet-200/80 space-y-2.5">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div>
                   <span className="text-[11px] font-black text-violet-950 block">
                     Cargar Proforma de Agencia Aduanal (Nueva Operación o Proforma Corregida)
                   </span>
-                  <span className="text-[10px] text-violet-700 block">
-                    Al subir una nueva proforma se reemplaza automáticamente la proforma anterior y se conservan tus datos documentales
-                  </span>
-                  {scenario.lastProformaFileName && (
-                    <span className="inline-flex items-center gap-1 mt-1 px-2 py-0.5 rounded bg-violet-100 text-violet-900 text-[10px] font-mono font-bold border border-violet-200">
-                      Proforma activa: {scenario.lastProformaFileName}
-                      {scenario.lastProformaLoadedAt ? ` · ${scenario.lastProformaLoadedAt}` : ''}
+                  <div className="flex flex-wrap items-center gap-2 mt-1 text-[10.5px] font-mono text-violet-900">
+                    <span className="px-2 py-0.5 rounded bg-white border border-violet-200">
+                      Valor Aduana esp.: <strong>{fmtMxn(Math.round(model.valorAduanaMxn), 0)}</strong>
                     </span>
-                  )}
+                    <span className="px-2 py-0.5 rounded bg-white border border-violet-200">
+                      Liquidación esp.: <strong>{fmtMxn(expectedLiquidation, 0)}</strong>
+                    </span>
+                    <span className="px-2 py-0.5 rounded bg-white border border-violet-200">
+                      TDC Pedimento: <strong>{scenario.tdcPedimento || '—'}</strong>
+                    </span>
+                    {scenario.lastProformaFileName && (
+                      <span className="px-2 py-0.5 rounded bg-violet-100 text-violet-950 font-bold border border-violet-200">
+                        Proforma activa: {scenario.lastProformaFileName}
+                        {scenario.lastProformaLoadedAt ? ` · ${scenario.lastProformaLoadedAt}` : ''}
+                      </span>
+                    )}
+                  </div>
                 </div>
                 <div className="flex flex-wrap items-center gap-1.5">
                   <label className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-violet-700 hover:bg-violet-800 text-white text-xs font-bold cursor-pointer shadow-sm">
@@ -4061,10 +4344,14 @@ export default function ImportCostingForm({
               )}
             </div>
 
-            {/* BLOQUE 1: ENCABEZADO ADUANAL Y RÉGIMEN */}
-            <div className="p-3 rounded-xl bg-slate-50/80 border border-slate-200/90 space-y-2.5">
-              <div className="flex items-center justify-between flex-wrap gap-2">
-                <span className="text-[10px] font-black uppercase tracking-wider text-slate-700">
+            {/* BLOQUE 1: ENCABEZADO ADUANAL Y RÉGIMEN (DESPLEGABLE) */}
+            <div className="rounded-xl border border-slate-200/90 overflow-hidden bg-white">
+              <button
+                type="button"
+                onClick={() => toggleGlosaPanel('header')}
+                className="w-full px-3.5 py-2.5 bg-slate-50/90 hover:bg-slate-100/80 flex items-center justify-between flex-wrap gap-2 text-left border-none cursor-pointer"
+              >
+                <span className="text-[11px] font-black uppercase tracking-wider text-slate-800">
                   1. Encabezado del Pedimento y Régimen (Art. 56 LA)
                 </span>
                 <div className="flex items-center gap-1.5 flex-wrap">
@@ -4081,9 +4368,20 @@ export default function ImportCostingForm({
                   <span className="text-[10px] font-mono font-bold text-violet-700 bg-violet-50 px-2 py-0.5 rounded border border-violet-200">
                     {scenario.operationType || 'IMP'} · {scenario.pedimentoKey || 'A1'} · {scenario.destinationKey || 'IMD'}
                   </span>
+                  {glosaPanelStats.header.ok > 0 && (
+                    <span className="px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 border border-emerald-200 text-[10px] font-extrabold">
+                      ✓ Capturado
+                    </span>
+                  )}
+                  {isGlosaPanelOpen('header') ? (
+                    <ChevronUp className="w-4 h-4 text-slate-500" />
+                  ) : (
+                    <ChevronDown className="w-4 h-4 text-slate-500" />
+                  )}
                 </div>
-              </div>
-              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs">
+              </button>
+              {isGlosaPanelOpen('header') && (
+              <div className="p-3.5 border-t border-slate-200/80 grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
                 <div>
                   <label className="block text-[10px] font-bold text-slate-500">Tipo Op. / Clave</label>
                   <div className="flex gap-1">
@@ -4133,34 +4431,77 @@ export default function ImportCostingForm({
                   />
                 </div>
               </div>
+              )}
             </div>
 
-            {/* BLOQUE 2: MATRIZ DE COTEJO DE VALORES Y LIQUIDACIÓN (ESPERADO VS DECLARADO EN PROFORMA) */}
-            <div className="space-y-2">
-              <div className="flex items-center justify-between">
-                <span className="text-[10px] font-black uppercase tracking-wider text-slate-700">
-                  2. Cotejo de Valores e Incrementables (Cálculo Esperado vs. Declarado en Proforma)
-                </span>
+            {/* BLOQUE 2: MATRIZ DE COTEJO DE VALORES Y LIQUIDACIÓN (DESPLEGABLE) */}
+            <div className="rounded-xl border border-slate-200/90 overflow-hidden bg-white">
+              <div
+                className={`px-3.5 py-2.5 flex items-center justify-between flex-wrap gap-2 ${
+                  glosaPanelStats.values.errors > 0
+                    ? 'bg-rose-50/80'
+                    : glosaPanelStats.values.pending === 0 && glosaPanelStats.values.ok > 0
+                    ? 'bg-emerald-50/60'
+                    : 'bg-slate-50/90'
+                }`}
+              >
                 <button
                   type="button"
-                  onClick={() => {
-                    setField('declaredTdcPedimento', String(scenario.tdcPedimento || ''));
-                    setField('declaredValorDolares', String(model.valorDolaresPedimento.toFixed(2)));
-                    setField('declaredValorAduanaMxn', String(Math.round(model.valorAduanaMxn)));
-                    setField('declaredValorComercialMxn', String(Math.round(model.valorComercialPedimentoMxn)));
-                    setField('declaredFleteMxn', String(Math.round(model.fletePedimentoMxn)));
-                    setField('declaredSeguroMxn', String(Math.round(model.otrosIncrPedimentoMxn)));
-                    setField('declaredObsFleteUsd', String(model.oceanPureUsd.toFixed(2)));
-                    setField('declaredObsSeguroUsd', String(model.insuranceUsd.toFixed(2)));
-                    setField('declaredTotalLiquidationMxn', String(expectedLiquidation));
-                  }}
-                  className="text-[10px] font-bold text-violet-700 hover:underline bg-transparent border-none cursor-pointer"
-                  title="Llenar columna proforma con los valores esperados para solo editar el que venga distinto"
+                  onClick={() => toggleGlosaPanel('values')}
+                  className="flex items-center gap-2 text-left bg-transparent border-none cursor-pointer p-0 flex-1 min-w-0"
                 >
-                  Autollenar con esperados
+                  <span className="text-[11px] font-black uppercase tracking-wider text-slate-800">
+                    2. Cotejo de Valores e Incrementables (Cálculo Esperado vs. Declarado en Proforma)
+                  </span>
+                  {glosaPanelStats.values.errors > 0 ? (
+                    <span className="px-2 py-0.5 rounded-full bg-rose-100 text-rose-900 border border-rose-300 text-[10px] font-extrabold shrink-0">
+                      ⚠ {glosaPanelStats.values.errors} discrepancia(s)
+                    </span>
+                  ) : glosaPanelStats.values.pending === 0 && glosaPanelStats.values.ok > 0 ? (
+                    <span className="px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 border border-emerald-200 text-[10px] font-extrabold shrink-0">
+                      ✓ {glosaPanelStats.values.ok} OK
+                    </span>
+                  ) : (
+                    <span className="px-2 py-0.5 rounded-full bg-amber-100 text-amber-900 border border-amber-200 text-[10px] font-extrabold shrink-0">
+                      {glosaPanelStats.values.ok} OK · {glosaPanelStats.values.pending} pend.
+                    </span>
+                  )}
                 </button>
+                <div className="flex items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setField('declaredTdcPedimento', String(scenario.tdcPedimento || ''));
+                      setField('declaredValorDolares', String(model.valorDolaresPedimento.toFixed(2)));
+                      setField('declaredValorAduanaMxn', String(Math.round(model.valorAduanaMxn)));
+                      setField('declaredValorComercialMxn', String(Math.round(model.valorComercialPedimentoMxn)));
+                      setField('declaredFleteMxn', String(Math.round(model.fletePedimentoMxn)));
+                      setField('declaredSeguroMxn', String(Math.round(model.otrosIncrPedimentoMxn)));
+                      setField('declaredObsFleteUsd', String(model.oceanPureUsd.toFixed(2)));
+                      setField('declaredObsSeguroUsd', String(model.insuranceUsd.toFixed(2)));
+                      setField('declaredTotalLiquidationMxn', String(expectedLiquidation));
+                    }}
+                    className="text-[10.5px] font-bold text-violet-700 hover:underline bg-transparent border-none cursor-pointer"
+                    title="Llenar columna proforma con los valores esperados para solo editar el que venga distinto"
+                  >
+                    Autollenar con esperados
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => toggleGlosaPanel('values')}
+                    className="p-0.5 bg-transparent border-none cursor-pointer text-slate-500"
+                    aria-label="Desplegar valores e incrementables"
+                  >
+                    {isGlosaPanelOpen('values') ? (
+                      <ChevronUp className="w-4 h-4" />
+                    ) : (
+                      <ChevronDown className="w-4 h-4" />
+                    )}
+                  </button>
+                </div>
               </div>
-              <div className="overflow-x-auto border border-slate-200 rounded-xl">
+              {isGlosaPanelOpen('values') && (
+              <div className="overflow-x-auto border-t border-slate-200">
                 <table className="w-full text-left border-collapse text-[11px]">
                   <thead className="bg-slate-100 text-slate-600 text-[9px] font-extrabold uppercase tracking-wider">
                     <tr>
@@ -4215,28 +4556,71 @@ export default function ImportCostingForm({
                   </tbody>
                 </table>
               </div>
+              )}
             </div>
 
-            {/* BLOQUE 3: COTEJO DE TRANSPORTE (BL, CONTENEDORES, PESO BRUTO Y BULTOS — DOCUMENTOS VS PROFORMA) */}
-            <div className="space-y-2">
-              <div className="flex items-center justify-between">
-                <span className="text-[10px] font-black uppercase tracking-wider text-slate-700">
-                  3. Transporte (BL), Contenedores, Peso Bruto y Bultos (BL/Packing vs. Proforma)
-                </span>
+            {/* BLOQUE 3: COTEJO DE TRANSPORTE (DESPLEGABLE) */}
+            <div className="rounded-xl border border-slate-200/90 overflow-hidden bg-white">
+              <div
+                className={`px-3.5 py-2.5 flex items-center justify-between flex-wrap gap-2 ${
+                  glosaPanelStats.transport.errors > 0
+                    ? 'bg-rose-50/80'
+                    : glosaPanelStats.transport.pending === 0 && glosaPanelStats.transport.ok > 0
+                    ? 'bg-emerald-50/60'
+                    : 'bg-slate-50/90'
+                }`}
+              >
                 <button
                   type="button"
-                  onClick={() => {
-                    setField('declaredBlNumber', scenario.blNumber || '');
-                    setField('declaredContainers', scenario.containers || '');
-                    setField('declaredGrossWeightKg', scenario.expectedGrossWeightKg || '');
-                    setField('declaredPackages', scenario.expectedPackages || '');
-                  }}
-                  className="text-[10px] font-bold text-violet-700 hover:underline bg-transparent border-none cursor-pointer"
+                  onClick={() => toggleGlosaPanel('transport')}
+                  className="flex items-center gap-2 text-left bg-transparent border-none cursor-pointer p-0 flex-1 min-w-0"
                 >
-                  Autollenar con BL
+                  <span className="text-[11px] font-black uppercase tracking-wider text-slate-800">
+                    3. Transporte (BL), Contenedores, Peso Bruto y Bultos (BL/Packing vs. Proforma)
+                  </span>
+                  {glosaPanelStats.transport.errors > 0 ? (
+                    <span className="px-2 py-0.5 rounded-full bg-rose-100 text-rose-900 border border-rose-300 text-[10px] font-extrabold shrink-0">
+                      ⚠ {glosaPanelStats.transport.errors} discrepancia(s)
+                    </span>
+                  ) : glosaPanelStats.transport.pending === 0 && glosaPanelStats.transport.ok > 0 ? (
+                    <span className="px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 border border-emerald-200 text-[10px] font-extrabold shrink-0">
+                      ✓ {glosaPanelStats.transport.ok} OK
+                    </span>
+                  ) : (
+                    <span className="px-2 py-0.5 rounded-full bg-amber-100 text-amber-900 border border-amber-200 text-[10px] font-extrabold shrink-0">
+                      {glosaPanelStats.transport.ok} OK · {glosaPanelStats.transport.pending} pend.
+                    </span>
+                  )}
                 </button>
+                <div className="flex items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setField('declaredBlNumber', scenario.blNumber || '');
+                      setField('declaredContainers', scenario.containers || '');
+                      setField('declaredGrossWeightKg', scenario.expectedGrossWeightKg || '');
+                      setField('declaredPackages', scenario.expectedPackages || '');
+                    }}
+                    className="text-[10.5px] font-bold text-violet-700 hover:underline bg-transparent border-none cursor-pointer"
+                  >
+                    Autollenar con BL
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => toggleGlosaPanel('transport')}
+                    className="p-0.5 bg-transparent border-none cursor-pointer text-slate-500"
+                    aria-label="Desplegar transporte y contenedores"
+                  >
+                    {isGlosaPanelOpen('transport') ? (
+                      <ChevronUp className="w-4 h-4" />
+                    ) : (
+                      <ChevronDown className="w-4 h-4" />
+                    )}
+                  </button>
+                </div>
               </div>
-              <div className="overflow-x-auto border border-slate-200 rounded-xl">
+              {isGlosaPanelOpen('transport') && (
+              <div className="overflow-x-auto border-t border-slate-200">
                 <table className="w-full text-left border-collapse text-[11px]">
                   <thead className="bg-slate-100 text-slate-600 text-[9px] font-extrabold uppercase tracking-wider">
                     <tr>
@@ -4305,15 +4689,43 @@ export default function ImportCostingForm({
                   </tbody>
                 </table>
               </div>
+              )}
             </div>
 
-            {/* BLOQUE 4: COTEJO COMERCIAL (FACTURA, COVE, FECHA, INCOTERM, VAL. MON., PROVEEDOR, TAX ID Y DOMICILIO POR FACTORES — DOCUMENTOS VS PROFORMA) */}
-            <div className="space-y-2">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <span className="text-[10px] font-black uppercase tracking-wider text-slate-700">
-                  4. Factura Comercial, COVE, Proveedor (Domicilio por Factores) e Importador
-                </span>
-                <div className="flex flex-wrap items-center gap-2">
+            {/* BLOQUE 4: COTEJO COMERCIAL (FACTURA, COVE, PROVEEDOR E IMPORTADOR — DESPLEGABLE) */}
+            <div className="rounded-xl border border-slate-200/90 overflow-hidden bg-white">
+              <div
+                className={`px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 ${
+                  glosaPanelStats.commercial.errors > 0
+                    ? 'bg-rose-50/80'
+                    : glosaPanelStats.commercial.pending === 0 && glosaPanelStats.commercial.ok > 0
+                    ? 'bg-emerald-50/60'
+                    : 'bg-slate-50/90'
+                }`}
+              >
+                <button
+                  type="button"
+                  onClick={() => toggleGlosaPanel('commercial')}
+                  className="flex items-center gap-2 text-left bg-transparent border-none cursor-pointer p-0 flex-1 min-w-0"
+                >
+                  <span className="text-[11px] font-black uppercase tracking-wider text-slate-800">
+                    4. Factura Comercial, COVE, Proveedor (Domicilio por Factores) e Importador
+                  </span>
+                  {glosaPanelStats.commercial.errors > 0 ? (
+                    <span className="px-2 py-0.5 rounded-full bg-rose-100 text-rose-900 border border-rose-300 text-[10px] font-extrabold shrink-0">
+                      ⚠ {glosaPanelStats.commercial.errors} discrepancia(s)
+                    </span>
+                  ) : glosaPanelStats.commercial.pending === 0 && glosaPanelStats.commercial.ok > 0 ? (
+                    <span className="px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 border border-emerald-200 text-[10px] font-extrabold shrink-0">
+                      ✓ {glosaPanelStats.commercial.ok} OK
+                    </span>
+                  ) : (
+                    <span className="px-2 py-0.5 rounded-full bg-amber-100 text-amber-900 border border-amber-200 text-[10px] font-extrabold shrink-0">
+                      {glosaPanelStats.commercial.ok} OK · {glosaPanelStats.commercial.pending} pend.
+                    </span>
+                  )}
+                </button>
+                <div className="flex flex-wrap items-center gap-2 shrink-0">
                   <select
                     aria-label="Seleccionar fabricante registrado"
                     value=""
@@ -4349,12 +4761,26 @@ export default function ImportCostingForm({
                       setField('declaredSupplierAddress', effectiveSupplierAddress || '');
                       setField('declaredVinculacion', scenario.expectedVinculacion || 'NO');
                     }}
-                    className="text-[10px] font-bold text-violet-700 hover:underline bg-transparent border-none cursor-pointer"
+                    className="text-[10.5px] font-bold text-violet-700 hover:underline bg-transparent border-none cursor-pointer"
                   >
                     Autollenar con Factura
                   </button>
+                  <button
+                    type="button"
+                    onClick={() => toggleGlosaPanel('commercial')}
+                    className="p-0.5 bg-transparent border-none cursor-pointer text-slate-500"
+                    aria-label="Desplegar factura, COVE e importador"
+                  >
+                    {isGlosaPanelOpen('commercial') ? (
+                      <ChevronUp className="w-4 h-4" />
+                    ) : (
+                      <ChevronDown className="w-4 h-4" />
+                    )}
+                  </button>
                 </div>
               </div>
+              {isGlosaPanelOpen('commercial') && (
+              <div className="p-3 border-t border-slate-200 space-y-2.5">
               <div className="overflow-x-auto border border-slate-200 rounded-xl">
                 <table className="w-full text-left border-collapse text-[11px]">
                   <thead className="bg-slate-100 text-slate-600 text-[9px] font-extrabold uppercase tracking-wider">
@@ -4481,62 +4907,79 @@ export default function ImportCostingForm({
                   </span>
                 )}
               </div>
+              </div>
+              )}
+            </div>
 
-              {/* GLOSA CRUZADA MVE (FORMATO E2 · RGCE 1.5.1) ↔ PROFORMA DE PEDIMENTO */}
-              {mveCrossAudit && mveCrossAudit.checks.length > 0 && (
-                <div
-                  className={`p-3 rounded-xl border text-[11px] space-y-2 ${
+            {/* BLOQUE 4B: AUDITORÍA CRUZADA MVE (FORMATO E2 · RGCE 1.5.1) ↔ PROFORMA (PANEL DESPLEGABLE PROPIO) */}
+            {mveCrossAudit && mveCrossAudit.checks.length > 0 && (
+              <div
+                className={`rounded-xl border overflow-hidden text-[11px] ${
+                  mveCrossAudit.isClean
+                    ? 'bg-white border-emerald-200'
+                    : 'bg-white border-rose-300'
+                }`}
+              >
+                <button
+                  type="button"
+                  onClick={() => toggleGlosaPanel('mve')}
+                  className={`w-full px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-left border-none cursor-pointer ${
                     mveCrossAudit.isClean
-                      ? 'bg-emerald-50/40 border-emerald-200'
-                      : 'bg-rose-50/80 border-rose-300'
+                      ? 'bg-emerald-50/60 hover:bg-emerald-50'
+                      : 'bg-rose-50/80 hover:bg-rose-50'
                   }`}
                 >
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex items-center gap-1.5">
-                      <ShieldCheck
-                        className={`w-4 h-4 ${
-                          mveCrossAudit.isClean ? 'text-emerald-700' : 'text-rose-700'
-                        }`}
-                      />
-                      <span className="text-[10px] font-black uppercase tracking-wider text-slate-800">
-                        Auditoría Cruzada MVE (Formato E2 · RGCE 1.5.1) ↔ Proforma de Pedimento
-                      </span>
-                    </div>
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      {mveCrossAudit.summary?.totalIndirectPaymentsUsd > 0 && (
-                        <span className="px-2 py-0.5 rounded-full bg-amber-100 text-amber-900 border border-amber-300 text-[10px] font-extrabold">
-                          Pagos Indirectos Art. 64: +USD $
-                          {mveCrossAudit.summary.totalIndirectPaymentsUsd.toLocaleString('en-US', {
-                            minimumFractionDigits: 2,
-                          })}
-                        </span>
-                      )}
-                      {mveCrossAudit.isClean ? (
-                        <span className="px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 border border-emerald-200 text-[10px] font-extrabold">
-                          ✓ MVE y Pedimento alineados
-                        </span>
-                      ) : (
-                        <span className="px-2 py-0.5 rounded-full bg-rose-100 text-rose-800 border border-rose-300 text-[10px] font-extrabold">
-                          ⚠ {mveCrossAudit.mismatches.length} discrepancia(s) MVE · Riesgo multa 130%–150%
-                        </span>
-                      )}
-                    </div>
+                  <div className="flex items-center gap-1.5">
+                    <ShieldCheck
+                      className={`w-4 h-4 ${
+                        mveCrossAudit.isClean ? 'text-emerald-700' : 'text-rose-700'
+                      }`}
+                    />
+                    <span className="text-[11px] font-black uppercase tracking-wider text-slate-800">
+                      Cotejo Cruzado MVE (Formato E2 · RGCE 1.5.1) ↔ Proforma de Pedimento
+                    </span>
                   </div>
-                  <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {mveCrossAudit.summary?.totalIndirectPaymentsUsd > 0 && (
+                      <span className="px-2 py-0.5 rounded-full bg-amber-100 text-amber-900 border border-amber-300 text-[10px] font-extrabold">
+                        Pagos Indirectos Art. 64: +USD $
+                        {mveCrossAudit.summary.totalIndirectPaymentsUsd.toLocaleString('en-US', {
+                          minimumFractionDigits: 2,
+                        })}
+                      </span>
+                    )}
+                    {mveCrossAudit.isClean ? (
+                      <span className="px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 border border-emerald-200 text-[10px] font-extrabold">
+                        ✓ MVE y Pedimento alineados
+                      </span>
+                    ) : (
+                      <span className="px-2 py-0.5 rounded-full bg-rose-100 text-rose-800 border border-rose-300 text-[10px] font-extrabold">
+                        ⚠ {mveCrossAudit.mismatches.length} discrepancia(s) MVE · Riesgo multa 130%–150%
+                      </span>
+                    )}
+                    {isGlosaPanelOpen('mve') ? (
+                      <ChevronUp className="w-4 h-4 text-slate-500" />
+                    ) : (
+                      <ChevronDown className="w-4 h-4 text-slate-500" />
+                    )}
+                  </div>
+                </button>
+                {isGlosaPanelOpen('mve') && (
+                  <div className="p-3 border-t border-slate-200 grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2">
                     {mveCrossAudit.checks.map((chk) => (
                       <div
                         key={chk.id}
-                        className={`px-2.5 py-1.5 rounded-lg border flex items-start justify-between gap-2 ${
+                        className={`px-2.5 py-2 rounded-lg border flex items-start justify-between gap-2 ${
                           chk.status === 'differs'
-                            ? 'bg-white border-rose-300'
+                            ? 'bg-rose-50/40 border-rose-300'
                             : chk.status === 'matches'
-                            ? 'bg-white/90 border-emerald-200'
-                            : 'bg-white/70 border-slate-200'
+                            ? 'bg-emerald-50/30 border-emerald-200'
+                            : 'bg-slate-50/70 border-slate-200'
                         }`}
                       >
                         <div className="min-w-0">
-                          <div className="font-bold text-slate-800 text-[10.5px]">{chk.label}</div>
-                          <div className="text-[10px] font-mono text-slate-600">
+                          <div className="font-bold text-slate-800 text-[11px]">{chk.label}</div>
+                          <div className="text-[10.5px] font-mono text-slate-600 mt-0.5">
                             MVE: <strong className="text-slate-900">{chk.expected}</strong> · Proforma:{' '}
                             <strong className="text-slate-900">{chk.declared}</strong>
                           </div>
@@ -4570,14 +5013,24 @@ export default function ImportCostingForm({
                       </div>
                     ))}
                   </div>
-                </div>
-              )}
-            </div>
+                )}
+              </div>
+            )}
 
-            {/* BLOQUE 5: GLOSA DE PARTIDAS DEL PEDIMENTO (CATÁLOGO VS PÁGINA 2 DE LA PROFORMA) */}
-            <div className="space-y-2">
-              <div className="flex items-center justify-between flex-wrap gap-2">
-                <span className="text-[10px] font-black uppercase tracking-wider text-slate-700">
+            {/* BLOQUE 5: GLOSA DE PARTIDAS DEL PEDIMENTO (DESPLEGABLE) */}
+            <div className="rounded-xl border border-slate-200/90 overflow-hidden bg-white">
+              <button
+                type="button"
+                onClick={() => toggleGlosaPanel('partidas')}
+                className={`w-full px-3.5 py-2.5 flex items-center justify-between flex-wrap gap-2 text-left border-none cursor-pointer ${
+                  glosaPanelStats.partidas.errors > 0
+                    ? 'bg-rose-50/80 hover:bg-rose-50'
+                    : glosaPanelStats.partidas.pending === 0 && glosaPanelStats.partidas.ok > 0
+                    ? 'bg-emerald-50/60 hover:bg-emerald-50'
+                    : 'bg-slate-50/90 hover:bg-slate-100/80'
+                }`}
+              >
+                <span className="text-[11px] font-black uppercase tracking-wider text-slate-800">
                   5. Glosa de Partidas del Pedimento (Catálogo vs. Página 2 de la Proforma)
                 </span>
                 <div className="flex items-center gap-1.5 flex-wrap">
@@ -4596,8 +5049,24 @@ export default function ImportCostingForm({
                       {scenario.declaredPartidas.length} partida(s) leídas del PDF
                     </span>
                   )}
+                  {glosaPanelStats.partidas.errors > 0 ? (
+                    <span className="px-2 py-0.5 rounded-full bg-rose-100 text-rose-900 border border-rose-300 text-[10px] font-extrabold">
+                      ⚠ {glosaPanelStats.partidas.errors} obs.
+                    </span>
+                  ) : glosaPanelStats.partidas.ok > 0 && glosaPanelStats.partidas.pending === 0 ? (
+                    <span className="px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 border border-emerald-200 text-[10px] font-extrabold">
+                      ✓ {glosaPanelStats.partidas.ok} OK
+                    </span>
+                  ) : null}
+                  {isGlosaPanelOpen('partidas') ? (
+                    <ChevronUp className="w-4 h-4 text-slate-500" />
+                  ) : (
+                    <ChevronDown className="w-4 h-4 text-slate-500" />
+                  )}
                 </div>
-              </div>
+              </button>
+              {isGlosaPanelOpen('partidas') && (
+              <div className="p-3 border-t border-slate-200 space-y-2.5">
               <div className="overflow-x-auto border border-slate-200 rounded-xl">
                 <table className="w-full text-left border-collapse text-[11px]">
                   <thead className="bg-slate-100 text-slate-600 text-[9px] font-extrabold uppercase tracking-wider">
@@ -4760,6 +5229,8 @@ export default function ImportCostingForm({
                     </div>
                   </div>
                 )}
+              </div>
+              )}
             </div>
 
             {/* BANNER DE VEREDICTO GENERAL DE LA GLOSA */}
@@ -4807,11 +5278,7 @@ export default function ImportCostingForm({
                   </span>
                   <button
                     type="button"
-                    onClick={() => {
-                      navigator.clipboard?.writeText(glosaCommentsText);
-                      setCopiedGlosa(true);
-                      setTimeout(() => setCopiedGlosa(false), 2000);
-                    }}
+                    onClick={handleCopyGlosaText}
                     className="text-[11px] font-bold text-[#6a9a04] hover:underline bg-transparent border-none cursor-pointer"
                   >
                     {copiedGlosa ? '✓ Copiado' : 'Copiar pliego de glosa'}
@@ -4831,8 +5298,7 @@ export default function ImportCostingForm({
               </div>
             </div>
           </section>
-        </div>
-      </div>
+      )}
       </>
       )}
     </div>

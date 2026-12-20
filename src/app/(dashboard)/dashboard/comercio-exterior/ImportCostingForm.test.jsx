@@ -148,15 +148,19 @@ describe('ImportCostingForm & Excel Workbook Model', () => {
     expect(commercialSummary.getAllByText('$0.00').length).toBeGreaterThan(0);
     expect(pedimentoRegion.getAllByText('$0.00').length).toBeGreaterThan(0);
 
-    // Verify dedicated Pricing & Profitability table and 5-block Glosa Matrix are rendered
+    // Verify dedicated Precios y Rentabilidad subtab and full-width Glosa de Proforma subtab
+    const quoterSubtabs = within(screen.getByRole('tablist', { name: 'Secciones del cotizador' }));
+    fireEvent.click(quoterSubtabs.getByRole('tab', { name: /Precios y Rentabilidad/i }));
     const pricingTable = within(screen.getByRole('region', { name: 'Cuadro de precios y utilidad' }));
     expect(pricingTable.getByText(/TOTAL SALE \(INGRESO TOTAL POR VENTA DEL DESPACHO\)/i)).toBeInTheDocument();
     expect(pricingTable.getByText(/GROSS PROFIT \(UTILIDAD BRUTA TOTAL/i)).toBeInTheDocument();
 
+    fireEvent.click(quoterSubtabs.getByRole('tab', { name: /Glosa de Proforma/i }));
     const glosaMatrix = within(screen.getByRole('region', { name: 'Matriz de glosa del pedimento' }));
     expect(glosaMatrix.getByText(/1\. Encabezado del Pedimento y Régimen/i)).toBeInTheDocument();
     expect(glosaMatrix.getByText(/2\. Cotejo de Valores e Incrementables/i)).toBeInTheDocument();
     expect(glosaMatrix.getByText(/5\. Glosa de Partidas del Pedimento/i)).toBeInTheDocument();
+    expect(glosaMatrix.getAllByRole('button', { name: /Copiar pliego de glosa/i }).length).toBeGreaterThanOrEqual(1);
 
     // Test pasting proforma text for a new operation (e.g. Op49 MZ26-10003-00) into the Glosa loader
     fireEvent.click(glosaMatrix.getByRole('button', { name: /Pegar texto/i }));
@@ -168,6 +172,7 @@ describe('ImportCostingForm & Excel Workbook Model', () => {
       },
     });
     fireEvent.click(glosaMatrix.getByRole('button', { name: /Extraer campos a la matriz/i }));
+    fireEvent.click(glosaMatrix.getByRole('button', { name: /Expandir todos/i }));
     expect(glosaMatrix.getByDisplayValue('26 47 3849 6010003')).toBeInTheDocument();
     expect(glosaMatrix.getByDisplayValue('ONEU1234567')).toBeInTheDocument();
 
@@ -183,27 +188,32 @@ describe('ImportCostingForm & Excel Workbook Model', () => {
     expect(tablist.getByRole('tab', { name: 'MZ26-10003-01' })).toBeInTheDocument();
     expect(refInput).toHaveValue('MZ26-10003-01');
 
+    // Switch back to Costeo y Aduana to add custom line and verify dual synchronization
+    fireEvent.click(quoterSubtabs.getByRole('tab', { name: /Costeo y Aduana/i }));
+    const costeoCommercialSummary = within(screen.getByRole('region', { name: 'Resumen de costo' }));
+    const costeoPedimentoRegion = within(screen.getByRole('region', { name: 'Revisión de pedimento' }));
+
     // Add a new custom line on the left and verify it immediately appears in the right pedimento panel
     fireEvent.click(screen.getByRole('button', { name: /Renglón libre/i }));
-    expect(pedimentoRegion.getByText('NUEVO PRODUCTO')).toBeInTheDocument();
+    expect(costeoPedimentoRegion.getByText('NUEVO PRODUCTO')).toBeInTheDocument();
 
     // Clicking "Nuevo Ejercicio" resets all fields and totals to $0.00 and removes MESAS/SILLAS rows
     fireEvent.click(screen.getByRole('button', { name: /Nuevo Ejercicio/i }));
     expect(screen.getByLabelText('Operación o embarque')).toHaveValue('');
     expect(screen.getByLabelText('Referencia o pedimento')).toHaveValue('');
-    expect(commercialSummary.getAllByText('$0.00').length).toBeGreaterThan(0);
-    expect(pedimentoRegion.getAllByText('$0.00').length).toBeGreaterThan(0);
-    expect(pedimentoRegion.queryByText('MESAS')).not.toBeInTheDocument();
-    expect(pedimentoRegion.queryByText('SILLAS')).not.toBeInTheDocument();
+    expect(costeoCommercialSummary.getAllByText('$0.00').length).toBeGreaterThan(0);
+    expect(costeoPedimentoRegion.getAllByText('$0.00').length).toBeGreaterThan(0);
+    expect(costeoPedimentoRegion.queryByText('MESAS')).not.toBeInTheDocument();
+    expect(costeoPedimentoRegion.queryByText('SILLAS')).not.toBeInTheDocument();
 
     // Adding a non-chair/table SKU (e.g. Toldo with 15% IGI and 6306.22.01 fraction) pulls its catalog IGI & fraction
     fireEvent.change(screen.getByLabelText('SKU del catálogo'), { target: { value: 'p3' } });
-    expect(pedimentoRegion.getByText(/TOLDOS TOTAL \(Aduana\):/i)).toBeInTheDocument();
-    expect(pedimentoRegion.getByText(/IGI · TOLDOS/i)).toBeInTheDocument();
+    expect(costeoPedimentoRegion.getByText(/TOLDOS TOTAL \(Aduana\):/i)).toBeInTheDocument();
+    expect(costeoPedimentoRegion.getByText(/IGI · TOLDOS/i)).toBeInTheDocument();
     expect(screen.getByLabelText('IGI % Toldo Plegable 3x3')).toHaveValue(15);
     expect(screen.getByLabelText('Fracción Toldo Plegable 3x3')).toHaveValue('6306.22.01');
-    expect(pedimentoRegion.queryByText(/MESAS TOTAL/i)).not.toBeInTheDocument();
-    expect(pedimentoRegion.queryByText(/SILLAS TOTAL/i)).not.toBeInTheDocument();
+    expect(costeoPedimentoRegion.queryByText(/MESAS TOTAL/i)).not.toBeInTheDocument();
+    expect(costeoPedimentoRegion.queryByText(/SILLAS TOTAL/i)).not.toBeInTheDocument();
     expect(screen.getByRole('button', { name: /Exportar Excel/i })).toBeInTheDocument();
   });
 
@@ -961,6 +971,8 @@ PARTIDAS
       />
     );
 
+    const quoterSubtabs = within(screen.getByRole('tablist', { name: 'Secciones del cotizador' }));
+    fireEvent.click(quoterSubtabs.getByRole('tab', { name: /Glosa de Proforma/i }));
     const glosaMatrix = within(screen.getByRole('region', { name: 'Matriz de glosa del pedimento' }));
     // Reconciled green badge appears, NOT a red mismatch error
     expect(glosaMatrix.getByText(/Cuadra por Fracción \(1 SKU ↔ 2 partidas · 3,320 PZA\)/i)).toBeInTheDocument();
