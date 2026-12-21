@@ -142,8 +142,22 @@ export default function CotizacionesPage() {
         .eq('quotation_id', q.id)
         .order('sort_order');
 
+      let technicalSheet = null;
+      if (q.template_id) {
+        const { data: tpl } = await supabase
+          .from('quotation_templates')
+          .select('id, name, brand')
+          .eq('id', q.template_id)
+          .maybeSingle();
+        const { matchTechnicalSheetForTemplate } = await import('./technical-sheets');
+        technicalSheet = matchTechnicalSheetForTemplate(tpl) || null;
+      }
+
       const generateQuotationPDF = (await import('./pdf-generator')).default;
-      const doc = await generateQuotationPDF({ quotation: q, items: items || [] });
+      const doc = await generateQuotationPDF({
+        quotation: { ...q, technical_sheet: technicalSheet },
+        items: items || [],
+      });
 
       const folio = q.folio || 'cotizacion';
       doc.save(`${folio}.pdf`);

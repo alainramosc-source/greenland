@@ -33,6 +33,8 @@ function QuotationFormInner() {
     templates,
     selectedTemplate,
     handleTemplateChange,
+    technicalSheetKey,
+    setTechnicalSheetKey,
     productSearch,
     productResults,
     showProductDropdown,
@@ -169,6 +171,8 @@ function QuotationFormInner() {
         templates={templates}
         selectedTemplate={selectedTemplate}
         handleTemplateChange={handleTemplateChange}
+        technicalSheetKey={technicalSheetKey}
+        setTechnicalSheetKey={setTechnicalSheetKey}
         introText={introText}
         setIntroText={setIntroText}
       />

@@ -2,6 +2,7 @@
 // GREENLAND — Premium Quotation PDF Generator v3
 // Dynamic header with diagonal, watermark, branded footer
 // =============================================================================
+import { getTechnicalSheetByKey } from './technical-sheets';
 
 const BRAND_CONFIG = {
   spaces: {
@@ -262,6 +263,211 @@ function newPage(doc, brand, logoData, quotation) {
 function checkSpace(doc, y, need, brand, logoData, quotation) {
   if (y + need > PAGE.height - PAGE.mb) return newPage(doc, brand, logoData, quotation);
   return y;
+}
+
+// ---------------------------------------------------------------------------
+// Draw Technical Sheet Annex (dedicated continuation page)
+// ---------------------------------------------------------------------------
+function drawTechSectionHeading(doc, title, y, pr) {
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(9);
+  doc.setTextColor(...pr);
+  doc.text(title, PAGE.ml, y);
+  doc.setDrawColor(...pr);
+  doc.setLineWidth(0.45);
+  const titleW = Math.min(doc.getTextWidth(title) + 2, PAGE.cw);
+  doc.line(PAGE.ml, y + 1.4, PAGE.ml + titleW, y + 1.4);
+  return y + 5.5;
+}
+
+function drawKeyValueTable(doc, columns, rows, startY, brand, logoData, quotation) {
+  const pr = brand.primaryRGB;
+  const tblX = PAGE.ml;
+  const tblW = PAGE.cw;
+  const col1W = 58;
+  const col2W = tblW - col1W;
+  const padX = 3;
+  const headerH = 6.8;
+
+  let y = checkSpace(doc, startY, headerH + 8, brand, logoData, quotation);
+
+  // Header row (soft green tint matching Greenland branding)
+  doc.setFillColor(226, 240, 229);
+  doc.setDrawColor(190, 214, 196);
+  doc.setLineWidth(0.25);
+  doc.rect(tblX, y, col1W, headerH, 'FD');
+  doc.rect(tblX + col1W, y, col2W, headerH, 'FD');
+
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(8);
+  doc.setTextColor(...pr);
+  doc.text(columns[0], tblX + col1W / 2, y + 4.6, { align: 'center' });
+  doc.text(columns[1], tblX + col1W + col2W / 2, y + 4.6, { align: 'center' });
+  y += headerH;
+
+  rows.forEach((row, idx) => {
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(7.8);
+    const c1Lines = doc.splitTextToSize(row[0] || '', col1W - padX * 2);
+
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(7.8);
+    const c2Lines = doc.splitTextToSize(row[1] || '', col2W - padX * 2);
+
+    const maxLines = Math.max(c1Lines.length, c2Lines.length, 1);
+    const rowH = maxLines * 3.8 + 2.8;
+
+    y = checkSpace(doc, y, rowH + 1, brand, logoData, quotation);
+
+    if (idx % 2 === 1) {
+      doc.setFillColor(248, 250, 249);
+    } else {
+      doc.setFillColor(255, 255, 255);
+    }
+    doc.setDrawColor(215, 224, 218);
+    doc.setLineWidth(0.2);
+    doc.rect(tblX, y, col1W, rowH, 'FD');
+    doc.rect(tblX + col1W, y, col2W, rowH, 'FD');
+
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(7.8);
+    doc.setTextColor(45, 55, 50);
+    doc.text(c1Lines, tblX + padX, y + 4.3);
+
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(7.8);
+    doc.setTextColor(55, 65, 60);
+    doc.text(c2Lines, tblX + col1W + padX, y + 4.3);
+
+    y += rowH;
+  });
+
+  return y + 5;
+}
+
+function drawTechnicalSheetAnnex(doc, sheet, brand, logoData, quotation) {
+  const pr = brand.primaryRGB;
+  let y = newPage(doc, brand, logoData, quotation);
+
+  // Annex title banner
+  const bannerH = 10;
+  doc.setFillColor(238, 246, 240);
+  doc.roundedRect(PAGE.ml, y, PAGE.cw, bannerH, 1.8, 1.8, 'F');
+  doc.setFillColor(...pr);
+  doc.rect(PAGE.ml, y, 3, bannerH, 'F');
+
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(10);
+  doc.setTextColor(...pr);
+  doc.text(sheet.documentTitle || sheet.label, PAGE.ml + 7, y + 6.5);
+  y += bannerH + 6;
+
+  // 1. DATOS GENERALES DEL PRODUCTO
+  if (sheet.generalData?.rows?.length) {
+    y = checkSpace(doc, y, 22, brand, logoData, quotation);
+    y = drawTechSectionHeading(doc, sheet.generalData.title, y, pr);
+    y = drawKeyValueTable(
+      doc,
+      sheet.generalData.columns,
+      sheet.generalData.rows,
+      y,
+      brand,
+      logoData,
+      quotation
+    );
+  }
+
+  // 2. ESPECIFICACIONES TÉCNICAS
+  if (sheet.technicalSpecs?.items?.length) {
+    y = checkSpace(doc, y, 18, brand, logoData, quotation);
+    y = drawTechSectionHeading(doc, sheet.technicalSpecs.title, y, pr);
+
+    sheet.technicalSpecs.items.forEach((spec) => {
+      const labelText = `${spec.label}: `;
+      doc.setFont('helvetica', 'bold');
+      doc.setFontSize(8);
+      const labelW = doc.getTextWidth(labelText);
+
+      doc.setFont('helvetica', 'normal');
+      doc.setFontSize(8);
+      const fullLines = doc.splitTextToSize(`${labelText}${spec.value}`, PAGE.cw - 8);
+      const needH = fullLines.length * 3.8 + 1.2;
+      y = checkSpace(doc, y, needH, brand, logoData, quotation);
+
+      // Green bullet
+      doc.setFillColor(...pr);
+      doc.circle(PAGE.ml + 2.2, y - 0.9, 0.85, 'F');
+
+      if (fullLines.length === 1) {
+        doc.setFont('helvetica', 'bold');
+        doc.setTextColor(35, 45, 40);
+        doc.text(labelText, PAGE.ml + 5.5, y);
+
+        doc.setFont('helvetica', 'normal');
+        doc.setTextColor(65, 75, 70);
+        doc.text(spec.value, PAGE.ml + 5.5 + labelW, y);
+      } else {
+        // Multi-line fallback: bold first line label + wrapped text
+        doc.setFont('helvetica', 'bold');
+        doc.setTextColor(35, 45, 40);
+        doc.text(labelText, PAGE.ml + 5.5, y);
+
+        doc.setFont('helvetica', 'normal');
+        doc.setTextColor(65, 75, 70);
+        const restLines = doc.splitTextToSize(spec.value, PAGE.cw - 8 - labelW);
+        doc.text(restLines[0] || '', PAGE.ml + 5.5 + labelW, y);
+        if (restLines.length > 1) {
+          doc.text(restLines.slice(1), PAGE.ml + 5.5, y + 3.8);
+        }
+      }
+
+      y += fullLines.length * 3.8 + 1;
+    });
+    y += 4;
+  }
+
+  // 3. ACCESORIOS ELÉCTRICOS INCLUIDOS
+  if (sheet.electricalAccessories?.rows?.length) {
+    y = checkSpace(doc, y, 22, brand, logoData, quotation);
+    y = drawTechSectionHeading(doc, sheet.electricalAccessories.title, y, pr);
+    y = drawKeyValueTable(
+      doc,
+      sheet.electricalAccessories.columns,
+      sheet.electricalAccessories.rows,
+      y,
+      brand,
+      logoData,
+      quotation
+    );
+  }
+
+  // 4. BENEFICIOS DESTACADOS
+  if (sheet.highlights?.items?.length) {
+    y = checkSpace(doc, y, 16, brand, logoData, quotation);
+    y = drawTechSectionHeading(doc, sheet.highlights.title, y, pr);
+
+    sheet.highlights.items.forEach((benefit) => {
+      doc.setFont('helvetica', 'normal');
+      doc.setFontSize(8.2);
+      const bLines = doc.splitTextToSize(benefit, PAGE.cw - 10);
+      y = checkSpace(doc, y, bLines.length * 4 + 2, brand, logoData, quotation);
+
+      // Vector green checkbox with white check mark
+      const bx = PAGE.ml + 1.5;
+      const by = y - 2.9;
+      const bs = 3.3;
+      doc.setFillColor(...pr);
+      doc.roundedRect(bx, by, bs, bs, 0.5, 0.5, 'F');
+      doc.setDrawColor(255, 255, 255);
+      doc.setLineWidth(0.45);
+      doc.line(bx + 0.7, by + 1.75, bx + 1.4, by + 2.45);
+      doc.line(bx + 1.4, by + 2.45, bx + 2.65, by + 0.9);
+
+      doc.setTextColor(45, 55, 50);
+      doc.text(bLines, PAGE.ml + 7, y);
+      y += bLines.length * 4 + 1.4;
+    });
+  }
 }
 
 // =============================================================================
@@ -662,6 +868,18 @@ export default async function generateQuotationPDF(quotationData) {
     doc.setTextColor(150, 150, 150);
     doc.text('greenland-products.com.mx', qrX + qrSize / 2, qrY + qrSize + 3, { align: 'center' });
   } catch {}
+
+  // =========================================================================
+  // OPTIONAL TECHNICAL SHEET ANNEX PAGE (e.g. Cabina Plegable 20 ft)
+  // =========================================================================
+  const techSheet =
+    typeof quotation.technical_sheet === 'object' && quotation.technical_sheet !== null
+      ? quotation.technical_sheet
+      : getTechnicalSheetByKey(quotation.technical_sheet);
+
+  if (techSheet) {
+    drawTechnicalSheetAnnex(doc, techSheet, brand, logoData, quotation);
+  }
 
   // =========================================================================
   // WATERMARK + FOOTER on all pages

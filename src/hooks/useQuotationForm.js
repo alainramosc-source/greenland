@@ -3,6 +3,10 @@ import { useState, useEffect, useCallback, useRef, useMemo } from 'react';
 import { useRouter, useSearchParams } from 'next/navigation';
 import { createClient } from '@/utils/supabase/client';
 import generateQuotationPDF from '@/app/(dashboard)/dashboard/cotizaciones/pdf-generator';
+import {
+  matchTechnicalSheetForTemplate,
+  getTechnicalSheetByKey,
+} from '@/app/(dashboard)/dashboard/cotizaciones/technical-sheets';
 import { Building2, Armchair, Palette } from 'lucide-react';
 
 // =============================================================================
@@ -93,9 +97,10 @@ export function useQuotationForm() {
   const [items, setItems] = useState([]);
   const [folio, setFolio] = useState('');
 
-  // ---- Templates ----
+  // ---- Templates & Technical Sheet ----
   const [templates, setTemplates] = useState([]);
   const [selectedTemplate, setSelectedTemplate] = useState('');
+  const [technicalSheetKey, setTechnicalSheetKey] = useState('');
 
   // ---- Product search ----
   const [productSearch, setProductSearch] = useState('');
@@ -127,6 +132,7 @@ export function useQuotationForm() {
   // Load templates when brand changes
   // ===========================
   useEffect(() => {
+    let cancelled = false;
     async function loadTemplates() {
       const { data } = await supabase
         .from('quotation_templates')
@@ -134,10 +140,12 @@ export function useQuotationForm() {
         .eq('brand', brand)
         .eq('is_active', true)
         .order('name');
-      setTemplates(data || []);
-      setSelectedTemplate('');
+      if (!cancelled) {
+        setTemplates(data || []);
+      }
     }
     loadTemplates();
+    return () => { cancelled = true; };
   }, [brand]);
 
   // ===========================
@@ -173,6 +181,18 @@ export function useQuotationForm() {
         setIntroText(quot.intro_text || '');
         setNotes(quot.notes || '');
         setFolio(quot.folio || '');
+        setSelectedTemplate(quot.template_id || '');
+
+        if (quot.template_id) {
+          const { data: tplRow } = await supabase
+            .from('quotation_templates')
+            .select('id, name, brand')
+            .eq('id', quot.template_id)
+            .maybeSingle();
+          setTechnicalSheetKey(matchTechnicalSheetForTemplate(tplRow));
+        } else {
+          setTechnicalSheetKey('');
+        }
 
         // Parse conditions
         let conds = [];
@@ -216,7 +236,10 @@ export function useQuotationForm() {
   // ===========================
   const handleTemplateChange = useCallback((templateId) => {
     setSelectedTemplate(templateId);
-    if (!templateId) return;
+    if (!templateId) {
+      setTechnicalSheetKey('');
+      return;
+    }
     const tpl = templates.find(t => t.id === templateId);
     if (!tpl) return;
     setIntroText(tpl.intro_text || '');
@@ -228,6 +251,7 @@ export function useQuotationForm() {
       } catch { conds = []; }
     }
     setConditions(conds);
+    setTechnicalSheetKey(matchTechnicalSheetForTemplate(tpl));
   }, [templates]);
 
   // ===========================
@@ -370,6 +394,7 @@ export function useQuotationForm() {
       // Build quotation record
       const quotationRecord = {
         brand,
+        template_id: selectedTemplate || null,
         folio: currentFolio,
         client_name: clientName.trim(),
         client_company: clientCompany.trim() || null,
@@ -438,7 +463,11 @@ export function useQuotationForm() {
       if (generatePdf) {
         try {
           const doc = await generateQuotationPDF({
-            quotation: { ...quotationRecord, folio: currentFolio },
+            quotation: {
+              ...quotationRecord,
+              folio: currentFolio,
+              technical_sheet: technicalSheetKey || null,
+            },
             items: itemRecords,
           });
 
@@ -483,7 +512,7 @@ export function useQuotationForm() {
       setToast({ type: 'error', message: 'Error al guardar la cotización' });
     }
     setSaving(false);
-  }, [editId, brand, folio, clientName, clientCompany, clientEmail, clientPhone, city,
+  }, [editId, brand, selectedTemplate, technicalSheetKey, folio, clientName, clientCompany, clientEmail, clientPhone, city,
     quoteDate, validityDays, currency, includesIva, introText, conditions, notes,
     items, totals, router]);
 
@@ -502,6 +531,11 @@ export function useQuotationForm() {
   // ===========================
   const handleBrandChange = useCallback((newBrand) => {
     setBrand(newBrand);
+    setSelectedTemplate('');
+    setTechnicalSheetKey((prev) => {
+      const sheet = getTechnicalSheetByKey(prev);
+      return sheet && sheet.brand === newBrand ? prev : '';
+    });
   }, []);
 
   const activeBrand = BRANDS.find(b => b.key === brand) || BRANDS[1];
@@ -531,6 +565,8 @@ export function useQuotationForm() {
     templates,
     selectedTemplate,
     handleTemplateChange,
+    technicalSheetKey,
+    setTechnicalSheetKey,
     productSearch,
     productResults,
     showProductDropdown,

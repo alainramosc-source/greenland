@@ -1,6 +1,11 @@
 'use client';
+import { useState } from 'react';
 import { BRANDS } from '@/hooks/useQuotationForm';
-import { CheckCircle, ChevronDown, User, Calendar, FileCheck2, MessageSquareText } from 'lucide-react';
+import {
+  getTechnicalSheetByKey,
+  listTechnicalSheetsForBrand,
+} from '../../technical-sheets';
+import { CheckCircle, ChevronDown, ChevronUp, User, Calendar, FileCheck2, MessageSquareText, ClipboardList } from 'lucide-react';
 
 export default function ClientAndQuoteDetailsSection({
   brand,
@@ -26,9 +31,14 @@ export default function ClientAndQuoteDetailsSection({
   templates,
   selectedTemplate,
   handleTemplateChange,
+  technicalSheetKey,
+  setTechnicalSheetKey,
   introText,
   setIntroText,
 }) {
+  const [showTechPreview, setShowTechPreview] = useState(false);
+  const availableTechSheets = listTechnicalSheetsForBrand(brand);
+  const activeTechSheet = getTechnicalSheetByKey(technicalSheetKey);
   return (
     <div className="space-y-4">
       {/* ============================================================ */}
@@ -246,6 +256,98 @@ export default function ClientAndQuoteDetailsSection({
                 </select>
                 <ChevronDown className="absolute right-3 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-400 pointer-events-none" />
               </div>
+            </div>
+          )}
+
+          {availableTechSheets.length > 0 && (
+            <div className="pt-3 border-t border-slate-100 space-y-2">
+              <div className="flex items-center justify-between gap-2 flex-wrap">
+                <label className="flex items-center gap-2 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={Boolean(activeTechSheet)}
+                    onChange={(e) => {
+                      if (e.target.checked) {
+                        setTechnicalSheetKey(availableTechSheets[0].key);
+                      } else {
+                        setTechnicalSheetKey('');
+                        setShowTechPreview(false);
+                      }
+                    }}
+                    className="w-4 h-4 accent-[#2d7d46] rounded cursor-pointer"
+                  />
+                  <span className="text-xs font-bold text-slate-700 flex items-center gap-1.5">
+                    <ClipboardList className="w-3.5 h-3.5 text-[#2d7d46]" />
+                    Adjuntar ficha técnica en PDF
+                  </span>
+                </label>
+
+                {activeTechSheet && (
+                  <button
+                    type="button"
+                    onClick={() => setShowTechPreview((v) => !v)}
+                    className="text-[11px] font-bold text-[#2d7d46] hover:underline bg-transparent border-0 cursor-pointer flex items-center gap-1"
+                  >
+                    {showTechPreview ? 'Ocultar vista previa' : 'Ver datos técnicos'}
+                    {showTechPreview ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
+                  </button>
+                )}
+              </div>
+
+              {activeTechSheet && (
+                <div className="rounded-xl border border-[#2d7d46]/25 bg-[#2d7d46]/5 px-3 py-2 text-[11px] text-[#2d7d46] font-semibold">
+                  ✓ Se incluirá hoja anexa: <strong>{activeTechSheet.label}</strong> (Datos generales, especificaciones, accesorios eléctricos y beneficios)
+                </div>
+              )}
+
+              {activeTechSheet && showTechPreview && (
+                <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-3 space-y-3 text-[11px] max-h-64 overflow-y-auto">
+                  <div>
+                    <p className="font-black text-[#2d7d46] uppercase mb-1 m-0">{activeTechSheet.generalData.title}</p>
+                    <div className="divide-y divide-slate-200/80 border border-slate-200 rounded-lg bg-white overflow-hidden">
+                      {activeTechSheet.generalData.rows.map(([k, v], i) => (
+                        <div key={i} className="grid grid-cols-12 px-2.5 py-1.5 gap-2">
+                          <span className="col-span-5 font-bold text-slate-700">{k}</span>
+                          <span className="col-span-7 text-slate-600">{v}</span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div>
+                    <p className="font-black text-[#2d7d46] uppercase mb-1 m-0">{activeTechSheet.technicalSpecs.title}</p>
+                    <ul className="space-y-0.5 pl-3 list-disc text-slate-600 m-0">
+                      {activeTechSheet.technicalSpecs.items.map((it, i) => (
+                        <li key={i}><strong className="text-slate-700">{it.label}:</strong> {it.value}</li>
+                      ))}
+                    </ul>
+                  </div>
+
+                  <div>
+                    <p className="font-black text-[#2d7d46] uppercase mb-1 m-0">{activeTechSheet.electricalAccessories.title}</p>
+                    <div className="divide-y divide-slate-200/80 border border-slate-200 rounded-lg bg-white overflow-hidden">
+                      {activeTechSheet.electricalAccessories.rows.map(([k, v], i) => (
+                        <div key={i} className="grid grid-cols-12 px-2.5 py-1.5 gap-2">
+                          <span className="col-span-5 font-bold text-slate-700">{k}</span>
+                          <span className="col-span-7 text-slate-600">{v}</span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div>
+                    <p className="font-black text-[#2d7d46] uppercase mb-1 m-0">{activeTechSheet.highlights.title}</p>
+                    <ul className="space-y-0.5 text-slate-700 m-0 pl-0 list-none">
+                      {activeTechSheet.highlights.items.map((b, i) => (
+                        <li key={i} className="flex items-center gap-1.5">
+                          <CheckCircle className="w-3 h-3 text-[#2d7d46] shrink-0" />
+                          <span>{b}</span>
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                </div>
+              )}
             </div>
           )}
         </div>
