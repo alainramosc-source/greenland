@@ -16,6 +16,8 @@ import {
   Truck,
   ExternalLink,
   RefreshCw,
+  Ship,
+  Mail,
 } from 'lucide-react';
 import { getDefaultImporterProfile } from '@/lib/comercio-exterior/operation-ambiente.mjs';
 import { DEFAULT_TERMINAL_TARIFFS } from '@/lib/comercio-exterior/customs-clearance.mjs';
@@ -757,14 +759,163 @@ export default function ImporterProfileSettingsView({
         </section>
       </div>
 
-      {/* 7. Catálogo Editable de Terminales / Patios (Contecon · TIMSA · SSA — Vigencia 2026 / 2027) */}
+      {/* 7. Forwarder y Correos para Booking / Shipping Instructions (托书) */}
+      <section className="bg-white border border-slate-200/90 rounded-2xl p-4 sm:p-5 shadow-sm space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <div className="flex items-center gap-2">
+              <Ship className="w-4 h-4 text-indigo-700" />
+              <h2 className="text-sm sm:text-base font-black text-slate-900 m-0">
+                7. Forwarder y Correos para Booking / Shipping Instructions (托书)
+              </h2>
+            </div>
+            <p className="text-xs text-slate-500 m-0 mt-0.5">
+              Estos destinatarios se utilizan automáticamente cuando un fabricante solicita contenedores desde el{' '}
+              <strong>Portal del Fabricante</strong>. El sistema envía el Excel bilingüe (托书) directo al Forwarder y deja en copia (CC) al fabricante y a tu equipo interno.
+            </p>
+          </div>
+          <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-indigo-50 text-indigo-800 border border-indigo-200 text-[10px] font-black uppercase">
+            <Mail className="w-3 h-3" /> Alimenta Booking Automático
+          </span>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
+          <div>
+            <label className="block text-[10px] font-bold text-slate-500 uppercase mb-1">
+              Nombre del Forwarder
+            </label>
+            <input
+              type="text"
+              placeholder="Shenzhen HYT Supply Chain Co., Ltd."
+              value={draft.shippingInstructionsConfig?.forwarderName || ''}
+              onChange={(e) =>
+                setDraft((d) => ({
+                  ...d,
+                  shippingInstructionsConfig: {
+                    ...(d.shippingInstructionsConfig || {}),
+                    forwarderName: e.target.value,
+                  },
+                }))
+              }
+              className="w-full px-3 py-2 rounded-xl border border-slate-300 font-bold text-xs"
+            />
+          </div>
+          <div>
+            <label className="block text-[10px] font-bold text-slate-500 uppercase mb-1">
+              Contacto Ejecutivo Forwarder
+            </label>
+            <input
+              type="text"
+              placeholder="Matias Su"
+              value={draft.shippingInstructionsConfig?.forwarderContact || ''}
+              onChange={(e) =>
+                setDraft((d) => ({
+                  ...d,
+                  shippingInstructionsConfig: {
+                    ...(d.shippingInstructionsConfig || {}),
+                    forwarderContact: e.target.value,
+                  },
+                }))
+              }
+              className="w-full px-3 py-2 rounded-xl border border-slate-300 text-xs font-semibold"
+            />
+          </div>
+          <div>
+            <label className="block text-[10px] font-bold text-slate-500 uppercase mb-1">
+              Puerto de Carga Default (POL)
+            </label>
+            <input
+              type="text"
+              placeholder="NINGBO"
+              value={draft.shippingInstructionsConfig?.defaultPortOfLoading || ''}
+              onChange={(e) =>
+                setDraft((d) => ({
+                  ...d,
+                  shippingInstructionsConfig: {
+                    ...(d.shippingInstructionsConfig || {}),
+                    defaultPortOfLoading: e.target.value.toUpperCase(),
+                  },
+                }))
+              }
+              className="w-full px-3 py-2 rounded-xl border border-slate-300 font-mono font-bold text-xs"
+            />
+          </div>
+
+          <div className="sm:col-span-2">
+            <label className="block text-[10px] font-bold text-indigo-700 uppercase mb-1">
+              Correo(s) Para — Forwarder Booking / Shipping Instructions *
+            </label>
+            <input
+              type="text"
+              placeholder="matias.s@hyt-scc.cn (puedes separar varios con coma)"
+              value={draft.shippingInstructionsConfig?.forwarderEmail || ''}
+              onChange={(e) =>
+                setDraft((d) => ({
+                  ...d,
+                  shippingInstructionsConfig: {
+                    ...(d.shippingInstructionsConfig || {}),
+                    forwarderEmail: e.target.value,
+                  },
+                }))
+              }
+              className="w-full px-3 py-2 rounded-xl border border-indigo-300 bg-indigo-50/30 font-mono font-bold text-xs text-slate-900"
+            />
+          </div>
+          <div>
+            <label className="block text-[10px] font-bold text-slate-500 uppercase mb-1">
+              Correos CC — Equipo Forwarder (Opcional)
+            </label>
+            <input
+              type="text"
+              placeholder="ops@hyt-scc.cn, docs@hyt-scc.cn"
+              value={draft.shippingInstructionsConfig?.forwarderCcEmails || ''}
+              onChange={(e) =>
+                setDraft((d) => ({
+                  ...d,
+                  shippingInstructionsConfig: {
+                    ...(d.shippingInstructionsConfig || {}),
+                    forwarderCcEmails: e.target.value,
+                  },
+                }))
+              }
+              className="w-full px-3 py-2 rounded-xl border border-slate-300 font-mono text-xs"
+            />
+          </div>
+
+          <div className="sm:col-span-3">
+            <label className="block text-[10px] font-bold text-[#4d7103] uppercase mb-1">
+              Correos CC Internos Greenland (Siempre en copia al enviar Booking desde el Portal del Fabricante)
+            </label>
+            <input
+              type="text"
+              placeholder="alain.ramos@greenland-products.com.mx, didier.fernandez@greenland-products.com.mx"
+              value={draft.shippingInstructionsConfig?.internalBookingCcEmails || ''}
+              onChange={(e) =>
+                setDraft((d) => ({
+                  ...d,
+                  shippingInstructionsConfig: {
+                    ...(d.shippingInstructionsConfig || {}),
+                    internalBookingCcEmails: e.target.value,
+                  },
+                }))
+              }
+              className="w-full px-3 py-2 rounded-xl border border-[#6a9a04]/40 bg-[#6a9a04]/5 font-mono text-xs font-semibold text-slate-900"
+            />
+            <p className="text-[11px] text-slate-500 m-0 mt-1">
+              Separa múltiples direcciones con coma. El correo del fabricante activo también se agrega automáticamente en CC y Reply-To para mantener el hilo abierto entre Forwarder, Fabricante y Greenland.
+            </p>
+          </div>
+        </div>
+      </section>
+
+      {/* 8. Catálogo Editable de Terminales / Patios (Contecon · TIMSA · SSA — Vigencia 2026 / 2027) */}
       <section className="bg-white border border-slate-200/90 rounded-2xl p-4 sm:p-5 shadow-sm space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
             <div className="flex items-center gap-2">
               <Anchor className="w-4 h-4 text-sky-700" />
               <h2 className="text-sm sm:text-base font-black text-slate-900 m-0">
-                7. Tarifario de Terminales / Recintos Fiscalizados (Contecon · TIMSA · SSA)
+                8. Tarifario de Terminales / Recintos Fiscalizados (Contecon · TIMSA · SSA)
               </h2>
             </div>
             <p className="text-xs text-slate-500 m-0 mt-0.5">
@@ -782,8 +933,8 @@ export default function ImporterProfileSettingsView({
                 const nextDraft = { ...draft, terminalTariffs: freshTariffs };
                 setDraft(nextDraft);
                 onSaveProfile?.(nextDraft);
-                setSavedFlag(true);
-                setTimeout(() => setSavedFlag(false), 3000);
+                setSavedBanner(true);
+                setTimeout(() => setSavedBanner(false), 3000);
               }}
               className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl bg-emerald-50 hover:bg-emerald-100 text-emerald-900 border border-emerald-300 text-xs font-extrabold cursor-pointer"
             >
@@ -1013,14 +1164,14 @@ export default function ImporterProfileSettingsView({
         </div>
       </section>
 
-      {/* 8. Tarifario de Flete Terrestre Nacional (Sincronizado con Proveedores · SIN IVA) */}
+      {/* 9. Tarifario de Flete Terrestre Nacional (Sincronizado con Proveedores · SIN IVA) */}
       <section className="bg-white border border-slate-200/90 rounded-2xl p-4 sm:p-5 shadow-sm space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
             <div className="flex items-center gap-2">
               <Truck className="w-4 h-4 text-[#6a9a04]" />
               <h2 className="text-sm sm:text-base font-black text-slate-900 m-0">
-                8. Tarifario de Flete Terrestre Nacional — SIN IVA (Sincronizado con Proveedores)
+                9. Tarifario de Flete Terrestre Nacional — SIN IVA (Sincronizado con Proveedores)
               </h2>
             </div>
             <p className="text-xs text-slate-500 m-0 mt-0.5">

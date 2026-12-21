@@ -154,6 +154,21 @@ export const DEFAULT_CUSTOMS_BROKERS = [
   },
 ];
 
+export const DEFAULT_SHIPPING_INSTRUCTIONS_CONFIG = {
+  forwarderName: 'Shenzhen HYT Supply Chain Co., Ltd.',
+  forwarderContact: 'Matias Su',
+  forwarderEmail: 'matias.s@hyt-scc.cn',
+  forwarderCcEmails: '',
+  internalBookingCcEmails: 'alain.ramos@greenland-products.com.mx',
+  defaultPortOfLoading: 'NINGBO',
+  defaultReleaseType: 'TLX RLS BL电放提单',
+  defaultReleaseNote: '等通知电放',
+  defaultServiceType: 'PORT TO PORT 港到港',
+  defaultTransportType: 'FCL',
+  defaultCustomsMode: '一般贸易',
+  defaultCustomsNote: '我们自拉自报',
+};
+
 export function getDefaultImporterProfile(overrides = {}) {
   const base = {
     name: 'GREENLAND PRODUCTS, S.A. DE C.V.',
@@ -174,9 +189,14 @@ export function getDefaultImporterProfile(overrides = {}) {
     signatureDataUrl: '',
     customsOffices: DEFAULT_CUSTOMS_OFFICES,
     customsBrokers: DEFAULT_CUSTOMS_BROKERS,
+    shippingInstructionsConfig: { ...DEFAULT_SHIPPING_INSTRUCTIONS_CONFIG },
     terminalTariffs: DEFAULT_TERMINAL_TARIFFS,
   };
   const merged = { ...base, ...(overrides || {}) };
+  merged.shippingInstructionsConfig = {
+    ...DEFAULT_SHIPPING_INSTRUCTIONS_CONFIG,
+    ...(overrides?.shippingInstructionsConfig || {}),
+  };
   if (!Array.isArray(merged.brands) || merged.brands.length === 0) {
     merged.brands = ['GREENLAND'];
   }
@@ -360,6 +380,7 @@ function normalizeSingleShipment(base, raw = {}, index = 1) {
       raw?.shippedQtyByItemId && typeof raw.shippedQtyByItemId === 'object'
         ? raw.shippedQtyByItemId
         : {},
+    bookingRequests: Array.isArray(raw?.bookingRequests) ? raw.bookingRequests : [],
   };
 
   if (merged.incotermPort === 'Shenzhen / Ningbo, China') {

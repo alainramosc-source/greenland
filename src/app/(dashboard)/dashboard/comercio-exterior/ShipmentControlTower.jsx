@@ -555,6 +555,19 @@ export default function ShipmentControlTower({
                               Fact: {r.ambiente.invoiceNumber}
                             </div>
                           )}
+                          {Array.isArray(r.ambiente.bookingRequests) &&
+                            r.ambiente.bookingRequests.length > 0 && (() => {
+                              const latestBk =
+                                r.ambiente.bookingRequests[r.ambiente.bookingRequests.length - 1];
+                              return (
+                                <div
+                                  className="inline-flex items-center gap-1 mt-0.5 px-1.5 py-0.2 rounded bg-sky-100 text-sky-900 border border-sky-200 font-mono text-[9px] font-extrabold max-w-[148px] truncate"
+                                  title={`Booking solicitado (${latestBk.containerCount}×${latestBk.containerType} · ${latestBk.portOfDischarge} · Ready ${latestBk.readyDate}${latestBk.milestones?.targetEtd ? ` · Est. ETD ${latestBk.milestones.targetEtd}` : ''})`}
+                                >
+                                  🚢 {latestBk.containerCount}×{latestBk.containerType} · Ready {latestBk.readyDate}
+                                </div>
+                              );
+                            })()}
                         </button>
                       </td>
 

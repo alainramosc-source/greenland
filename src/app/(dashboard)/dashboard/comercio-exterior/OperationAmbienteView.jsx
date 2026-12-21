@@ -2337,6 +2337,19 @@ export default function OperationAmbienteView({
                       <Clock className="w-3 h-3" /> Acuse OC Pend.
                     </span>
                   )}
+                  {Array.isArray(ambiente.bookingRequests) &&
+                    ambiente.bookingRequests.length > 0 && (() => {
+                      const latestBk =
+                        ambiente.bookingRequests[ambiente.bookingRequests.length - 1];
+                      return (
+                        <span
+                          title={`Booking (托书) enviado a ${(latestBk.sentTo || []).join(', ')} · Ready ${latestBk.readyDate}${latestBk.milestones?.targetEtd ? ` · Est. ETD ${latestBk.milestones.targetEtd}` : ''}`}
+                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-sky-100 text-sky-900 text-[10px] font-extrabold border border-sky-200 font-mono"
+                        >
+                          <Ship className="w-3 h-3" /> Booking {latestBk.containerCount}×{latestBk.containerType} · Ready {latestBk.readyDate}
+                        </span>
+                      );
+                    })()}
                 </div>
               </div>
 
