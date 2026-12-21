@@ -33,33 +33,58 @@ describe('Cotizaciones — Cabina Plegable technical sheet', () => {
     expect(sheet.highlights.items).toHaveLength(4);
   });
 
-  test('generates a clean 2-page PDF when Cabina Plegable technical sheet is attached', async () => {
+  test('generates a clean 2-page PDF (no orphan QR page) matching COT-2026-230 layout', async () => {
     const baseQuote = {
       brand: 'spaces',
-      folio: 'COT-2026-0099',
+      folio: 'COT-2026-230',
       quote_date: '2026-12-21',
       validity_days: 15,
       currency: 'MXN',
-      includes_iva: false,
-      client_name: 'Juan Pérez',
-      client_company: 'Constructora Norte',
-      city: 'Saltillo, Coahuila',
-      intro_text: 'Presentamos cotización de Cabina Plegable Modular 20 ft.',
-      conditions: JSON.stringify(['50% anticipo, 50% contra entrega', 'Entrega en Saltillo']),
-      notes: 'Precios sujetos a disponibilidad.',
-      subtotal: 150000,
-      iva_amount: 24000,
-      total: 174000,
+      includes_iva: true,
+      client_name: 'Victor Valdes Garcia',
+      client_company: 'TRINITY RAIL',
+      client_phone: '866 135 9471',
+      client_email: 'Victor.ValdesGarcia@trin.net',
+      city: 'Monclova, Coahuila',
+      intro_text:
+        'Agradecemos su interés en nuestras soluciones modulares GreenLand Spaces. A continuación presentamos nuestra propuesta comercial:',
+      conditions: JSON.stringify([
+        'Precios en Moneda Nacional (MXN), IVA incluido.',
+        'Vigencia: 15 días naturales a partir de la fecha de emisión.',
+        'Forma de pago: 50% anticipo, 50% contra entrega.',
+        'Incluye entrega e instalación.',
+        'No incluye maniobras de descarga ni maniobras especiales por condiciones del sitio.',
+      ]),
+      notes:
+        'Instalación rápida en minutos. Materiales reciclables. Alto desempeño térmico y acústico. Usos múltiples sin obra civil.',
+      subtotal: 81280,
+      iva_amount: 0,
+      total: 81280,
     };
 
     const items = [
       {
-        name: 'Cabina Plegable Modular 20 ft',
-        description: '5.80 m x 2.48 m x 2.56 m',
-        unit_price: 150000,
+        sku: 'GL30',
+        name: 'Folding Container / Cabina Plegable',
+        description: 'Cabina plegable modular 20 ft',
+        unit_price: 70000,
         quantity: 1,
-        quantity_unit: 'unidad',
-        total: 150000,
+        quantity_unit: 'pzs',
+        total: 70000,
+      },
+      {
+        name: 'Envío',
+        unit_price: 9280,
+        quantity: 1,
+        quantity_unit: 'pzs',
+        total: 9280,
+      },
+      {
+        name: 'Instalación',
+        unit_price: 2000,
+        quantity: 1,
+        quantity_unit: 'pzs',
+        total: 2000,
       },
     ];
 

@@ -276,8 +276,8 @@ function drawTechSectionHeading(doc, title, y, pr) {
   doc.setDrawColor(...pr);
   doc.setLineWidth(0.45);
   const titleW = Math.min(doc.getTextWidth(title) + 2, PAGE.cw);
-  doc.line(PAGE.ml, y + 1.4, PAGE.ml + titleW, y + 1.4);
-  return y + 5.5;
+  doc.line(PAGE.ml, y + 1.5, PAGE.ml + titleW, y + 1.5);
+  return y + 5.8;
 }
 
 function drawKeyValueTable(doc, columns, rows, startY, brand, logoData, quotation) {
@@ -287,7 +287,7 @@ function drawKeyValueTable(doc, columns, rows, startY, brand, logoData, quotatio
   const col1W = 58;
   const col2W = tblW - col1W;
   const padX = 3;
-  const headerH = 6.8;
+  const headerH = 6.4;
 
   let y = checkSpace(doc, startY, headerH + 8, brand, logoData, quotation);
 
@@ -301,8 +301,8 @@ function drawKeyValueTable(doc, columns, rows, startY, brand, logoData, quotatio
   doc.setFont('helvetica', 'bold');
   doc.setFontSize(8);
   doc.setTextColor(...pr);
-  doc.text(columns[0], tblX + col1W / 2, y + 4.6, { align: 'center' });
-  doc.text(columns[1], tblX + col1W + col2W / 2, y + 4.6, { align: 'center' });
+  doc.text(columns[0], tblX + col1W / 2, y + 4.4, { align: 'center' });
+  doc.text(columns[1], tblX + col1W + col2W / 2, y + 4.4, { align: 'center' });
   y += headerH;
 
   rows.forEach((row, idx) => {
@@ -315,7 +315,7 @@ function drawKeyValueTable(doc, columns, rows, startY, brand, logoData, quotatio
     const c2Lines = doc.splitTextToSize(row[1] || '', col2W - padX * 2);
 
     const maxLines = Math.max(c1Lines.length, c2Lines.length, 1);
-    const rowH = maxLines * 3.8 + 2.8;
+    const rowH = maxLines * 3.6 + 2.4;
 
     y = checkSpace(doc, y, rowH + 1, brand, logoData, quotation);
 
@@ -332,17 +332,17 @@ function drawKeyValueTable(doc, columns, rows, startY, brand, logoData, quotatio
     doc.setFont('helvetica', 'bold');
     doc.setFontSize(7.8);
     doc.setTextColor(45, 55, 50);
-    doc.text(c1Lines, tblX + padX, y + 4.3);
+    doc.text(c1Lines, tblX + padX, y + 4.1);
 
     doc.setFont('helvetica', 'normal');
     doc.setFontSize(7.8);
     doc.setTextColor(55, 65, 60);
-    doc.text(c2Lines, tblX + col1W + padX, y + 4.3);
+    doc.text(c2Lines, tblX + col1W + padX, y + 4.1);
 
     y += rowH;
   });
 
-  return y + 5;
+  return y + 8.5;
 }
 
 function drawTechnicalSheetAnnex(doc, sheet, brand, logoData, quotation) {
@@ -350,7 +350,7 @@ function drawTechnicalSheetAnnex(doc, sheet, brand, logoData, quotation) {
   let y = newPage(doc, brand, logoData, quotation);
 
   // Annex title banner
-  const bannerH = 10;
+  const bannerH = 9.5;
   doc.setFillColor(238, 246, 240);
   doc.roundedRect(PAGE.ml, y, PAGE.cw, bannerH, 1.8, 1.8, 'F');
   doc.setFillColor(...pr);
@@ -359,8 +359,8 @@ function drawTechnicalSheetAnnex(doc, sheet, brand, logoData, quotation) {
   doc.setFont('helvetica', 'bold');
   doc.setFontSize(10);
   doc.setTextColor(...pr);
-  doc.text(sheet.documentTitle || sheet.label, PAGE.ml + 7, y + 6.5);
-  y += bannerH + 6;
+  doc.text(sheet.documentTitle || sheet.label, PAGE.ml + 7, y + 6.3);
+  y += bannerH + 7;
 
   // 1. DATOS GENERALES DEL PRODUCTO
   if (sheet.generalData?.rows?.length) {
@@ -421,9 +421,9 @@ function drawTechnicalSheetAnnex(doc, sheet, brand, logoData, quotation) {
         }
       }
 
-      y += fullLines.length * 3.8 + 1;
+      y += fullLines.length * 3.6 + 1.1;
     });
-    y += 4;
+    y += 8;
   }
 
   // 3. ACCESORIOS ELÉCTRICOS INCLUIDOS
@@ -465,7 +465,7 @@ function drawTechnicalSheetAnnex(doc, sheet, brand, logoData, quotation) {
 
       doc.setTextColor(45, 55, 50);
       doc.text(bLines, PAGE.ml + 7, y);
-      y += bLines.length * 4 + 1.4;
+      y += bLines.length * 3.8 + 1.4;
     });
   }
 }
@@ -540,7 +540,7 @@ export default async function generateQuotationPDF(quotationData) {
   y += 5;
 
   doc.setFillColor(249, 250, 251);
-  const clH = 22;
+  const clH = 20;
   doc.roundedRect(PAGE.ml, y, PAGE.cw, clH, 2, 2, 'F');
   doc.setDrawColor(230, 230, 230);
   doc.setLineWidth(0.2);
@@ -551,39 +551,39 @@ export default async function generateQuotationPDF(quotationData) {
 
   const c1x = PAGE.ml + 8;
   const c2x = PAGE.ml + PAGE.cw / 2 + 5;
-  let cy = y + 6;
+  let cy = y + 5.5;
 
   doc.setFont('helvetica', 'bold');
   doc.setFontSize(10);
   doc.setTextColor(30, 30, 30);
   doc.text(quotation.client_name || '', c1x, cy);
-  cy += 5;
+  cy += 4.6;
   doc.setFont('helvetica', 'normal');
   doc.setFontSize(8);
   doc.setTextColor(80, 80, 80);
   if (quotation.client_company) { doc.text(quotation.client_company, c1x, cy); cy += 4; }
   if (quotation.city) { doc.text(quotation.city, c1x, cy); }
 
-  let ry2 = y + 6;
+  let ry2 = y + 5.5;
   doc.setFont('helvetica', 'normal');
   doc.setFontSize(8);
   doc.setTextColor(80, 80, 80);
   if (quotation.client_phone) { doc.text(`Tel: ${quotation.client_phone}`, c2x, ry2); ry2 += 4; }
   if (quotation.client_email) { doc.text(quotation.client_email, c2x, ry2); }
 
-  y += clH + 6;
+  y += clH + 4.5;
 
   // =========================================================================
   // INTRO TEXT
   // =========================================================================
   if (quotation.intro_text) {
-    y = checkSpace(doc, y, 16, brand, logoData, quotation);
+    y = checkSpace(doc, y, 14, brand, logoData, quotation);
     doc.setFont('helvetica', 'normal');
     doc.setFontSize(9);
     doc.setTextColor(60, 60, 60);
     const lines = doc.splitTextToSize(quotation.intro_text, PAGE.cw);
     doc.text(lines, PAGE.ml, y);
-    y += lines.length * 4.2 + 5;
+    y += lines.length * 4 + 4;
   }
 
   // =========================================================================
@@ -769,7 +769,7 @@ export default async function generateQuotationPDF(quotationData) {
   doc.setTextColor(255, 255, 255);
   doc.text('TOTAL', totX + 5, y + 7.5);
   doc.text(fmt(quotation.total, quotation.currency), totX + totW - 5, y + 7.5, { align: 'right' });
-  y += 20;
+  y += 16;
 
   // =========================================================================
   // CONDITIONS
@@ -789,7 +789,7 @@ export default async function generateQuotationPDF(quotationData) {
     doc.setDrawColor(...pr);
     doc.setLineWidth(0.4);
     doc.line(PAGE.ml, y + 1.5, PAGE.ml + 52, y + 1.5);
-    y += 7;
+    y += 6;
 
     doc.setFont('helvetica', 'normal');
     doc.setFontSize(8);
@@ -797,20 +797,20 @@ export default async function generateQuotationPDF(quotationData) {
 
     conds.forEach(c => {
       const cl = doc.splitTextToSize(c, PAGE.cw - 10);
-      y = checkSpace(doc, y, cl.length * 3.8 + 2, brand, logoData, quotation);
+      y = checkSpace(doc, y, cl.length * 3.6 + 1.5, brand, logoData, quotation);
       doc.setFillColor(...pr);
       doc.circle(PAGE.ml + 2, y - 0.8, 0.8, 'F');
       doc.text(cl, PAGE.ml + 6, y);
-      y += cl.length * 3.8 + 1.5;
+      y += cl.length * 3.6 + 1.2;
     });
-    y += 3;
+    y += 2.5;
   }
 
   // =========================================================================
   // NOTES
   // =========================================================================
   if (quotation.notes) {
-    y = checkSpace(doc, y, 14, brand, logoData, quotation);
+    y = checkSpace(doc, y, 12, brand, logoData, quotation);
     doc.setFont('helvetica', 'bold');
     doc.setFontSize(9);
     doc.setTextColor(...pr);
@@ -818,16 +818,16 @@ export default async function generateQuotationPDF(quotationData) {
     doc.setDrawColor(...pr);
     doc.setLineWidth(0.4);
     doc.line(PAGE.ml, y + 1.5, PAGE.ml + 14, y + 1.5);
-    y += 6;
+    y += 5.5;
 
     doc.setFont('helvetica', 'italic');
     doc.setFontSize(8);
     doc.setTextColor(90, 90, 90);
     const nl = doc.splitTextToSize(quotation.notes, PAGE.cw - 4);
     nl.forEach(l => {
-      y = checkSpace(doc, y, 4.5, brand, logoData, quotation);
+      y = checkSpace(doc, y, 4.2, brand, logoData, quotation);
       doc.text(l, PAGE.ml + 2, y);
-      y += 3.8;
+      y += 3.6;
     });
     y += 3;
   }
@@ -835,21 +835,24 @@ export default async function generateQuotationPDF(quotationData) {
   // =========================================================================
   // CLOSING + QR CODE
   // =========================================================================
-  y = checkSpace(doc, y, 38, brand, logoData, quotation);
+  const qrSize = 21;
+  const closingNeed = qrSize + 4; // QR + label fits cleanly above 18mm footer
+  if (y + closingNeed > PAGE.height - 20) {
+    y = newPage(doc, brand, logoData, quotation);
+  }
   const closingY = y;
 
-  // Closing text (left side)
+  // Closing text (left side, vertically balanced with QR)
   doc.setFont('helvetica', 'italic');
   doc.setFontSize(8);
   doc.setTextColor(120, 120, 120);
-  doc.text('Sin m\u00E1s por el momento, quedamos a sus \u00F3rdenes para cualquier duda o aclaraci\u00F3n.', PAGE.ml, y);
-  y += 5;
+  doc.text('Sin m\u00E1s por el momento, quedamos a sus \u00F3rdenes para cualquier duda o aclaraci\u00F3n.', PAGE.ml, closingY + 6);
   doc.setFont('helvetica', 'bold');
   doc.setFontSize(8);
   doc.setTextColor(60, 60, 60);
-  doc.text('Agradecemos su preferencia y la oportunidad de atenderle.', PAGE.ml, y);
+  doc.text('Agradecemos su preferencia y la oportunidad de atenderle.', PAGE.ml, closingY + 11);
 
-  // QR Code (right side, aligned with closing text)
+  // QR Code (right side, aligned cleanly inside remaining space)
   try {
     const QRCode = (await import('qrcode')).default;
     const qrUrl = 'https://greenland-products.com.mx';
@@ -858,15 +861,14 @@ export default async function generateQuotationPDF(quotationData) {
       margin: 1,
       color: { dark: brand.primary, light: '#ffffff' },
     });
-    const qrSize = 25;
     const qrX = rx - qrSize;
-    const qrY = closingY - 4;
+    const qrY = closingY - 1;
     doc.addImage(qrDataUrl, 'PNG', qrX, qrY, qrSize, qrSize);
     // Label below QR
     doc.setFont('helvetica', 'normal');
     doc.setFontSize(5.5);
     doc.setTextColor(150, 150, 150);
-    doc.text('greenland-products.com.mx', qrX + qrSize / 2, qrY + qrSize + 3, { align: 'center' });
+    doc.text('greenland-products.com.mx', qrX + qrSize / 2, qrY + qrSize + 2.8, { align: 'center' });
   } catch {}
 
   // =========================================================================
