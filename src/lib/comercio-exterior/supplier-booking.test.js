@@ -11,7 +11,11 @@ import {
   buildBookingEmailContent,
   computeSupplierAnalyticsAndBacklog,
 } from './supplier-booking.mjs';
-import { embedShipmentsInNotes } from './operation-ambiente.mjs';
+import {
+  embedShipmentsInNotes,
+  embedSupplierContractInNotes,
+} from './operation-ambiente.mjs';
+import { buildDescriptionWithCustoms } from './product-customs.mjs';
 
 const SHINAIER = {
   id: 'sup-shinaier',
@@ -21,17 +25,25 @@ const SHINAIER = {
   contact_name: 'Jacqueline Wang',
   email: 'jacqueline@shinaier.cn',
   default_incoterm: 'FOB',
-  notes: '',
+  notes: embedSupplierContractInNotes('', { chineseName: '湖州诗奈尔家居有限公司' }),
 };
 
 const SKU_MAPPINGS = [
   { product_id: 'p-gl01', supplier_sku: 'SN-F180-6', internal_sku: 'GL01' },
   { product_id: 'p-gl03', supplier_sku: 'SN-C04', internal_sku: 'GL03' },
   { product_id: 'p-gl14', supplier_sku: 'SN-C04 BLACK', internal_sku: 'GL14' },
+  { product_id: 'p-gl17', supplier_sku: 'SN-C04R', internal_sku: 'GL17' },
   { product_id: 'p-gl22', supplier_sku: 'SN-C17', internal_sku: 'GL22' },
   { product_id: 'p-gl23', supplier_sku: 'SN-C17 BLACK', internal_sku: 'GL23' },
   { product_id: 'p-gl19', supplier_sku: 'SN-76', internal_sku: 'GL19' },
 ];
+
+const makeProd = (sku, name, customs = {}, weightKg = 0) => ({
+  sku,
+  name,
+  weight_kg: weightKg,
+  description: buildDescriptionWithCustoms('', customs),
+});
 
 const PO_43_LZC = {
   id: 'po-43',
@@ -49,7 +61,13 @@ const PO_43_LZC = {
       quantity: 1255,
       unit_price_usd: 6.45,
       container_name: 'Container 1',
-      products: { sku: 'GL22', name: 'Silla Plegable C17' },
+      products: makeProd('GL22', 'Silla Plegable C17', {
+        tariff_fraction: '9401.80.99',
+        igi_rate: 25,
+        units_per_carton: 6,
+        export_hs_code: '9401809099',
+        export_description_en: 'FOLDING CHAIR WHITE',
+      }),
     },
     {
       id: 'it-2',
@@ -57,7 +75,13 @@ const PO_43_LZC = {
       quantity: 1255,
       unit_price_usd: 6.8,
       container_name: 'Container 1',
-      products: { sku: 'GL23', name: 'Silla Plegable C17 Black' },
+      products: makeProd('GL23', 'Silla Plegable C17 Black', {
+        tariff_fraction: '9401.80.99',
+        igi_rate: 25,
+        units_per_carton: 6,
+        export_hs_code: '9401809099',
+        export_description_en: 'FOLDING CHAIR BLACK',
+      }),
     },
     {
       id: 'it-3',
@@ -65,7 +89,13 @@ const PO_43_LZC = {
       quantity: 490,
       unit_price_usd: 14.9,
       container_name: 'Container 2',
-      products: { sku: 'GL01', name: 'Mesa Plegable 1.80' },
+      products: makeProd('GL01', 'Mesa Plegable 1.80', {
+        tariff_fraction: '9403.70.03',
+        igi_rate: 25,
+        units_per_carton: 1,
+        export_hs_code: '9403700000',
+        export_description_en: '6FT FOLD IN HALF TABLE WHITE',
+      }),
     },
   ],
 };
@@ -86,7 +116,13 @@ const PO_88_LZC = {
       quantity: 1227,
       unit_price_usd: 14.9,
       container_name: 'Container 1',
-      products: { sku: 'GL01', name: 'Mesa Plegable 1.80' },
+      products: makeProd('GL01', 'Mesa Plegable 1.80', {
+        tariff_fraction: '9403.70.03',
+        igi_rate: 25,
+        units_per_carton: 1,
+        export_hs_code: '9403700000',
+        export_description_en: '6FT FOLD IN HALF TABLE WHITE',
+      }),
     },
     {
       id: 'it-5',
@@ -94,7 +130,13 @@ const PO_88_LZC = {
       quantity: 1225,
       unit_price_usd: 6.0,
       container_name: 'Container 2',
-      products: { sku: 'GL19', name: 'Mesa Plegable Personal 76' },
+      products: makeProd('GL19', 'Mesa Plegable Personal 76', {
+        tariff_fraction: '9403.70.03',
+        igi_rate: 25,
+        units_per_carton: 1,
+        export_hs_code: '9403700000',
+        export_description_en: 'PERSONAL TABLE',
+      }),
     },
     {
       id: 'it-6',
@@ -102,7 +144,13 @@ const PO_88_LZC = {
       quantity: 500,
       unit_price_usd: 6.8,
       container_name: 'Container 3',
-      products: { sku: 'GL03', name: 'Silla Plegable' },
+      products: makeProd('GL03', 'Silla Plegable', {
+        tariff_fraction: '9401.80.99',
+        igi_rate: 25,
+        units_per_carton: 4,
+        export_hs_code: '9401809099',
+        export_description_en: 'FOLDING CHAIR WHITE',
+      }),
     },
   ],
 };
@@ -123,23 +171,31 @@ const PO_99_MZO = {
       quantity: 900,
       unit_price_usd: 14.9,
       container_name: 'Container 1',
-      products: { sku: 'GL01', name: 'Mesa Plegable 1.80' },
+      products: makeProd('GL01', 'Mesa Plegable 1.80', {
+        tariff_fraction: '9403.70.03',
+        igi_rate: 25,
+        units_per_carton: 1,
+      }),
     },
   ],
 };
 
-describe('supplier-booking engine', () => {
-  test('applies exact carton packing rules (1 pc tables, 4 pcs CN04/GL03/GL14, 6 pcs C17/GL17/GL22/GL23)', () => {
-    expect(getUnitsPerCarton({ greenlandSku: 'GL01', supplierSku: 'SN-F180-6' })).toBe(1);
-    expect(getUnitsPerCarton({ greenlandSku: 'GL03', supplierSku: 'SN-C04' })).toBe(4);
-    expect(getUnitsPerCarton({ greenlandSku: 'GL14', supplierSku: 'SN-C04 BLACK' })).toBe(4);
-    expect(getUnitsPerCarton({ greenlandSku: 'GL17', supplierSku: 'SN-C17' })).toBe(6);
-    expect(getUnitsPerCarton({ greenlandSku: 'GL22', supplierSku: 'SN-C17' })).toBe(6);
-    expect(getUnitsPerCarton({ greenlandSku: 'GL23', supplierSku: 'SN-C17 BLACK' })).toBe(6);
+describe('supplier-booking engine (100% data-driven, zero hardcoding)', () => {
+  test('reads units_per_carton strictly from product catalog metadata with clean default of 1', () => {
+    const chair4 = makeProd('GL17', 'Silla Tipo Ratán', { units_per_carton: 4 });
+    const chair6 = makeProd('GL22', 'Silla C17', { units_per_carton: 6 });
+    const anyOtherImporterSku = makeProd('ACME-99', 'Industrial Valve', { units_per_carton: 12 });
+    const unconfiguredSku = { sku: 'GL03', name: 'Silla sin configurar', description: '' };
 
-    expect(estimateCartonsForQuantity(500, { greenlandSku: 'GL03' })).toBe(125);
-    expect(estimateCartonsForQuantity(1255, { greenlandSku: 'GL22' })).toBe(210);
-    expect(estimateCartonsForQuantity(490, { greenlandSku: 'GL01' })).toBe(490);
+    expect(getUnitsPerCarton(chair4)).toBe(4);
+    expect(getUnitsPerCarton(chair6)).toBe(6);
+    expect(getUnitsPerCarton(anyOtherImporterSku)).toBe(12);
+    // Zero hardcoding: unconfigured product defaults cleanly to 1 even if SKU is GL03!
+    expect(getUnitsPerCarton(unconfiguredSku)).toBe(1);
+
+    expect(estimateCartonsForQuantity(500, chair4)).toBe(125);
+    expect(estimateCartonsForQuantity(1255, chair6)).toBe(210);
+    expect(estimateCartonsForQuantity(120, anyOtherImporterSku)).toBe(10);
   });
 
   test('normalizes destination ports from PO codes and blocks mixed-port consolidation', () => {
@@ -174,6 +230,8 @@ describe('supplier-booking engine', () => {
     expect(d.containerType).toBe('40HQ');
     expect(d.grossWeightKg).toBe(65000);
     expect(d.measurementCbm).toBe(340);
+    // Expected cartons: ceil(1255/6)=210 + ceil(1255/6)=210 + 490 + 1227 + 1225 + ceil(500/4)=125 = 3487
+    expect(d.totalCartons).toBe(3487);
     expect(d.shipperChineseName).toBe('湖州诗奈尔家居有限公司');
     expect(d.milestones).toEqual({
       readyDate: '2026-12-20',
@@ -192,11 +250,44 @@ describe('supplier-booking engine', () => {
     }
 
     const { descriptionOfGoods, hsCodes } = inferBookingGoodsAndHsCodes(d.cargoBreakdownRows);
-    expect(descriptionOfGoods).toContain('6FT FOLD IN HALF TABLE');
+    expect(descriptionOfGoods).toContain('6FT FOLD IN HALF TABLE WHITE');
     expect(descriptionOfGoods).toContain('PERSONAL TABLE');
-    expect(descriptionOfGoods).toContain('FOLDING CHAIR');
+    expect(descriptionOfGoods).toContain('FOLDING CHAIR WHITE');
     expect(hsCodes).toContain('9403700000');
     expect(hsCodes).toContain('9401809099');
+  });
+
+  test('computes weight and CBM from catalog when all items have weight_kg and unit_cbm configured', () => {
+    const poWithSpecs = {
+      id: 'po-specs',
+      po_number: 'PO-ACME-01',
+      destination_port: 'MANZANILLO',
+      items: [
+        {
+          id: 's1',
+          product_id: 'p-acme',
+          quantity: 100,
+          container_name: 'Container 1',
+          products: makeProd(
+            'ACME-01',
+            'Solar Panel Kit',
+            { unit_cbm: 0.45, units_per_carton: 2, tariff_fraction: '8541.43.01' },
+            18.5
+          ),
+        },
+      ],
+    };
+    const res = buildBookingDraftFromPos({
+      selectedPos: [poWithSpecs],
+      supplier: { id: 'sup-acme', company_name: 'ACME SOLAR LTD', notes: '' },
+    });
+    expect(res.ok).toBe(true);
+    expect(res.draft.totalCartons).toBe(50);
+    expect(res.draft.grossWeightKg).toBe(1850);
+    expect(res.draft.measurementCbm).toBe(45);
+    expect(res.draft.descriptionOfGoods).toBe('SOLAR PANEL KIT');
+    expect(res.draft.hsCodes).toBe('85414301');
+    expect(res.draft.shipperChineseName).toBe('');
   });
 
   test('generates bilingual Excel workbook with 2 sheets and zero USD price leakage', async () => {
@@ -220,7 +311,6 @@ describe('supplier-booking engine', () => {
       'Cargo Breakdown (No Prices)',
     ]);
 
-    // Check every cell across both sheets contains NO unit prices ($14.90, $6.45, etc.)
     const allText = [];
     for (const ws of wb.worksheets) {
       ws.eachRow((row) => {

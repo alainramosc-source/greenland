@@ -48,17 +48,47 @@ export function extractProductCustoms(product = {}) {
   const unitCbm =
     rawCbm !== '' && Number(rawCbm) > 0 ? String(Number(rawCbm)) : '';
 
+  const rawUnitsPerCarton =
+    product.units_per_carton != null && product.units_per_carton !== ''
+      ? product.units_per_carton
+      : embedded.units_per_carton != null && embedded.units_per_carton !== ''
+      ? embedded.units_per_carton
+      : '';
+
+  const unitsPerCarton =
+    rawUnitsPerCarton !== '' && Number(rawUnitsPerCarton) >= 1
+      ? String(Math.round(Number(rawUnitsPerCarton)))
+      : '1';
+
+  const exportDescriptionEn =
+    product.export_description_en != null && String(product.export_description_en).trim() !== ''
+      ? String(product.export_description_en).trim()
+      : embedded.export_description_en
+      ? String(embedded.export_description_en).trim()
+      : '';
+
+  const exportHsCode =
+    product.export_hs_code != null && String(product.export_hs_code).trim() !== ''
+      ? String(product.export_hs_code).trim()
+      : embedded.export_hs_code
+      ? String(embedded.export_hs_code).trim()
+      : '';
+
   return {
     origin_type: originType === 'national' ? 'national' : 'import',
     tariff_fraction: originType === 'national' ? '' : tariffFraction,
     igi_rate: originType === 'national' ? '' : igiRate,
     unit_cbm: unitCbm,
+    units_per_carton: unitsPerCarton,
+    export_description_en: exportDescriptionEn,
+    export_hs_code: originType === 'national' ? '' : exportHsCode,
     cleanDescription,
   };
 }
 
 export function buildDescriptionWithCustoms(cleanDescription = '', customs = {}) {
   const base = String(cleanDescription || '').replace(CUSTOMS_TAG_REGEX, '').trim();
+  const parsedPcsPerCtn = Number(customs.units_per_carton);
   const meta = {
     origin_type: customs.origin_type === 'national' ? 'national' : 'import',
     tariff_fraction:
@@ -71,6 +101,14 @@ export function buildDescriptionWithCustoms(cleanDescription = '', customs = {})
       customs.unit_cbm === '' || customs.unit_cbm == null || !(Number(customs.unit_cbm) > 0)
         ? null
         : Number(customs.unit_cbm),
+    units_per_carton:
+      Number.isFinite(parsedPcsPerCtn) && parsedPcsPerCtn >= 1 ? Math.round(parsedPcsPerCtn) : 1,
+    ...(String(customs.export_description_en || '').trim()
+      ? { export_description_en: String(customs.export_description_en).trim() }
+      : {}),
+    ...(customs.origin_type !== 'national' && String(customs.export_hs_code || '').trim()
+      ? { export_hs_code: String(customs.export_hs_code).trim() }
+      : {}),
   };
   const tag = `[ADUANA:${JSON.stringify(meta)}]`;
   return base ? `${base}\n${tag}` : tag;

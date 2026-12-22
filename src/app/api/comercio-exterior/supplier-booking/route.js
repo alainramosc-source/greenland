@@ -177,7 +177,7 @@ export async function POST(request) {
     const { data: poRows, error: poErr } = await auth.adminSupabase
       .from('purchase_orders')
       .select(
-        'id, supplier_id, po_number, destination_code, destination_port, status, notes, updated_at, items:purchase_order_items(id, product_id, quantity, container_name, departure_date, products(name, sku, unit_cbm))'
+        'id, supplier_id, po_number, destination_code, destination_port, status, notes, updated_at, items:purchase_order_items(id, product_id, quantity, container_name, departure_date, products(name, sku, description, weight_kg))'
       )
       .in('id', poIds);
 

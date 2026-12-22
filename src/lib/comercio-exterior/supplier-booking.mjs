@@ -8,6 +8,7 @@ import {
   classifyPoDocumentationStatus,
   getDefaultImporterProfile,
 } from './operation-ambiente.mjs';
+import { extractProductCustoms } from './product-customs.mjs';
 
 export const CONTAINER_TYPES = ['40HQ', '40NOR', '40GP', '20GP'];
 
@@ -17,10 +18,6 @@ export const DEFAULT_CONTAINER_SPECS = {
   '40GP': { grossWeightKg: 12000, cbm: 58 },
   '20GP': { grossWeightKg: 9500, cbm: 28 },
 };
-
-const KNOWN_CHINESE_NAMES = [
-  { match: /SHINAIER|HUZHOU/i, chineseName: '湖州诗奈尔家居有限公司' },
-];
 
 export function stripAccentsUpper(str = '') {
   return String(str || '')
@@ -68,177 +65,70 @@ export function inferSupplierChineseName(supplier = {}) {
   if (contractMeta?.chineseName && String(contractMeta.chineseName).trim()) {
     return String(contractMeta.chineseName).trim();
   }
-  const hay = `${supplier?.company_name || ''} ${supplier?.short_name || ''} ${supplier?.name || ''}`;
-  for (const entry of KNOWN_CHINESE_NAMES) {
-    if (entry.match.test(hay)) return entry.chineseName;
-  }
   return '';
 }
 
 /**
- * Exact factory carton packing rules:
- * - Chairs SN-C04 / CN04 (GL03, GL14): 4 pcs / carton
- * - Chairs SN-C17 / C17 (GL17, GL22, GL23): 6 pcs / carton
- * - Tables & general items: 1 pc / carton
+ * 100% Data-driven units-per-carton resolver (ZERO hardcoded SKUs).
+ * Reads `units_per_carton` configured on the product in the Product Catalog
+ * (stored transparently via `extractProductCustoms`), defaulting cleanly to 1.
  */
-export function getUnitsPerCarton({ greenlandSku = '', supplierSku = '', productName = '' } = {}) {
-  const g = stripAccentsUpper(greenlandSku);
-  const s = stripAccentsUpper(supplierSku);
-  const n = stripAccentsUpper(productName);
-
-  if (
-    g === 'GL17' ||
-    g === 'GL22' ||
-    g === 'GL23' ||
-    /\bC17\b|SN-?C17/.test(s) ||
-    /\bC17\b|RAT[AÁ]N/.test(n)
-  ) {
-    return 6;
+export function getUnitsPerCarton(productOrItem = {}) {
+  if (!productOrItem || typeof productOrItem !== 'object') return 1;
+  const direct = Number(productOrItem.units_per_carton ?? productOrItem.unitsPerCarton);
+  if (Number.isFinite(direct) && direct >= 1) {
+    return Math.round(direct);
   }
-  if (
-    g === 'GL03' ||
-    g === 'GL14' ||
-    /\bC04\b|\bCN04\b|SN-?C04/.test(s) ||
-    (n.includes('SILLA') && !n.includes('C17') && !n.includes('RAT'))
-  ) {
-    return 4;
+  const prod = productOrItem.products || productOrItem;
+  const customs = extractProductCustoms(prod);
+  const fromCatalog = Number(customs.units_per_carton);
+  if (Number.isFinite(fromCatalog) && fromCatalog >= 1) {
+    return Math.round(fromCatalog);
   }
   return 1;
 }
 
-export function estimateCartonsForQuantity(qty, skuInfo = {}) {
+export function estimateCartonsForQuantity(qty, productOrItem = {}) {
   const q = Math.max(0, Number(qty) || 0);
   if (q <= 0) return 0;
-  const perCtn = getUnitsPerCarton(skuInfo);
+  const perCtn = getUnitsPerCarton(productOrItem);
   return Math.ceil(q / perCtn);
 }
 
 /**
- * Suggests real HBL English Goods Descriptions & China HS Codes from PO items.
+ * 100% Data-driven Goods Description & HS Codes resolver (ZERO hardcoded SKUs or HS codes).
+ * Uses each product's configured `export_description_en` (falling back to product name)
+ * and `export_hs_code` (falling back to cleaned `tariff_fraction` digits from Product Catalog).
  */
 export function inferBookingGoodsAndHsCodes(items = []) {
   const descLines = new Set();
   const hsCodes = new Set();
 
-  let has6ftWhite = false;
-  let has6ftDark = false;
-  let hasChairWhite = false;
-  let hasChairBlack = false;
-  let hasChairRattan = false;
-  const genericDescriptions = new Set();
-
   for (const it of items || []) {
-    const g = stripAccentsUpper(it.greenlandSku || it.products?.sku || it.sku || '');
-    const s = stripAccentsUpper(it.factorySku || it.supplier_sku || '');
-    const name = stripAccentsUpper(it.description || it.products?.name || it.name || '');
+    const prod = it.products || it;
+    const customs = extractProductCustoms(prod);
 
-    const isChair =
-      ['GL03', 'GL14', 'GL17', 'GL22', 'GL23'].includes(g) ||
-      /C04|CN04|C17/.test(s) ||
-      name.includes('SILLA') ||
-      name.includes('CHAIR');
+    const desc =
+      String(it.exportDescriptionEn || customs.export_description_en || '').trim() ||
+      String(it.description || prod?.name || it.name || '').trim().toUpperCase();
+    if (desc && desc !== '—') {
+      descLines.add(desc.toUpperCase());
+    }
 
-    if (isChair) {
-      hsCodes.add('9401809099');
-      if (g === 'GL14' || g === 'GL23' || name.includes('BLACK') || name.includes('NEGR') || s.includes('BLACK')) {
-        hasChairBlack = true;
-      } else if (g === 'GL17' || name.includes('RATAN') || name.includes('RATTAN')) {
-        hasChairRattan = true;
-      } else {
-        hasChairWhite = true;
+    const rawHs = String(it.exportHsCode || customs.export_hs_code || '').trim();
+    if (rawHs) {
+      hsCodes.add(rawHs.replace(/\s+/g, ''));
+    } else if (customs.tariff_fraction) {
+      const cleanDigits = String(customs.tariff_fraction).replace(/[^0-9]/g, '');
+      if (cleanDigits.length >= 6) {
+        hsCodes.add(cleanDigits);
       }
-      continue;
     }
-
-    const is6ft =
-      ['GL01', 'GL04', 'GL09', 'GL15', 'GL16'].includes(g) ||
-      /F180/.test(s) ||
-      name.includes('1.80') ||
-      name.includes('6FT');
-    if (is6ft) {
-      hsCodes.add('9403700000');
-      if (g === 'GL04' || g === 'GL16' || name.includes('BLACK') || name.includes('NEGR') || name.includes('RATAN') || name.includes('BROWN') || name.includes('CAFE')) {
-        has6ftDark = true;
-      } else {
-        has6ftWhite = true;
-      }
-      continue;
-    }
-
-    const is8ft = g === 'GL06' || /F244/.test(s) || name.includes('2.44') || name.includes('8FT');
-    if (is8ft) {
-      hsCodes.add('9403700000');
-      descLines.add('8FT FOLD IN HALF TABLE WHITE');
-      continue;
-    }
-
-    const is4ft = g === 'GL02' || /F122/.test(s) || name.includes('1.22') || name.includes('4FT');
-    if (is4ft) {
-      hsCodes.add('9403700000');
-      descLines.add('4FT FOLD IN HALF TABLE WHITE');
-      continue;
-    }
-
-    const isSquare = g === 'GL05' || /F86/.test(s) || name.includes('86') || name.includes('SQUARE');
-    if (isSquare) {
-      hsCodes.add('9403700000');
-      descLines.add('SQUARE FOLD IN HALF TABLE');
-      continue;
-    }
-
-    const isPersonal = g === 'GL19' || /SN-?76/.test(s) || name.includes('PERSONAL') || name.includes('76');
-    if (isPersonal) {
-      hsCodes.add('9403700000');
-      descLines.add('PERSONAL TABLE');
-      continue;
-    }
-
-    // Generic non-Shinaier product (e.g. canopies, tents, grills, furniture)
-    if (name.includes('CARPA') || name.includes('TENT') || name.includes('TOLDO') || name.includes('CANOPY')) {
-      hsCodes.add('6306220090');
-      genericDescriptions.add('FOLDING CANOPY TENT');
-    } else if (name.includes('MESA') || name.includes('TABLE')) {
-      hsCodes.add('9403700000');
-      genericDescriptions.add(name);
-    } else if (name) {
-      genericDescriptions.add(name);
-    }
-  }
-
-  const orderedDesc = [];
-  if (has6ftWhite && has6ftDark) {
-    orderedDesc.push('6FT FOLD IN HALF TABLE WHITE AND DARK BROWN');
-  } else if (has6ftWhite) {
-    orderedDesc.push('6FT FOLD IN HALF TABLE WHITE');
-  } else if (has6ftDark) {
-    orderedDesc.push('6FT FOLD IN HALF TABLE DARK BROWN / BLACK');
-  }
-  for (const line of [
-    '8FT FOLD IN HALF TABLE WHITE',
-    '4FT FOLD IN HALF TABLE WHITE',
-    'SQUARE FOLD IN HALF TABLE',
-    'PERSONAL TABLE',
-  ]) {
-    if (descLines.has(line)) orderedDesc.push(line);
-  }
-  if (hasChairWhite && hasChairBlack) {
-    orderedDesc.push('FOLDING CHAIR WHITE AND BLACK');
-  } else if (hasChairBlack && hasChairRattan) {
-    orderedDesc.push('FOLDING CHAIR RATTAN AND BLACK');
-  } else if (hasChairWhite) {
-    orderedDesc.push('FOLDING CHAIR WHITE');
-  } else if (hasChairBlack) {
-    orderedDesc.push('FOLDING CHAIR BLACK');
-  } else if (hasChairRattan) {
-    orderedDesc.push('FOLDING CHAIR RATTAN');
-  }
-  for (const gDesc of genericDescriptions) {
-    if (!orderedDesc.includes(gDesc)) orderedDesc.push(gDesc);
   }
 
   return {
-    descriptionOfGoods: orderedDesc.join('\n') || 'FOLDING FURNITURE',
-    hsCodes: Array.from(hsCodes).join('\n') || '9403700000',
+    descriptionOfGoods: Array.from(descLines).join('\n'),
+    hsCodes: Array.from(hsCodes).join('\n'),
   };
 }
 
@@ -284,10 +174,10 @@ export function countPlannedContainersForPo(po = {}) {
     items.map((it) => String(it?.container_name || '').trim()).filter(Boolean)
   );
   if (named.size > 0) return named.size;
-  const totalCbm = items.reduce(
-    (sum, it) => sum + (Number(it.quantity) || 0) * (Number(it.products?.unit_cbm) || 0),
-    0
-  );
+  const totalCbm = items.reduce((sum, it) => {
+    const customs = extractProductCustoms(it.products || {});
+    return sum + (Number(it.quantity) || 0) * (Number(customs.unit_cbm) || 0);
+  }, 0);
   if (totalCbm > 0) return Math.max(1, Math.round(totalCbm / 68));
   return 1;
 }
@@ -337,6 +227,8 @@ export function buildBookingDraftFromPos({
   let totalUnits = 0;
   let computedCatalogCbm = 0;
   let allHaveCatalogCbm = true;
+  let computedCatalogWeight = 0;
+  let allHaveCatalogWeight = true;
 
   for (const po of pos) {
     totalPlannedContainers += countPlannedContainersForPo(po);
@@ -348,21 +240,20 @@ export function buildBookingDraftFromPos({
       const factorySku = mapRow?.supplier_sku || it.supplier_sku || '';
       const greenlandSku = it.products?.sku || it.sku || '';
       const description = it.products?.name || it.name || '';
-      const unitsPerCarton = getUnitsPerCarton({
-        greenlandSku,
-        supplierSku: factorySku,
-        productName: description,
-      });
-      const estimatedCartons = estimateCartonsForQuantity(qty, {
-        greenlandSku,
-        supplierSku: factorySku,
-        productName: description,
-      });
-      const unitCbm = Number(it.products?.unit_cbm || 0);
+      const prodCustoms = extractProductCustoms(it.products || {});
+      const unitsPerCarton = getUnitsPerCarton(it);
+      const estimatedCartons = estimateCartonsForQuantity(qty, it);
+      const unitCbm = Number(prodCustoms.unit_cbm || 0);
       if (unitCbm > 0) {
         computedCatalogCbm += qty * unitCbm;
       } else {
         allHaveCatalogCbm = false;
+      }
+      const unitWeightKg = Number(it.products?.weight_kg || 0);
+      if (unitWeightKg > 0) {
+        computedCatalogWeight += qty * unitWeightKg;
+      } else {
+        allHaveCatalogWeight = false;
       }
 
       totalUnits += qty;
@@ -376,6 +267,9 @@ export function buildBookingDraftFromPos({
         factorySku: factorySku || '—',
         greenlandSku: greenlandSku || '—',
         description: description || '—',
+        exportDescriptionEn: prodCustoms.export_description_en || '',
+        exportHsCode: prodCustoms.export_hs_code || '',
+        products: it.products || {},
         quantity: qty,
         unitsPerCarton,
         estimatedCartons,
@@ -386,13 +280,18 @@ export function buildBookingDraftFromPos({
   }
 
   const containerCount = Math.max(1, totalPlannedContainers);
-  const grossWeightKg = Math.round(specs.grossWeightKg * containerCount);
+  const grossWeightKg =
+    allHaveCatalogWeight && computedCatalogWeight > 0
+      ? Math.round(computedCatalogWeight * 100) / 100
+      : Math.round(specs.grossWeightKg * containerCount);
   const measurementCbm =
     allHaveCatalogCbm && computedCatalogCbm > 0
       ? Math.round(computedCatalogCbm * 100) / 100
       : Math.round(specs.cbm * containerCount);
 
   const { descriptionOfGoods, hsCodes } = inferBookingGoodsAndHsCodes(cargoBreakdownRows);
+
+  const cleanBreakdownRows = cargoBreakdownRows.map(({ products: _p, ...rest }) => rest);
 
   const defaultPol =
     (Array.isArray(supplierPorts) && supplierPorts.length > 0 && supplierPorts[0]) ||
@@ -429,6 +328,8 @@ export function buildBookingDraftFromPos({
       shipperContact: supplier?.contact_name || '',
       shipperEmail: supplier?.email || '',
       shipperPhone: supplier?.phone || '',
+      consigneeName: imp.name || '',
+      consigneeRfc: imp.rfc || '',
       consigneeBlock,
       notifyParty: 'SAME AS CONSIGNEE',
       workingNo: String(workingNo || '').trim(),
@@ -456,7 +357,7 @@ export function buildBookingDraftFromPos({
       noSensitiveCargoConfirmed: true,
       sensitiveCargoNote: '',
       specialNotes: '',
-      cargoBreakdownRows,
+      cargoBreakdownRows: cleanBreakdownRows,
       forwarderName: siCfg.forwarderName || 'Shenzhen HYT Supply Chain Co., Ltd.',
       forwarderContact: siCfg.forwarderContact || 'Matias Su',
       forwarderEmail: siCfg.forwarderEmail || 'matias.s@hyt-scc.cn',
@@ -880,7 +781,7 @@ export function buildBookingEmailContent(booking = {}) {
     `Please find attached our Shipping Booking Form (托书) for ${cntSummary} from ${booking.portOfLoading || 'NINGBO'} to ${booking.portOfDischarge || 'MEXICO'}.`,
     '',
     `Shipper: ${booking.shipperName || ''}${booking.shipperChineseName ? ` (${booking.shipperChineseName})` : ''}`,
-    `Consignee: GREENLAND PRODUCTS, S.A. DE C.V. (RFC: GPR230911971)`,
+    `Consignee: ${booking.consigneeName || 'Importer'}${booking.consigneeRfc ? ` (Tax ID: ${booking.consigneeRfc})` : ''}`,
     `Purchase Order(s): ${poList}`,
     booking.workingNo ? `Working No. (工作号): ${booking.workingNo}` : null,
     `Container Qty & Type: ${cntSummary} (${booking.incoterm || 'FOB'} · ${booking.transportType || 'FCL'} · ${booking.releaseType || 'TLX RLS BL'})`,

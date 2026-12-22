@@ -9,6 +9,10 @@ import {
   extractProductCustoms,
   buildDescriptionWithCustoms,
 } from '@/lib/comercio-exterior/product-customs.mjs';
+import {
+  extractSupplierContract,
+  embedSupplierContractInNotes,
+} from '@/lib/comercio-exterior/operation-ambiente.mjs';
 
 export default function ProductCatalogPage() {
   const supabase = createClient();
@@ -25,11 +29,12 @@ export default function ProductCatalogPage() {
   const [form, setForm] = useState({
     sku: '', name: '', category: '', container_capacity: 0, weight_kg: 0, is_active: true, description: '',
     manufacturer_id: '', supplier_sku: '', unit_price_usd: '',
-    origin_type: 'import', tariff_fraction: '', igi_rate: '', unit_cbm: ''
+    origin_type: 'import', tariff_fraction: '', igi_rate: '', unit_cbm: '',
+    units_per_carton: '1', export_description_en: '', export_hs_code: '',
   });
   // Manufacturer config modal
   const [showMfgModal, setShowMfgModal] = useState(false);
-  const [mfgForm, setMfgForm] = useState({ id: '', tax_id: '', default_incoterm: 'FOB', payment_terms: '' });
+  const [mfgForm, setMfgForm] = useState({ id: '', tax_id: '', default_incoterm: 'FOB', payment_terms: '', chinese_name: '' });
   const [savingMfg, setSavingMfg] = useState(false);
 
   const showToast = (msg, type = 'success') => {
@@ -55,7 +60,8 @@ export default function ProductCatalogPage() {
   const resetForm = () => setForm({
     sku: '', name: '', category: '', container_capacity: 0, weight_kg: 0, is_active: true, description: '',
     manufacturer_id: '', supplier_sku: '', unit_price_usd: '',
-    origin_type: 'import', tariff_fraction: '', igi_rate: '', unit_cbm: ''
+    origin_type: 'import', tariff_fraction: '', igi_rate: '', unit_cbm: '',
+    units_per_carton: '1', export_description_en: '', export_hs_code: '',
   });
 
   const openCreate = () => { resetForm(); setEditingId(null); setShowModal(true); };
@@ -78,6 +84,9 @@ export default function ProductCatalogPage() {
       tariff_fraction: customs.tariff_fraction,
       igi_rate: customs.igi_rate,
       unit_cbm: customs.unit_cbm,
+      units_per_carton: customs.units_per_carton || '1',
+      export_description_en: customs.export_description_en || '',
+      export_hs_code: customs.export_hs_code || '',
     });
     setEditingId(prod.id);
     setShowModal(true);
@@ -117,6 +126,9 @@ export default function ProductCatalogPage() {
       tariff_fraction: form.tariff_fraction,
       igi_rate: form.igi_rate,
       unit_cbm: form.unit_cbm,
+      units_per_carton: form.units_per_carton,
+      export_description_en: form.export_description_en,
+      export_hs_code: form.export_hs_code,
     });
 
     const basePayload = {
@@ -203,21 +215,30 @@ export default function ProductCatalogPage() {
 
   // Manufacturer config handlers
   const openMfgConfig = (mfg) => {
+    const contractMeta = extractSupplierContract(mfg);
     setMfgForm({
       id: mfg.id,
       tax_id: mfg.tax_id || '',
       default_incoterm: mfg.default_incoterm || 'FOB',
       payment_terms: mfg.payment_terms || '',
+      chinese_name: contractMeta.chineseName || '',
     });
     setShowMfgModal(true);
   };
 
   const saveMfgConfig = async () => {
     setSavingMfg(true);
+    const targetMfg = manufacturers.find(m => m.id === mfgForm.id);
+    const contractMeta = extractSupplierContract(targetMfg || {});
+    const updatedNotes = embedSupplierContractInNotes(targetMfg?.notes || '', {
+      ...contractMeta,
+      chineseName: String(mfgForm.chinese_name || '').trim(),
+    });
     const { error } = await supabase.from('suppliers').update({
       tax_id: mfgForm.tax_id.trim() || null,
       default_incoterm: mfgForm.default_incoterm.trim() || 'FOB',
       payment_terms: mfgForm.payment_terms.trim() || null,
+      notes: updatedNotes,
     }).eq('id', mfgForm.id);
     if (error) showToast('Error: ' + error.message, 'error');
     else {
@@ -401,9 +422,16 @@ export default function ProductCatalogPage() {
                       ) : <span className="text-xs text-slate-300">—</span>}
                     </td>
                     <td className="px-5 py-3 text-center">
-                      {prod.container_capacity > 0 ? (
-                        <span className="text-sm font-bold text-slate-700">{prod.container_capacity.toLocaleString()}</span>
-                      ) : <span className="text-xs text-slate-300">—</span>}
+                      <div className="flex flex-col items-center gap-0.5">
+                        {prod.container_capacity > 0 ? (
+                          <span className="text-sm font-bold text-slate-700">{prod.container_capacity.toLocaleString()}</span>
+                        ) : <span className="text-xs text-slate-300">—</span>}
+                        {Number(customs.units_per_carton) > 1 && (
+                          <span className="text-[10px] font-mono font-bold px-1.5 py-0.2 rounded bg-indigo-50 text-indigo-700 border border-indigo-200/70">
+                            {customs.units_per_carton} pza/caja
+                          </span>
+                        )}
+                      </div>
                     </td>
                     <td className="px-5 py-3 text-center">
                       {prod.weight_kg > 0 ? (
@@ -437,7 +465,7 @@ export default function ProductCatalogPage() {
       {/* Create/Edit Modal */}
       {showModal && (
         <div className="fixed inset-0 bg-black/40 backdrop-blur-sm z-[100] flex items-center justify-center px-4">
-          <div className="bg-white/95 backdrop-blur-xl w-full max-w-[550px] rounded-2xl shadow-2xl border border-white overflow-hidden">
+          <div className="bg-white/95 backdrop-blur-xl w-full max-w-[600px] max-h-[92vh] overflow-y-auto rounded-2xl shadow-2xl border border-white">
             <div className="px-6 py-5 border-b border-slate-200 flex justify-between items-center">
               <h3 className="text-lg font-bold text-slate-900 m-0 flex items-center gap-2">
                 <Package size={20} className="text-[#6a9a04]" />
@@ -621,7 +649,51 @@ export default function ProductCatalogPage() {
                         placeholder="Opcional"
                         className="w-full px-3 py-2 bg-white border border-slate-200 rounded-xl text-xs text-slate-800 outline-none focus:ring-2 focus:ring-[#6a9a04]/30 font-mono"
                       />
-                      <p className="text-[10px] text-slate-400 mt-1 m-0">Para prorrateo de flete</p>
+                      <p className="text-[10px] text-slate-400 mt-1 m-0">Para prorrateo y Booking</p>
+                    </div>
+
+                    <div>
+                      <label className="block text-[11px] font-bold text-indigo-900 uppercase tracking-wider mb-1">
+                        Piezas por Caja (Pcs/Ctn)
+                      </label>
+                      <input
+                        type="number"
+                        step="1"
+                        min="1"
+                        value={form.units_per_carton}
+                        onChange={e => setForm(f => ({ ...f, units_per_carton: e.target.value }))}
+                        placeholder="1"
+                        className="w-full px-3 py-2 bg-white border border-indigo-200 rounded-xl text-xs text-slate-900 outline-none focus:ring-2 focus:ring-indigo-500/30 font-mono font-bold"
+                      />
+                      <p className="text-[10px] text-slate-400 mt-1 m-0">Ej. 1 mesa, 4 o 6 sillas/caja</p>
+                    </div>
+
+                    <div>
+                      <label className="block text-[11px] font-bold text-slate-600 uppercase tracking-wider mb-1">
+                        HS Code Export. (Origen)
+                      </label>
+                      <input
+                        type="text"
+                        value={form.export_hs_code}
+                        onChange={e => setForm(f => ({ ...f, export_hs_code: e.target.value }))}
+                        placeholder="Ej. 9403700000"
+                        className="w-full px-3 py-2 bg-white border border-slate-200 rounded-xl text-xs text-slate-800 outline-none focus:ring-2 focus:ring-indigo-500/30 font-mono"
+                      />
+                      <p className="text-[10px] text-slate-400 mt-1 m-0">Para Booking / HBL</p>
+                    </div>
+
+                    <div>
+                      <label className="block text-[11px] font-bold text-slate-600 uppercase tracking-wider mb-1">
+                        Descripción Inglés (BL)
+                      </label>
+                      <input
+                        type="text"
+                        value={form.export_description_en}
+                        onChange={e => setForm(f => ({ ...f, export_description_en: e.target.value }))}
+                        placeholder="Ej. FOLDING CHAIR WHITE"
+                        className="w-full px-3 py-2 bg-white border border-slate-200 rounded-xl text-xs text-slate-800 outline-none focus:ring-2 focus:ring-indigo-500/30"
+                      />
+                      <p className="text-[10px] text-slate-400 mt-1 m-0">Opcional · auto-llena 托书</p>
                     </div>
                   </div>
                 ) : (
@@ -676,6 +748,13 @@ export default function ProductCatalogPage() {
                   onChange={e => setMfgForm(f => ({ ...f, tax_id: e.target.value }))}
                   placeholder="91330XXXXXXXXXX"
                   className="w-full px-4 py-2.5 bg-white border border-slate-200 rounded-xl text-sm text-slate-800 outline-none focus:ring-2 focus:ring-[#6a9a04]/30 shadow-sm font-mono" />
+              </div>
+              <div>
+                <label className="block text-xs font-bold text-slate-600 uppercase tracking-wider mb-1.5">Nombre en Idioma Origen / Chino (Booking 托书)</label>
+                <input type="text" value={mfgForm.chinese_name}
+                  onChange={e => setMfgForm(f => ({ ...f, chinese_name: e.target.value }))}
+                  placeholder="Opcional · ej. 湖州诗奈尔家居有限公司"
+                  className="w-full px-4 py-2.5 bg-white border border-slate-200 rounded-xl text-sm text-slate-800 outline-none focus:ring-2 focus:ring-[#6a9a04]/30 shadow-sm" />
               </div>
               <div className="grid grid-cols-2 gap-4">
                 <div>

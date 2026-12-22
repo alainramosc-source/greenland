@@ -178,7 +178,7 @@ export default function SupplierOrdersPage() {
           supabase
             .from('purchase_orders')
             .select(
-              '*, items:purchase_order_items(id, product_id, quantity, unit_price_usd, container_name, departure_date, products(name, sku, unit_cbm))'
+              '*, items:purchase_order_items(id, product_id, quantity, unit_price_usd, container_name, departure_date, products(name, sku, description, weight_kg))'
             )
             .eq('supplier_id', mfg.id)
             .order('created_at', { ascending: false }),
