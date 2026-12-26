@@ -19,6 +19,12 @@ import {
   Archive,
   KeyRound,
   Eye,
+  EyeOff,
+  Send,
+  Wifi,
+  Lock,
+  Loader2,
+  HelpCircle,
 } from 'lucide-react';
 import {
   MVE_VALUATION_METHODS,
@@ -126,6 +132,17 @@ export default function MvePanel({
   const [exportingArchive, setExportingArchive] = useState(false);
   const [convertingVucem, setConvertingVucem] = useState(false);
   const [vucemAuditResult, setVucemAuditResult] = useState(null);
+
+  // Fase 3: Web Service VUCEM (strictly in-memory per session — NEVER persisted to DB/localStorage)
+  const [wsCerFile, setWsCerFile] = useState(null);
+  const [wsKeyFile, setWsKeyFile] = useState(null);
+  const [wsKeyPassphrase, setWsKeyPassphrase] = useState('');
+  const [wsVucemPassword, setWsVucemPassword] = useState('');
+  const [showWsPass, setShowWsPass] = useState(false);
+  const [showWsHelp, setShowWsHelp] = useState(false);
+  const [confirmLiveTx, setConfirmLiveTx] = useState(false);
+  const [wsBusyMode, setWsBusyMode] = useState(''); // '' | 'dry_run_sign' | 'test_connection' | 'transmit'
+  const [wsResult, setWsResult] = useState(null);
 
   const mve = useMemo(() => createDefaultMveData(ambiente.mve || {}), [ambiente.mve]);
 
@@ -246,6 +263,56 @@ export default function MvePanel({
     onNotify?.(`Generado esquema 30% anticipo ($${adv.toFixed(2)}) + 70% saldo ($${bal.toFixed(2)}) USD`);
   };
 
+  const handleSet100PercentCredit = () => {
+    const total = Number(summary.invoiceValueUsd) || 0;
+    if (total <= 0) {
+      onNotify?.('Captura primero el valor comercial de la factura en USD.');
+      return;
+    }
+    patchMve((curr) => ({
+      ...curr,
+      paidEntries: [],
+      payableEntries: [
+        {
+          id: `pay-${Date.now()}`,
+          expectedDate: ambiente.etaDate || '',
+          amount: total.toFixed(2),
+          currency: 'USD',
+          exchangeRate: curr.exchangeRate || '',
+          paymentForm: 'TE',
+          specify: '',
+          paymentMoment: 'Crédito 100% pactado con proveedor (sin anticipo / pago contra liberación BL)',
+        },
+      ],
+    }));
+    onNotify?.(`Declarado 100% Precio por Pagar a crédito (USD $${total.toFixed(2)}) — sin requerir SWIFT previo.`);
+  };
+
+  const handleSet100PercentPaid = () => {
+    const total = Number(summary.invoiceValueUsd) || 0;
+    if (total <= 0) {
+      onNotify?.('Captura primero el valor comercial de la factura en USD.');
+      return;
+    }
+    patchMve((curr) => ({
+      ...curr,
+      paidEntries: [
+        {
+          id: `paid-${Date.now()}`,
+          date: curr.paidEntries?.[0]?.date || '',
+          amount: total.toFixed(2),
+          currency: 'USD',
+          exchangeRate: curr.exchangeRate || '',
+          paymentForm: 'TE',
+          specify: '',
+          swiftRef: 'Liquidación 100% T/T',
+        },
+      ],
+      payableEntries: [],
+    }));
+    onNotify?.(`Declarado 100% Precio Pagado (USD $${total.toFixed(2)}) — captura la fecha real de la transferencia.`);
+  };
+
   const handleCopyVucemGuide = async () => {
     const text = buildVucemE2CaptureText({
       po,
@@ -339,6 +406,128 @@ export default function MvePanel({
       onNotify?.('Error al generar manifiesto de archivo: ' + (err?.message || 'Error'));
     } finally {
       setExportingArchive(false);
+    }
+  };
+
+  const handleClearWsCredentials = () => {
+    setWsCerFile(null);
+    setWsKeyFile(null);
+    setWsKeyPassphrase('');
+    setWsVucemPassword('');
+    setConfirmLiveTx(false);
+    setWsResult(null);
+    onNotify?.('Credenciales e.firma y Clave WS eliminadas de la memoria.');
+  };
+
+  const downloadXmlString = (xmlText, fileName) => {
+    const blob = new Blob([xmlText], { type: 'application/xml;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = fileName;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 4000);
+  };
+
+  const handleRunVucemWsAction = async (mode) => {
+    setWsResult(null);
+    const importerRfc = String(summary.importerRfc || importerProfile?.rfc || '').trim().toUpperCase();
+
+    if (mode === 'test_connection') {
+      if (!importerRfc) {
+        setWsResult({ ok: false, mode, error: 'Falta el RFC del importador en el Perfil del Importador.' });
+        return;
+      }
+      if (!wsVucemPassword.trim()) {
+        setWsResult({ ok: false, mode, error: 'Captura tu Clave Web Service de VUCEM para probar la conexión.' });
+        return;
+      }
+    } else {
+      if (!wsCerFile || !wsKeyFile) {
+        setWsResult({ ok: false, mode, error: 'Selecciona tu certificado (.cer) y llave privada (.key) de la e.firma.' });
+        return;
+      }
+      if (!wsKeyPassphrase) {
+        setWsResult({ ok: false, mode, error: 'Captura la contraseña de tu llave privada (.key).' });
+        return;
+      }
+      if (mode === 'transmit') {
+        if (!confirmLiveTx) {
+          setWsResult({ ok: false, mode, error: 'Marca la casilla de confirmación antes de transmitir en vivo a VUCEM.' });
+          return;
+        }
+        if (!wsVucemPassword.trim()) {
+          setWsResult({ ok: false, mode, error: 'Captura tu Clave Web Service de VUCEM para transmitir en vivo.' });
+          return;
+        }
+      }
+    }
+
+    setWsBusyMode(mode);
+    try {
+      const fd = new FormData();
+      fd.append('mode', mode);
+      fd.append('importerRfc', importerRfc);
+      if (wsVucemPassword.trim()) fd.append('wssePassword', wsVucemPassword.trim());
+      if (mve.mnvaFolio) fd.append('mnvaFolio', mve.mnvaFolio);
+
+      if (mode !== 'test_connection') {
+        fd.append('cerFile', wsCerFile);
+        fd.append('keyFile', wsKeyFile);
+        fd.append('passphrase', wsKeyPassphrase);
+        fd.append('confirmLiveTransmission', mode === 'transmit' && confirmLiveTx ? 'true' : 'false');
+        fd.append(
+          'payload',
+          JSON.stringify({
+            po: { id: po?.id, po_number: po?.po_number },
+            ambiente,
+            importerProfile: {
+              rfc: importerRfc,
+              name: importerProfile?.name || '',
+            },
+            broker: brokerObj,
+          })
+        );
+      }
+
+      const res = await fetch('/api/comercio-exterior/vucem-mve', {
+        method: 'POST',
+        body: fd,
+      });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setWsResult({
+          ok: false,
+          mode,
+          error: json?.error || `Error HTTP ${res.status}`,
+          validation: json?.validation,
+        });
+        return;
+      }
+
+      setWsResult(json);
+
+      if (mode === 'transmit' && json?.ok && json?.mnvaFolio) {
+        patchMve({
+          mnvaFolio: json.mnvaFolio,
+          transmittedAt: json.transmittedAt || new Date().toISOString().slice(0, 10),
+          status: 'transmitted',
+        });
+        setConfirmLiveTx(false);
+        onNotify?.(`¡MVE transmitida a VUCEM! Folio oficial: ${json.mnvaFolio}`);
+      } else if (mode === 'dry_run_sign' && json?.ok) {
+        onNotify?.('Prueba Offline completada: e.firma verificada y XML SOAP firmado sin enviar al SAT.');
+      } else if (mode === 'test_connection' && json?.credentialsAccepted) {
+        onNotify?.('¡Conexión y Clave Web Service VUCEM verificadas correctamente!');
+      }
+    } catch (err) {
+      setWsResult({
+        ok: false,
+        mode,
+        error: err?.message || 'Error de conexión al ejecutar servicio VUCEM.',
+      });
+    } finally {
+      setWsBusyMode('');
     }
   };
 
@@ -723,7 +912,7 @@ export default function MvePanel({
                       )}
                       onChange={(e) => {
                         const checked = e.target.checked;
-                        updateMve((prev) => ({
+                        patchMve((prev) => ({
                           ...prev,
                           includeCarrierChargesAsIncrementable: checked,
                           includeForwardingAsIncrementable: checked,
@@ -788,13 +977,20 @@ export default function MvePanel({
                 <span className="text-[10px] font-black uppercase tracking-wider text-slate-800">
                   2A. Precio Pagado (Transferencias ya liquidadas · SWIFT)
                 </span>
-                <div className="flex items-center gap-1.5">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={handleSet100PercentPaid}
+                    className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-emerald-100 hover:bg-emerald-200 text-emerald-900 text-[10px] font-extrabold border border-emerald-300 cursor-pointer"
+                  >
+                    100% Pagado
+                  </button>
                   <button
                     type="button"
                     onClick={handleAutoSplit3070}
                     className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-violet-100 hover:bg-violet-200 text-violet-900 text-[10px] font-extrabold border border-violet-300 cursor-pointer"
                   >
-                    <Sparkles className="w-3 h-3" /> Auto 30% / 70%
+                    <Sparkles className="w-3 h-3" /> 30% / 70%
                   </button>
                   <button
                     type="button"
@@ -915,34 +1111,44 @@ export default function MvePanel({
 
             {/* Precio por Pagar */}
             <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-200 space-y-2.5">
-              <div className="flex items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
                 <span className="text-[10px] font-black uppercase tracking-wider text-slate-800">
                   2B. Precio por Pagar (Saldo pendiente / Crédito)
                 </span>
-                <button
-                  type="button"
-                  onClick={() =>
-                    patchMve((curr) => ({
-                      ...curr,
-                      payableEntries: [
-                        ...(curr.payableEntries || []),
-                        {
-                          id: `pay-${Date.now()}`,
-                          expectedDate: ambiente.etaDate || '',
-                          amount: '',
-                          currency: 'USD',
-                          exchangeRate: curr.exchangeRate || '',
-                          paymentForm: 'TE',
-                          specify: '',
-                          paymentMoment: 'Contra copia de BL',
-                        },
-                      ],
-                    }))
-                  }
-                  className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-slate-900 text-white text-[10px] font-bold border-none cursor-pointer"
-                >
-                  <Plus className="w-3 h-3" /> + Saldo
-                </button>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={handleSet100PercentCredit}
+                    className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-amber-100 hover:bg-amber-200 text-amber-950 text-[10px] font-extrabold border border-amber-300 cursor-pointer"
+                    title="Usar cuando el fabricante produjo con PO sin anticipo y aún no se liquida al arribo"
+                  >
+                    100% Crédito (Sin anticipo)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      patchMve((curr) => ({
+                        ...curr,
+                        payableEntries: [
+                          ...(curr.payableEntries || []),
+                          {
+                            id: `pay-${Date.now()}`,
+                            expectedDate: ambiente.etaDate || '',
+                            amount: '',
+                            currency: 'USD',
+                            exchangeRate: curr.exchangeRate || '',
+                            paymentForm: 'TE',
+                            specify: '',
+                            paymentMoment: 'Contra copia de BL',
+                          },
+                        ],
+                      }))
+                    }
+                    className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-slate-900 text-white text-[10px] font-bold border-none cursor-pointer"
+                  >
+                    <Plus className="w-3 h-3" /> + Saldo
+                  </button>
+                </div>
               </div>
 
               {(mve.payableEntries || []).length === 0 ? (
@@ -1594,6 +1800,319 @@ export default function MvePanel({
                   : 'Descargar Manifiesto Archivo 5 Años (.json + SHA-256)'}
               </button>
             </div>
+          </div>
+
+          {/* 6. MVE FASE 3: Web Service Directo VUCEM (Pruebas Offline + Solo Lectura + Transmisión Real) */}
+          <div className="p-4 sm:p-5 rounded-2xl bg-gradient-to-br from-slate-900 via-indigo-950 to-slate-900 text-slate-100 border border-indigo-500/30 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[#6a9a04]/25 border border-[#8cc63f]/40 text-[#bef264] text-[10px] font-black uppercase">
+                    <Lock className="w-3 h-3" /> Fase 3 · Web Service VUCEM
+                  </span>
+                  <span className="text-[10px] font-bold text-slate-300">
+                    Cero almacenamiento de llaves: tu .key y contraseñas solo viven en memoria y se borran al instante.
+                  </span>
+                </div>
+                <h4 className="text-sm sm:text-base font-black text-white m-0 mt-1">
+                  6. Firma Electrónica (e.firma), Pruebas Sin Riesgo y Transmisión Directa a VUCEM
+                </h4>
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setShowWsHelp((v) => !v)}
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-white/10 hover:bg-white/15 text-indigo-200 border border-white/15 text-[11px] font-bold cursor-pointer"
+                >
+                  <HelpCircle className="w-3.5 h-3.5" />
+                  ¿Cómo saco mi Clave Web Service?
+                </button>
+                {(wsCerFile || wsKeyFile || wsKeyPassphrase || wsVucemPassword) && (
+                  <button
+                    type="button"
+                    onClick={handleClearWsCredentials}
+                    className="px-2.5 py-1.5 rounded-lg bg-rose-500/20 hover:bg-rose-500/30 text-rose-200 border border-rose-400/30 text-[11px] font-bold cursor-pointer"
+                  >
+                    Limpiar memoria
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {showWsHelp && (
+              <div className="p-3.5 rounded-xl bg-indigo-950/90 border border-indigo-400/30 text-[11.5px] text-indigo-100 space-y-1.5">
+                <div className="font-black text-white">
+                  Cómo obtener o validar tu Clave Web Service en VUCEM (toma 2 minutos):
+                </div>
+                <ol className="m-0 pl-4 space-y-1 text-indigo-100/90">
+                  <li>
+                    Entra a <strong>https://www.ventanillaunica.gob.mx</strong> e inicia sesión con la <strong>e.firma de persona moral</strong> (<code>{summary.importerRfc || 'RFC'}</code>).
+                  </li>
+                  <li>
+                    En el menú entra a <strong>Usuarios → Registro / Consulta de Clave Web Service</strong> (o <em>Solicitar Clave Web Service</em>).
+                  </li>
+                  <li>
+                    Genera o consulta tu <strong>Clave Web Service</strong> (cadena alfanumérica larga de 64 caracteres que VUCEM envía a tu correo registrado).
+                  </li>
+                  <li>
+                    Pégala abajo y haz clic en <strong>Paso B · Probar Conexión VUCEM (Solo Lectura)</strong> para confirmar que el SAT te autentica sin crear ningún folio.
+                  </li>
+                </ol>
+              </div>
+            )}
+
+            {/* In-Memory Credentials Inputs */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
+              <div className="p-2.5 rounded-xl bg-white/5 border border-white/10 space-y-1">
+                <label className="block text-[10px] font-extrabold uppercase text-indigo-200">
+                  Certificado e.firma (.cer)
+                </label>
+                <input
+                  type="file"
+                  accept=".cer,.crt,.pem"
+                  onChange={(e) => setWsCerFile(e.target.files?.[0] || null)}
+                  className="w-full text-[11px] text-slate-200 file:mr-2 file:py-1 file:px-2 file:rounded-lg file:border-0 file:bg-indigo-600 file:text-white file:text-[10px] file:font-bold cursor-pointer"
+                />
+                {wsCerFile && (
+                  <div className="text-[10px] text-emerald-300 font-mono truncate">✓ {wsCerFile.name}</div>
+                )}
+              </div>
+
+              <div className="p-2.5 rounded-xl bg-white/5 border border-white/10 space-y-1">
+                <label className="block text-[10px] font-extrabold uppercase text-indigo-200">
+                  Llave Privada e.firma (.key)
+                </label>
+                <input
+                  type="file"
+                  accept=".key,.pem"
+                  onChange={(e) => setWsKeyFile(e.target.files?.[0] || null)}
+                  className="w-full text-[11px] text-slate-200 file:mr-2 file:py-1 file:px-2 file:rounded-lg file:border-0 file:bg-indigo-600 file:text-white file:text-[10px] file:font-bold cursor-pointer"
+                />
+                {wsKeyFile && (
+                  <div className="text-[10px] text-emerald-300 font-mono truncate">✓ {wsKeyFile.name}</div>
+                )}
+              </div>
+
+              <div className="p-2.5 rounded-xl bg-white/5 border border-white/10 space-y-1">
+                <label className="block text-[10px] font-extrabold uppercase text-indigo-200">
+                  Contraseña de la e.firma
+                </label>
+                <input
+                  type={showWsPass ? 'text' : 'password'}
+                  autoComplete="off"
+                  placeholder="Contraseña de tu .key"
+                  value={wsKeyPassphrase}
+                  onChange={(e) => setWsKeyPassphrase(e.target.value)}
+                  className="w-full px-2.5 py-1.5 rounded-lg bg-slate-950/80 border border-slate-600 text-white text-xs font-mono"
+                />
+              </div>
+
+              <div className="p-2.5 rounded-xl bg-white/5 border border-white/10 space-y-1">
+                <div className="flex items-center justify-between">
+                  <label className="block text-[10px] font-extrabold uppercase text-amber-200">
+                    Clave Web Service VUCEM
+                  </label>
+                  <button
+                    type="button"
+                    onClick={() => setShowWsPass((v) => !v)}
+                    className="text-slate-300 hover:text-white bg-transparent border-none cursor-pointer p-0"
+                    title={showWsPass ? 'Ocultar contraseñas' : 'Mostrar contraseñas'}
+                  >
+                    {showWsPass ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                  </button>
+                </div>
+                <input
+                  type={showWsPass ? 'text' : 'password'}
+                  autoComplete="off"
+                  placeholder="Clave WS 64 car. de VUCEM"
+                  value={wsVucemPassword}
+                  onChange={(e) => setWsVucemPassword(e.target.value)}
+                  className="w-full px-2.5 py-1.5 rounded-lg bg-slate-950/80 border border-amber-400/50 text-white text-xs font-mono"
+                />
+              </div>
+            </div>
+
+            {/* 3 Staged Safe Actions */}
+            <div className="grid grid-cols-1 lg:grid-cols-3 gap-3">
+              {/* Step A: Offline Dry Run */}
+              <div className="p-3 rounded-xl bg-white/5 border border-white/10 flex flex-col justify-between gap-2">
+                <div>
+                  <div className="text-[10px] font-black uppercase text-emerald-300">
+                    Paso A · Prueba Offline (0% contacto SAT)
+                  </div>
+                  <p className="text-[11px] text-slate-300 m-0 mt-0.5">
+                    Valida vigencia y RFC de tu <code>.cer</code>, comprueba que tu <code>.key</code> coincide, firma la Cadena Original con RSA-SHA256 y genera el XML firmado. <strong>Seguro en operaciones pasadas.</strong>
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  disabled={Boolean(wsBusyMode)}
+                  onClick={() => handleRunVucemWsAction('dry_run_sign')}
+                  className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-extrabold border-none cursor-pointer disabled:opacity-50"
+                >
+                  {wsBusyMode === 'dry_run_sign' ? (
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                  ) : (
+                    <KeyRound className="w-4 h-4" />
+                  )}
+                  <span>Probar Firma e.firma (Offline)</span>
+                </button>
+              </div>
+
+              {/* Step B: Read-Only VUCEM Connection */}
+              <div className="p-3 rounded-xl bg-white/5 border border-white/10 flex flex-col justify-between gap-2">
+                <div>
+                  <div className="text-[10px] font-black uppercase text-sky-300">
+                    Paso B · Conexión VUCEM (Solo Lectura)
+                  </div>
+                  <p className="text-[11px] text-slate-300 m-0 mt-0.5">
+                    Consulta <code>ConsultaManifestacionService</code> en el SAT para comprobar que tu RFC (<code>{summary.importerRfc || 'RFC'}</code>) y Clave Web Service autentican bien. <strong>No crea ningún folio.</strong>
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  disabled={Boolean(wsBusyMode)}
+                  onClick={() => handleRunVucemWsAction('test_connection')}
+                  className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-xl bg-sky-600 hover:bg-sky-700 text-white text-xs font-extrabold border-none cursor-pointer disabled:opacity-50"
+                >
+                  {wsBusyMode === 'test_connection' ? (
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                  ) : (
+                    <Wifi className="w-4 h-4" />
+                  )}
+                  <span>Probar Clave WS en VUCEM</span>
+                </button>
+              </div>
+
+              {/* Step C: Live Transmission */}
+              <div className="p-3 rounded-xl bg-amber-500/10 border border-amber-400/30 flex flex-col justify-between gap-2">
+                <div className="space-y-1.5">
+                  <div className="text-[10px] font-black uppercase text-amber-300">
+                    Paso C · Transmisión Real Producción
+                  </div>
+                  <label className="flex items-start gap-1.5 text-[10.5px] text-amber-100 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={confirmLiveTx}
+                      onChange={(e) => setConfirmLiveTx(e.target.checked)}
+                      className="mt-0.5"
+                    />
+                    <span>
+                      Confirmo que ya cotejé Valor en Aduana, COVE y Pagos y deseo generar Folio <strong>MNVA</strong> real en VUCEM.
+                    </span>
+                  </label>
+                </div>
+                <button
+                  type="button"
+                  disabled={Boolean(wsBusyMode) || !confirmLiveTx || !xmlValidation.isValidForXml}
+                  onClick={() => handleRunVucemWsAction('transmit')}
+                  className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-xl bg-[#6a9a04] hover:bg-[#5a8503] text-white text-xs font-black border-none cursor-pointer disabled:opacity-40"
+                >
+                  {wsBusyMode === 'transmit' ? (
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                  ) : (
+                    <Send className="w-4 h-4" />
+                  )}
+                  <span>Transmitir MVE a VUCEM</span>
+                </button>
+              </div>
+            </div>
+
+            {/* Result Diagnostics Card */}
+            {wsResult && (
+              <div
+                className={`p-3.5 rounded-xl border text-xs space-y-2 ${
+                  wsResult.ok
+                    ? 'bg-emerald-950/80 border-emerald-500/50 text-emerald-100'
+                    : 'bg-rose-950/80 border-rose-500/50 text-rose-100'
+                }`}
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="font-black flex items-center gap-1.5">
+                    {wsResult.ok ? (
+                      <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+                    ) : (
+                      <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0" />
+                    )}
+                    <span>
+                      {wsResult.error ||
+                        wsResult.summary ||
+                        (wsResult.ok ? 'Operación VUCEM exitosa' : 'VUCEM reportó una observación')}
+                    </span>
+                  </div>
+                  {wsResult.mnvaFolio && (
+                    <span className="px-2.5 py-0.5 rounded-full bg-emerald-500 text-slate-950 font-mono font-black text-xs">
+                      Folio: {wsResult.mnvaFolio}
+                    </span>
+                  )}
+                </div>
+
+                {wsResult.certSummary && (
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 text-[11px] bg-black/25 p-2.5 rounded-lg font-mono">
+                    <div>
+                      <span className="text-slate-400 block text-[9.5px] font-sans uppercase">Titular e.firma</span>
+                      <span className="text-white font-bold">{wsResult.certSummary.holderName || '—'}</span>
+                    </div>
+                    <div>
+                      <span className="text-slate-400 block text-[9.5px] font-sans uppercase">RFC Certificado</span>
+                      <span className="text-emerald-300 font-bold">
+                        {wsResult.certSummary.certRfc || 'Verificado'}
+                      </span>
+                    </div>
+                    <div>
+                      <span className="text-slate-400 block text-[9.5px] font-sans uppercase">Vigencia .cer</span>
+                      <span className="text-white">
+                        Hasta {wsResult.certSummary.validTo} ({wsResult.certSummary.daysUntilExpiry} días)
+                      </span>
+                    </div>
+                  </div>
+                )}
+
+                {Array.isArray(wsResult.messages) && wsResult.messages.length > 0 && (
+                  <div className="text-[11px] bg-black/25 p-2 rounded-lg space-y-0.5">
+                    <div className="text-[10px] font-bold uppercase text-slate-400">
+                      Mensajes del servidor VUCEM (HTTP {wsResult.httpStatus || '—'} · {wsResult.latencyMs || 0} ms):
+                    </div>
+                    {wsResult.messages.map((m, idx) => (
+                      <div key={idx}>• {m}</div>
+                    ))}
+                  </div>
+                )}
+
+                <div className="flex flex-wrap gap-2 pt-1">
+                  {wsResult.signedSoapXml && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        downloadXmlString(
+                          wsResult.signedSoapXml,
+                          `MVE_FIRMADO_E2_${ambiente.operationNumber || po?.po_number || 'TEST'}.xml`
+                        )
+                      }
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white/10 hover:bg-white/20 text-white text-[11px] font-bold border border-white/20 cursor-pointer"
+                    >
+                      <Download className="w-3.5 h-3.5" />
+                      Descargar XML Firmado (Clave WS oculta)
+                    </button>
+                  )}
+                  {wsResult.acuseXml && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        downloadXmlString(
+                          wsResult.acuseXml,
+                          `ACUSE_VUCEM_${wsResult.mnvaFolio || ambiente.operationNumber || 'MVE'}.xml`
+                        )
+                      }
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-black border-none cursor-pointer"
+                    >
+                      <Download className="w-3.5 h-3.5" />
+                      Descargar Acuse Oficial VUCEM (.xml)
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
           </div>
         </div>
       )}
