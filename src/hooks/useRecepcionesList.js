@@ -12,6 +12,7 @@ import {
   buildDraftReceptionPatchForGroup,
   getDocShipmentId,
 } from '@/lib/comercio-exterior/operation-ambiente.mjs';
+import { resolvePreReceptionDestination } from '@/lib/comercio-exterior/warehouse-resolver.mjs';
 import { computeReceptionFreightMetrics } from '@/lib/comercio-exterior/freight-analytics.mjs';
 
 export function normalizeSearchText(str) {
@@ -97,7 +98,7 @@ export function useRecepcionesList() {
             *,
             warehouse:warehouses(id, name),
             distributor:profiles!container_receptions_distributor_id_fkey(full_name, client_number),
-            po:purchase_orders(po_number, notes, items:purchase_order_items(quantity)),
+            po:purchase_orders(po_number, destination_code, notes, items:purchase_order_items(quantity)),
             items:container_reception_items(id, quantity, product_id, unit_origin_cost, unit_landed_cost, unit_pro_price, warehouse_id, product:products(name, sku)),
             docs:reception_documents(id, storage_path)
           `)
@@ -108,8 +109,14 @@ export function useRecepcionesList() {
         try { await reconcileInFlightPromise; } catch {}
       }
 
-      const [{ data: whsData }, { data: initialRecsData, error }] = await Promise.all([
+      const [{ data: whsData }, { data: distsData }, { data: initialRecsData, error }] = await Promise.all([
         supabase.from('warehouses').select('id, name, is_active').order('name'),
+        supabase
+          .from('profiles')
+          .select('id, full_name, client_number, assigned_warehouse_id')
+          .eq('role', 'distributor')
+          .eq('sub_role', 'distributor_pro')
+          .eq('is_active', true),
         fetchAllReceptions(),
       ]);
       if (error) throw error;
@@ -174,12 +181,19 @@ export function useRecepcionesList() {
               if (groupRecMap.has(grp.groupKey)) continue;
               if (!grp.operationNumber && !grp.containerLabel && !grp.blNumber) continue;
               const patch = buildDraftReceptionPatchForGroup(grp, '');
+              const dest = resolvePreReceptionDestination({
+                po: poObj,
+                shipments: grp.shipments,
+                warehouses: whsData || [],
+                distributors: distsData || [],
+              });
               const { data: created } = await supabase
                 .from('container_receptions')
                 .insert({
                   purchase_order_id: poId,
                   supplier_id: templateRec?.supplier_id || null,
-                  warehouse_id: templateRec?.warehouse_id,
+                  warehouse_id: dest.matched ? dest.warehouseId : templateRec?.warehouse_id,
+                  distributor_id: dest.matched ? dest.distributorId : (templateRec?.distributor_id || null),
                   status: 'draft',
                   created_by: user.id,
                   ...patch,
@@ -205,6 +219,44 @@ export function useRecepcionesList() {
                     .in('id', docsToMove);
                 }
               }
+            }
+          }
+
+          // Backfill warehouse_id & distributor_id on blank pre-reception drafts (0 captured items)
+          // whose placeholder warehouse doesn't match their PO destination_code / FT shipment city.
+          // NEVER touches completed receptions or drafts with captured items.
+          for (const rec of recsData) {
+            if (rec.status !== 'draft' || (rec.items || []).length > 0 || !rec.po || isProTransferCredit(rec)) {
+              continue;
+            }
+            let scopedShipments = [];
+            if (rec.po.notes && String(rec.po.notes).includes('FT_AMBIENTE:')) {
+              try {
+                const shipments = extractShipmentsFromPO(rec.po);
+                const opGroups = groupShipmentsByOperation(shipments);
+                const matchedGroup = matchReceptionToOperationGroup(rec, opGroups);
+                scopedShipments = matchedGroup ? matchedGroup.shipments : shipments;
+              } catch {}
+            }
+            const dest = resolvePreReceptionDestination({
+              po: rec.po,
+              shipments: scopedShipments,
+              warehouses: whsData || [],
+              distributors: distsData || [],
+            });
+            if (!dest.matched) continue;
+            const targetDistId = dest.distributorId || null;
+            const currentDistId = rec.distributor_id || null;
+            if (rec.warehouse_id !== dest.warehouseId || currentDistId !== targetDistId) {
+              const { error: syncWhErr } = await supabase
+                .from('container_receptions')
+                .update({
+                  warehouse_id: dest.warehouseId,
+                  distributor_id: targetDistId,
+                })
+                .eq('id', rec.id)
+                .eq('status', 'draft');
+              if (!syncWhErr) didSplitAny = true;
             }
           }
 

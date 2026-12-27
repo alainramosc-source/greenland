@@ -32,6 +32,7 @@ import {
 import { formatDateOnly } from '@/utils/formatters';
 import { pickSupplierEditableShipmentPayload } from '@/lib/comercio-exterior/supplier-shipment-guard.mjs';
 import { normalizeDestinationPort } from '@/lib/comercio-exterior/supplier-booking.mjs';
+import { resolveWarehouseIdFromCode } from '@/lib/comercio-exterior/warehouse-resolver.mjs';
 import SupplierBookingModal from './components/SupplierBookingModal';
 import SupplierAnalyticsView from './components/SupplierAnalyticsView';
 import {
@@ -592,10 +593,10 @@ export default function SupplierOrdersPage() {
       if (!receptionId) {
         const { data: whs } = await supabase
           .from('warehouses')
-          .select('id')
-          .eq('is_active', true)
-          .limit(1);
-        const defaultWhId = whs?.[0]?.id;
+          .select('id, name')
+          .eq('is_active', true);
+        const defaultWhId =
+          resolveWarehouseIdFromCode(selectedPO.destination_code, whs || []) || whs?.[0]?.id;
         const headerPatch = activeGroup
           ? buildDraftReceptionPatchForGroup(activeGroup, '')
           : { notes: embedShipmentIdInReceptionNotes('', activeShId) };

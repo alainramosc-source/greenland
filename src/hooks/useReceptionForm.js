@@ -8,6 +8,10 @@ import {
   computeInlandFiscalSummary,
 } from '@/lib/comercio-exterior/inland-freight.mjs';
 import {
+  resolveWarehouseIdFromCode,
+  resolvePreReceptionDestination,
+} from '@/lib/comercio-exterior/warehouse-resolver.mjs';
+import {
   extractShipmentsFromPO,
   groupShipmentsByOperation,
   matchReceptionToOperationGroup,
@@ -34,24 +38,8 @@ export const isUserAuthorizedToEdit = (email, name) => {
   );
 };
 
-// Código de destino de la PO → palabras clave en el nombre de la bodega
-const WAREHOUSE_CODE_KEYWORDS = {
-  VITO: ['vito', 'saltillo'], SLW: ['vito', 'saltillo'], SALTILLO: ['vito', 'saltillo'],
-  ECH: ['echeverr'], ECHEVERRIA: ['echeverr'],
-  TL: ['tlaln'], TLALNEPANTLA: ['tlaln'],
-  MRO: ['morelia'], MORELIA: ['morelia'],
-  QRO: ['queretaro'], QUERETARO: ['queretaro'],
-  ALT: ['altamira'], ALTAMIRA: ['altamira'],
-};
-
-const plain = (s) => (s || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
-
-export const getWarehouseFromCode = (code, warehousesList = []) => {
-  if (!code) return null;
-  const c = code.toUpperCase().trim();
-  const keywords = WAREHOUSE_CODE_KEYWORDS[c] || [plain(c)];
-  return warehousesList.find(w => keywords.some(k => plain(w.name).includes(k)))?.id || null;
-};
+export const getWarehouseFromCode = (code, warehousesList = []) =>
+  resolveWarehouseIdFromCode(code, warehousesList);
 
 // Etiquetas técnicas que versiones anteriores guardaban dentro de las notas.
 // Ya no se usan (la bodega vive en container_reception_items.warehouse_id).
@@ -345,12 +333,14 @@ export function useReceptionForm() {
           // WITHOUT touching any header/cost/doc field already captured!
           const poIdsToLoad = resolvedLinkedPOs.map(p => p.id);
           let matchedOpGroup = null;
+          let resolvedDraftWarehouseId = reception.warehouse_id || '';
           try {
             const { data: hostPoRow } = await supabase
               .from('purchase_orders')
-              .select('id, notes')
+              .select('id, destination_code, notes')
               .eq('id', resolvedLinkedPOs[0].id)
               .maybeSingle();
+            let scopedShipments = [];
             if (hostPoRow?.notes && String(hostPoRow.notes).includes('FT_AMBIENTE:')) {
               const ftShipments = extractShipmentsFromPO(hostPoRow);
               const opGroups = groupShipmentsByOperation(ftShipments);
@@ -358,7 +348,7 @@ export function useReceptionForm() {
               if (matchedOpGroup && !ftShipmentIdRef.current) {
                 ftShipmentIdRef.current = matchedOpGroup.primaryShipmentId;
               }
-              const scopedShipments = matchedOpGroup ? matchedOpGroup.shipments : ftShipments;
+              scopedShipments = matchedOpGroup ? matchedOpGroup.shipments : ftShipments;
               const extraConsolidatedIds = Array.from(
                 new Set(
                   scopedShipments
@@ -380,6 +370,22 @@ export function useReceptionForm() {
                 setLinkedPOs([...resolvedLinkedPOs]);
               }
             }
+
+            // Ensure blank pre-reception drafts open with their PO's real destination warehouse & PRO
+            const dest = resolvePreReceptionDestination({
+              po: hostPoRow,
+              shipments: scopedShipments,
+              warehouses: allWarehouses,
+              distributors: distributorsRes.data || [],
+            });
+            if (dest.matched) {
+              resolvedDraftWarehouseId = dest.warehouseId;
+              setForm(f => ({
+                ...f,
+                warehouse_id: dest.warehouseId,
+                distributor_id: dest.distributorId || '',
+              }));
+            }
           } catch {
             // Best-effort Multi-PO / Operation Group detection
           }
@@ -390,7 +396,7 @@ export function useReceptionForm() {
             try {
               const { items: fetchedPoItems, allItems: fetchedAllItems } = await fetchPOItems(
                 pid,
-                reception.warehouse_id || '',
+                resolvedDraftWarehouseId,
                 allWarehouses,
                 { productsCatalog: productsRes.data || [] }
               );

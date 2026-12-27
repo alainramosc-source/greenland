@@ -34,6 +34,7 @@ import {
   Search,
 } from 'lucide-react';
 import { createClient } from '@/utils/supabase/client';
+import { resolvePreReceptionDestination } from '@/lib/comercio-exterior/warehouse-resolver.mjs';
 import {
   OPERATION_STAGES,
   REQUIRED_DOCUMENT_SLOTS,
@@ -1271,14 +1272,23 @@ export default function OperationAmbienteView({
 
       const { data: existingRecs } = await supabase
         .from('container_receptions')
-        .select('id, status, supplier_id, warehouse_id, operation_number, container_label, bl_number, notes, items:container_reception_items(id), docs:reception_documents(id, storage_path)')
+        .select('id, status, supplier_id, warehouse_id, distributor_id, operation_number, container_label, bl_number, notes, items:container_reception_items(id), docs:reception_documents(id, storage_path)')
         .eq('purchase_order_id', poId)
         .order('created_at', { ascending: true });
 
       const recs = existingRecs || [];
       if (recs.length === 0) return; // Only sync/split once a PO vault/draft exists
 
-      const { data: { user } } = await supabase.auth.getUser();
+      const [{ data: { user } }, { data: whsData }, { data: distData }] = await Promise.all([
+        supabase.auth.getUser(),
+        supabase.from('warehouses').select('id, name').eq('is_active', true),
+        supabase
+          .from('profiles')
+          .select('id, assigned_warehouse_id')
+          .eq('role', 'distributor')
+          .eq('sub_role', 'distributor_pro')
+          .eq('is_active', true),
+      ]);
       const matchedRecIds = new Set();
 
       // Pass 1: Match groups to already-tagged / already-matched receptions
@@ -1306,7 +1316,19 @@ export default function OperationAmbienteView({
       const templateRec = recs[0];
       for (const grp of opGroups) {
         const existingRec = groupRecMap.get(grp.groupKey);
-        const patch = buildDraftReceptionPatchForGroup(grp, existingRec?.notes || '');
+        const dest = resolvePreReceptionDestination({
+          po: selectedPO,
+          shipments: grp.shipments,
+          warehouses: whsData || [],
+          distributors: distData || [],
+        });
+        const destPatch = dest.matched
+          ? { warehouse_id: dest.warehouseId, distributor_id: dest.distributorId }
+          : {};
+        const patch = {
+          ...buildDraftReceptionPatchForGroup(grp, existingRec?.notes || ''),
+          ...destPatch,
+        };
 
         if (existingRec) {
           // Only update blank pre-reception drafts (0 captured items) so user-captured drafts are never clobbered
@@ -1324,7 +1346,8 @@ export default function OperationAmbienteView({
             .insert({
               purchase_order_id: poId,
               supplier_id: templateRec?.supplier_id || selectedPO?.supplier_id || null,
-              warehouse_id: templateRec?.warehouse_id,
+              warehouse_id: dest.matched ? dest.warehouseId : templateRec?.warehouse_id,
+              distributor_id: dest.matched ? dest.distributorId : (templateRec?.distributor_id || null),
               status: 'draft',
               created_by: user?.id || null,
               ...patch,
@@ -1497,12 +1520,22 @@ export default function OperationAmbienteView({
       let receptionId = matchedRec?.id;
 
       if (!receptionId) {
-        const { data: whs } = await supabase
-          .from('warehouses')
-          .select('id')
-          .eq('is_active', true)
-          .limit(1);
-        const defaultWhId = whs?.[0]?.id;
+        const [{ data: whs }, { data: dists }] = await Promise.all([
+          supabase.from('warehouses').select('id, name').eq('is_active', true),
+          supabase
+            .from('profiles')
+            .select('id, assigned_warehouse_id')
+            .eq('role', 'distributor')
+            .eq('sub_role', 'distributor_pro')
+            .eq('is_active', true),
+        ]);
+        const dest = resolvePreReceptionDestination({
+          po: selectedPO,
+          shipments: activeGroup?.shipments || [ambiente],
+          warehouses: whs || [],
+          distributors: dists || [],
+        });
+        const defaultWhId = dest.warehouseId;
         if (!defaultWhId) throw new Error('No se encontró bodega activa para crear expediente');
 
         const headerPatch = activeGroup
@@ -1525,6 +1558,7 @@ export default function OperationAmbienteView({
             purchase_order_id: selectedPO.id,
             supplier_id: selectedPO.supplier_id || null,
             warehouse_id: defaultWhId,
+            distributor_id: dest.distributorId,
             status: 'draft',
             created_by: user?.id || null,
             ...headerPatch,
