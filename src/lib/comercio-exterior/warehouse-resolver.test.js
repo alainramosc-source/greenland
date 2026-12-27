@@ -2,6 +2,7 @@ import {
   resolveWarehouseIdFromCode,
   resolveDistributorForWarehouse,
   resolvePreReceptionDestination,
+  detectMultiProBillingConflict,
 } from './warehouse-resolver.mjs';
 
 const WAREHOUSES = [
@@ -86,5 +87,63 @@ describe('warehouse-resolver', () => {
     expect(res.matched).toBe(false);
     expect(res.warehouseId).toBe('wh-vito');
     expect(res.distributorId).toBeNull();
+  });
+
+  test('blocks multi-warehouse reception mixing 2 different PRO distributors (e.g. Queretaro + Morelia)', () => {
+    const res = detectMultiProBillingConflict({
+      items: [
+        { warehouse_id: 'wh-qro', quantity: 765 },
+        { warehouse_id: 'wh-mro', quantity: 383 },
+        { warehouse_id: 'wh-mro', quantity: 540 },
+      ],
+      defaultWarehouseId: 'wh-qro',
+      headerDistributorId: 'pro-qro',
+      warehouses: WAREHOUSES,
+      distributors: DISTRIBUTORS,
+    });
+    expect(res.hasConflict).toBe(true);
+    expect(res.severity).toBe('block');
+    expect(res.owners).toHaveLength(2);
+  });
+
+  test('blocks reception mixing a PRO warehouse with Saltillo own-stock warehouse', () => {
+    const res = detectMultiProBillingConflict({
+      items: [
+        { warehouse_id: 'wh-qro', quantity: 500 },
+        { warehouse_id: 'wh-vito', quantity: 500 },
+      ],
+      defaultWarehouseId: 'wh-qro',
+      headerDistributorId: 'pro-qro',
+      warehouses: WAREHOUSES,
+      distributors: DISTRIBUTORS,
+    });
+    expect(res.hasConflict).toBe(true);
+    expect(res.severity).toBe('block');
+  });
+
+  test('allows Saltillo multi-warehouse (Vito Alessio + Echeverria) with zero conflict', () => {
+    const res = detectMultiProBillingConflict({
+      items: [
+        { warehouse_id: 'wh-vito', quantity: 500 },
+        { warehouse_id: 'wh-ech', quantity: 500 },
+      ],
+      defaultWarehouseId: 'wh-vito',
+      headerDistributorId: '',
+      warehouses: WAREHOUSES,
+      distributors: DISTRIBUTORS,
+    });
+    expect(res.hasConflict).toBe(false);
+  });
+
+  test('warns when items belong to one PRO warehouse but header distributor does not match', () => {
+    const res = detectMultiProBillingConflict({
+      items: [{ warehouse_id: 'wh-mro', quantity: 923 }],
+      defaultWarehouseId: 'wh-mro',
+      headerDistributorId: 'pro-qro',
+      warehouses: WAREHOUSES,
+      distributors: DISTRIBUTORS,
+    });
+    expect(res.hasConflict).toBe(true);
+    expect(res.severity).toBe('warn');
   });
 });

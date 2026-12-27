@@ -126,3 +126,112 @@ export function resolvePreReceptionDestination({
     distributor,
   };
 }
+
+/**
+ * Detects whether a multi-warehouse reception mixes items belonging to
+ * different billing owners (e.g. 2 different PRO distributors, or a PRO
+ * warehouse mixed with Saltillo own-stock). Since container_receptions stores
+ * a single distributor_id and charge_amount, confirming mixed billing owners
+ * in one reception would mischarge one PRO for another's merchandise.
+ */
+export function detectMultiProBillingConflict({
+  items = [],
+  defaultWarehouseId = '',
+  headerDistributorId = '',
+  warehouses = [],
+  distributors = [],
+} = {}) {
+  const whNameById = Object.fromEntries((warehouses || []).map((w) => [w.id, w.name]));
+  const ownersMap = new Map(); // key: distributorId | 'OWN_STOCK' -> { key, label, isPro, warehouses: Set, qty }
+
+  for (const item of items || []) {
+    const qty = Number(item?.quantity) || 0;
+    if (qty <= 0) continue;
+    const whId = item?.warehouse_id || defaultWarehouseId;
+    if (!whId) continue;
+
+    const ownerDist = resolveDistributorForWarehouse(whId, distributors);
+    const key = ownerDist ? ownerDist.id : 'OWN_STOCK';
+    const label = ownerDist ? ownerDist.full_name || 'Distribuidor PRO' : 'Saltillo (Stock Propio)';
+    const wName = whNameById[whId] || 'Bodega';
+
+    if (!ownersMap.has(key)) {
+      ownersMap.set(key, {
+        key,
+        label,
+        isPro: Boolean(ownerDist),
+        warehouses: new Set(),
+        qty: 0,
+      });
+    }
+    const entry = ownersMap.get(key);
+    entry.warehouses.add(wName);
+    entry.qty += qty;
+  }
+
+  const owners = Array.from(ownersMap.values()).map((o) => ({
+    ...o,
+    warehouses: Array.from(o.warehouses),
+  }));
+
+  if (owners.length > 1) {
+    const breakdown = owners
+      .map((o) => `${o.warehouses.join('/')} → ${o.label} (${o.qty.toLocaleString('es-MX')} pzas)`)
+      .join(' · ');
+    const proCount = owners.filter((o) => o.isPro).length;
+    const title =
+      proCount >= 2
+        ? 'Conflicto de cobro: estás mezclando 2 Distribuidores PRO distintos'
+        : 'Conflicto de cobro: estás mezclando bodega de Distribuidor PRO con Stock Propio';
+    const message =
+      `Una recepción solo puede generar cargo a un único Distribuidor PRO. ` +
+      `Aquí hay partidas de distintos responsables (${breakdown}). ` +
+      `Si la confirmas junta, el 100% del cargo se aplicaría a un solo PRO. ` +
+      `Sepárala en 2 recepciones independientes (una por cada destino/PRO).`;
+    return {
+      hasConflict: true,
+      severity: 'block',
+      title,
+      message,
+      owners,
+    };
+  }
+
+  // Single billing owner across all items: check header distributor mismatch
+  if (owners.length === 1) {
+    const only = owners[0];
+    const headerDist = (distributors || []).find((d) => d.id === headerDistributorId) || null;
+    if (only.isPro && headerDistributorId !== only.key) {
+      return {
+        hasConflict: true,
+        severity: 'warn',
+        title: 'Verifica el Distribuidor PRO del encabezado',
+        message:
+          `Las partidas van a ${only.warehouses.join('/')} (PRO: ${only.label}), ` +
+          `pero en el encabezado está seleccionado ${headerDist ? headerDist.full_name : 'Ninguno (Stock Propio)'}. ` +
+          `Ajusta el Distribuidor PRO arriba antes de confirmar.`,
+        owners,
+      };
+    }
+    if (!only.isPro && headerDistributorId) {
+      return {
+        hasConflict: true,
+        severity: 'warn',
+        title: 'Distribuidor PRO seleccionado para bodega de Stock Propio',
+        message:
+          `Las partidas van a ${only.warehouses.join('/')} (Stock Propio), ` +
+          `pero arriba está seleccionado ${headerDist?.full_name || 'un Distribuidor PRO'}. ` +
+          `Verifica si realmente corresponde generar cargo PRO.`,
+        owners,
+      };
+    }
+  }
+
+  return {
+    hasConflict: false,
+    severity: null,
+    title: '',
+    message: '',
+    owners,
+  };
+}

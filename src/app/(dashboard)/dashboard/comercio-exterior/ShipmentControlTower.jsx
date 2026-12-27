@@ -26,6 +26,7 @@ import {
   computeControlTowerStats,
   getLocalTodayIso,
 } from '@/lib/comercio-exterior/customs-clearance.mjs';
+import { resolveDefaultDestinationCity } from '@/lib/comercio-exterior/dispatch-package.mjs';
 
 const fmtMxn = (val) =>
   `$${Number(val || 0).toLocaleString('es-MX', {
@@ -102,10 +103,22 @@ export default function ShipmentControlTower({
         }
         const rowKey = `${po.id}::${amb.shipmentId}`;
         const effItems = getEffectiveItemsForShipment(po.items || [], amb);
+        const linkedPoCities = [
+          po.destination_code ? resolveDefaultDestinationCity(po) : '',
+          ...(Array.isArray(amb.linkedPoIds)
+            ? amb.linkedPoIds
+                .map((lid) => orders.find((o) => String(o.id) === String(lid)))
+                .filter((lpo) => lpo?.destination_code)
+                .map((lpo) => resolveDefaultDestinationCity(lpo))
+            : []),
+        ].filter(Boolean);
+        const poDerivedDestination = Array.from(new Set(linkedPoCities)).join(' / ');
+        const savedDestinationCity = String(amb.clearanceByScope?.ALL?.destinationCity || '').trim();
         const baseClearance = createDefaultClearanceEntry({
           vesselVoyage: amb.vesselVoyage || '',
           productCategory: inferProductCategoryLabel(effItems.length ? effItems : po.items || []),
           ...(amb.clearanceByScope?.ALL || {}),
+          destinationCity: savedDestinationCity || poDerivedDestination,
         });
         const localDraft = draftEdits[rowKey] || {};
         const mergedAmb = { ...amb, ...(localDraft.ambPatch || {}) };
@@ -857,7 +870,7 @@ export default function ShipmentControlTower({
                       <td className="py-1.5 px-1.5">
                         <input
                           type="text"
-                          placeholder="SALTILLO"
+                          placeholder="Destino PO"
                           value={r.clearance.destinationCity || ''}
                           onChange={(e) =>
                             setDraftField(

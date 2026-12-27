@@ -10,6 +10,7 @@ import {
 import {
   resolveWarehouseIdFromCode,
   resolvePreReceptionDestination,
+  detectMultiProBillingConflict,
 } from '@/lib/comercio-exterior/warehouse-resolver.mjs';
 import {
   extractShipmentsFromPO,
@@ -1005,6 +1006,18 @@ export function useReceptionForm() {
       : 0;
   }, [form.distributor_id, items]);
 
+  const multiProConflict = useMemo(
+    () =>
+      detectMultiProBillingConflict({
+        items,
+        defaultWarehouseId: form.warehouse_id,
+        headerDistributorId: form.distributor_id,
+        warehouses,
+        distributors,
+      }),
+    [items, form.warehouse_id, form.distributor_id, warehouses, distributors]
+  );
+
   // Documents
   const handleUploadDoc = async (file, docType = 'other') => {
     if (!file) return;
@@ -1359,6 +1372,10 @@ export function useReceptionForm() {
       alert('Todos los productos deben tener precio PRO asignado');
       return;
     }
+    if (multiProConflict?.hasConflict && multiProConflict.severity === 'block') {
+      alert(`⛔ ${multiProConflict.title}\n\n${multiProConflict.message}`);
+      return;
+    }
 
     // Warehouse breakdown for the confirmation dialog
     const whSummaryMap = {};
@@ -1468,6 +1485,7 @@ export function useReceptionForm() {
     totalLandedCost,
     totalQuantity,
     chargeAmount,
+    multiProConflict,
     getLandedPerUnit,
     inlandTariffGroups,
     freightServiceOrderAmount,

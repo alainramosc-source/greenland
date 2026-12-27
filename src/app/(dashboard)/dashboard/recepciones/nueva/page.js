@@ -50,6 +50,7 @@ export default function NuevaRecepcionPage() {
     totalLandedCost,
     totalQuantity,
     chargeAmount,
+    multiProConflict,
     getLandedPerUnit,
     inlandTariffGroups,
     freightServiceOrderAmount,
@@ -150,6 +151,28 @@ export default function NuevaRecepcionPage() {
         isCompleted={isCompleted}
         isAuthorized={isAuthorized}
       />
+
+      {/* Multi-PRO / Mixed Billing Owner Safeguard Banner */}
+      {!isCompleted && multiProConflict?.hasConflict && (
+        <div
+          className={`mb-6 p-4 rounded-2xl border text-xs font-medium flex items-start gap-3 shadow-sm ${
+            multiProConflict.severity === 'block'
+              ? 'bg-red-50 border-red-300 text-red-900'
+              : 'bg-amber-50 border-amber-300 text-amber-900'
+          }`}
+        >
+          <AlertTriangle
+            size={20}
+            className={`shrink-0 mt-0.5 ${
+              multiProConflict.severity === 'block' ? 'text-red-600' : 'text-amber-600'
+            }`}
+          />
+          <div className="space-y-1">
+            <p className="font-black text-sm m-0">{multiProConflict.title}</p>
+            <p className="m-0 leading-relaxed">{multiProConflict.message}</p>
+          </div>
+        </div>
+      )}
 
       {/* 2. Received Items & Warehouse Destination Table */}
       <ReceptionItemsTable
