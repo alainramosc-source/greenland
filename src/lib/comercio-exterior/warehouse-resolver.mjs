@@ -77,12 +77,23 @@ export function resolvePreReceptionDestination({
 } = {}) {
   let warehouseId = null;
 
-  // 1. Check shipment-level destinationCity overrides (only if unambiguous / resolvable)
+  // 1. Check shipment-level destinationCity overrides (from Torre de Control: clearanceByScope.ALL.destinationCity)
   if (Array.isArray(shipments) && shipments.length > 0) {
+    const extractShipmentCity = (s) => {
+      if (!s || typeof s !== 'object') return '';
+      if (s.clearanceByScope?.ALL?.destinationCity) return s.clearanceByScope.ALL.destinationCity;
+      if (s.clearanceByScope && typeof s.clearanceByScope === 'object') {
+        for (const entry of Object.values(s.clearanceByScope)) {
+          if (entry?.destinationCity) return entry.destinationCity;
+        }
+      }
+      return s.clearance?.destinationCity || s.destinationCity || '';
+    };
+
     const resolvedFromShipments = Array.from(
       new Set(
         shipments
-          .map((s) => s?.clearance?.destinationCity || s?.destinationCity || '')
+          .map(extractShipmentCity)
           .filter(Boolean)
           .map((city) => resolveWarehouseIdFromCode(city, warehouses))
           .filter(Boolean)

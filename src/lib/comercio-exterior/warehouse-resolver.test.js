@@ -40,6 +40,18 @@ describe('warehouse-resolver', () => {
     expect(resolveDistributorForWarehouse('wh-ech', DISTRIBUTORS)).toBeNull();
   });
 
+  test('prefers Torre de Control clearanceByScope.ALL.destinationCity over PO destination_code', () => {
+    const res = resolvePreReceptionDestination({
+      po: { destination_code: 'SLW' },
+      shipments: [{ clearanceByScope: { ALL: { destinationCity: 'TLALNEPANTLA' } } }],
+      warehouses: WAREHOUSES,
+      distributors: DISTRIBUTORS,
+    });
+    expect(res.matched).toBe(true);
+    expect(res.warehouseId).toBe('wh-tl');
+    expect(res.distributorId).toBe('pro-tl');
+  });
+
   test('prefers shipment clearance.destinationCity over PO destination_code when specified', () => {
     const res = resolvePreReceptionDestination({
       po: { destination_code: 'SLW' },
