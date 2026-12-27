@@ -114,11 +114,19 @@ export default function ShipmentControlTower({
         ].filter(Boolean);
         const poDerivedDestination = Array.from(new Set(linkedPoCities)).join(' / ');
         const savedDestinationCity = String(amb.clearanceByScope?.ALL?.destinationCity || '').trim();
+        // Ignore stale 'SALTILLO' that older versions of createDefaultClearanceEntry stamped on every PO
+        const effectiveDestinationCity =
+          poDerivedDestination &&
+          (!savedDestinationCity ||
+            (savedDestinationCity.toUpperCase() === 'SALTILLO' &&
+              poDerivedDestination.toUpperCase() !== 'SALTILLO'))
+            ? poDerivedDestination
+            : savedDestinationCity || poDerivedDestination;
         const baseClearance = createDefaultClearanceEntry({
           vesselVoyage: amb.vesselVoyage || '',
           productCategory: inferProductCategoryLabel(effItems.length ? effItems : po.items || []),
           ...(amb.clearanceByScope?.ALL || {}),
-          destinationCity: savedDestinationCity || poDerivedDestination,
+          destinationCity: effectiveDestinationCity,
         });
         const localDraft = draftEdits[rowKey] || {};
         const mergedAmb = { ...amb, ...(localDraft.ambPatch || {}) };

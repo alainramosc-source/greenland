@@ -251,7 +251,7 @@ export function createDefaultClearanceEntry(overrides = {}) {
     pedimentoPaid: false,
     pedimentoPaidAt: '',
     modulationResult: 'pending', // 'pending' | 'verde' | 'rojo'
-    destinationCity: 'SALTILLO',
+    destinationCity: '',
     productCategory: '',
     comments: '', // Ej. "Se tuvo que hacer previo", "Retraso por saturación en patio"
     notes: '',
