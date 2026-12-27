@@ -66,8 +66,8 @@ export function resolveDistributorForWarehouse(warehouseId, distributorsList = [
 /**
  * Resolves the real destination warehouse & PRO distributor for a draft pre-reception.
  * Priority:
- *   1. Shipment-level clearance.destinationCity (when explicitly filled in Comercio Exterior)
- *   2. PO-level destination_code (SLW, TL, ALT, MRO, QRO, ECH, etc.)
+ *   1. PO-level destination_code (SLW, TL, ALT, MRO, QRO, ECH, etc.) — single source of truth
+ *   2. Shipment-level clearance destinationCity (fallback only when PO has no destination_code)
  */
 export function resolvePreReceptionDestination({
   po = null,
@@ -77,8 +77,13 @@ export function resolvePreReceptionDestination({
 } = {}) {
   let warehouseId = null;
 
-  // 1. Check shipment-level destinationCity overrides (from Torre de Control: clearanceByScope.ALL.destinationCity)
-  if (Array.isArray(shipments) && shipments.length > 0) {
+  // 1. PO destination_code ALWAYS takes priority
+  if (po?.destination_code) {
+    warehouseId = resolveWarehouseIdFromCode(po.destination_code, warehouses);
+  }
+
+  // 2. Fallback to shipment-level destinationCity only if PO has no destination_code
+  if (!warehouseId && Array.isArray(shipments) && shipments.length > 0) {
     const extractShipmentCity = (s) => {
       if (!s || typeof s !== 'object') return '';
       if (s.clearanceByScope?.ALL?.destinationCity) return s.clearanceByScope.ALL.destinationCity;
@@ -102,11 +107,6 @@ export function resolvePreReceptionDestination({
     if (resolvedFromShipments.length === 1) {
       warehouseId = resolvedFromShipments[0];
     }
-  }
-
-  // 2. Fallback to PO destination_code
-  if (!warehouseId && po?.destination_code) {
-    warehouseId = resolveWarehouseIdFromCode(po.destination_code, warehouses);
   }
 
   if (!warehouseId) {

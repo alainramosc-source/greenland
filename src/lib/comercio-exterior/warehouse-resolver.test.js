@@ -41,9 +41,21 @@ describe('warehouse-resolver', () => {
     expect(resolveDistributorForWarehouse('wh-ech', DISTRIBUTORS)).toBeNull();
   });
 
-  test('prefers Torre de Control clearanceByScope.ALL.destinationCity over PO destination_code', () => {
+  test('PO destination_code always takes priority over stale Torre de Control destinationCity', () => {
     const res = resolvePreReceptionDestination({
-      po: { destination_code: 'SLW' },
+      po: { destination_code: 'QRO' },
+      shipments: [{ clearanceByScope: { ALL: { destinationCity: 'SALTILLO' } } }],
+      warehouses: WAREHOUSES,
+      distributors: DISTRIBUTORS,
+    });
+    expect(res.matched).toBe(true);
+    expect(res.warehouseId).toBe('wh-qro');
+    expect(res.distributorId).toBe('pro-qro');
+  });
+
+  test('falls back to shipment destinationCity only when PO destination_code is empty', () => {
+    const res = resolvePreReceptionDestination({
+      po: { destination_code: '' },
       shipments: [{ clearanceByScope: { ALL: { destinationCity: 'TLALNEPANTLA' } } }],
       warehouses: WAREHOUSES,
       distributors: DISTRIBUTORS,
@@ -51,18 +63,6 @@ describe('warehouse-resolver', () => {
     expect(res.matched).toBe(true);
     expect(res.warehouseId).toBe('wh-tl');
     expect(res.distributorId).toBe('pro-tl');
-  });
-
-  test('prefers shipment clearance.destinationCity over PO destination_code when specified', () => {
-    const res = resolvePreReceptionDestination({
-      po: { destination_code: 'SLW' },
-      shipments: [{ clearance: { destinationCity: 'Altamira' } }],
-      warehouses: WAREHOUSES,
-      distributors: DISTRIBUTORS,
-    });
-    expect(res.matched).toBe(true);
-    expect(res.warehouseId).toBe('wh-alt');
-    expect(res.distributorId).toBe('pro-alt');
   });
 
   test('uses PO destination_code when shipment destinationCity is blank', () => {
