@@ -2746,7 +2746,7 @@ export default function ImportCostingForm({
               <span className="text-[9px] font-sans font-bold uppercase text-amber-700 block leading-none">
                 Fondeo Banco
               </span>
-              <span className="font-black">{fmtMxn(model.totalBankFundingMxn)}</span>
+              <span className="font-black">{fmtMxn(model.totalCashOutlayMxn)}</span>
             </button>
             <button
               type="button"
