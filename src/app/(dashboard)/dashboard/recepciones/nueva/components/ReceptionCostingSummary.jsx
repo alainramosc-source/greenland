@@ -12,6 +12,7 @@ export default function ReceptionCostingSummary({
   totalAdditionalCosts,
   totalLandedCost,
   freightServiceOrderAmount = 0,
+  freightLegsCount = 1,
   estimatedServicesVatMxn = 0,
   chargeAmount,
   tcGoods,
@@ -76,7 +77,9 @@ export default function ReceptionCostingSummary({
           </span>
           {!form.freight_external && freightServiceOrderAmount > 0 && (
             <span className="text-emerald-800 font-bold">
-              Orden GLO (Proveedores):{' '}
+              {freightLegsCount > 1
+                ? `Órdenes GLO (${freightLegsCount} viajes · Proveedores):`
+                : 'Orden GLO (Proveedores):'}{' '}
               <span className="font-mono">
                 ${freightServiceOrderAmount.toLocaleString('es-MX', { minimumFractionDigits: 2 })} MXN
               </span>

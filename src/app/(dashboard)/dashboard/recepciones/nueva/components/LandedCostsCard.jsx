@@ -1,7 +1,8 @@
 'use client';
-import { DollarSign, Truck, ShieldCheck } from 'lucide-react';
+import { DollarSign, Truck, ShieldCheck, Plus, Trash2, Layers } from 'lucide-react';
 import { stripVatToSubtotal } from '@/lib/comercio-exterior/inland-freight.mjs';
 import { countContainersFromLabel } from '@/lib/comercio-exterior/freight-analytics.mjs';
+import { computeFreightLegPayable } from '@/lib/comercio-exterior/freight-legs.mjs';
 
 const fmt = (n) =>
   Number(n || 0).toLocaleString('es-MX', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
@@ -12,10 +13,18 @@ export default function LandedCostsCard({
   totalAdditionalCosts,
   inlandTariffGroups = [],
   freightServiceOrderAmount = 0,
+  freightLegs = [],
+  isMultiFreight = false,
+  enableMultiFreightLegs,
+  disableMultiFreightLegs,
+  addFreightLeg,
+  updateFreightLeg,
+  removeFreightLeg,
   isCompleted,
   isAuthorized,
 }) {
   const isDisabled = isCompleted && !isAuthorized;
+  const multiLegActive = !form.freight_external && isMultiFreight && freightLegs.length >= 2;
 
   const fields = [
     {
@@ -43,10 +52,13 @@ export default function LandedCostsCard({
       key: 'freight_national',
       label: 'Flete Nacional (MXN)',
       isSinIva: true,
-      canStripVat: true,
+      canStripVat: !multiLegActive,
+      isAutoSum: multiLegActive,
       hint: form.freight_external
         ? `Transportista externo${form.freight_external_carrier ? ` (${form.freight_external_carrier})` : ''}: no se crea orden de flete`
-        : 'Subtotal SIN IVA para inventario (la orden de GLO se ajusta abajo)',
+        : multiLegActive
+          ? `Suma automática SIN IVA de los ${freightLegs.length} viajes GLO configurados abajo`
+          : 'Subtotal SIN IVA para inventario (la orden de GLO se ajusta abajo)',
     },
     {
       key: 'import_taxes',
@@ -100,6 +112,27 @@ export default function LandedCostsCard({
     }
   };
 
+  const handleSelectCarrierRouteForLeg = (legId, routeCompoundId) => {
+    if (!routeCompoundId || !updateFreightLeg) return;
+    for (const grp of inlandTariffGroups) {
+      const found = grp.routes.find((r) => r.id === routeCompoundId);
+      if (found) {
+        updateFreightLeg(legId, {
+          amountSinIva: String(found.amountSinIva),
+          taxMode: found.retentionRate > 0 ? 'net_with_ret' : 'with_iva',
+        });
+        return;
+      }
+    }
+  };
+
+  const handleStripVatForLeg = (leg) => {
+    if (!updateFreightLeg) return;
+    const cur = Number(leg.amountSinIva) || 0;
+    if (cur <= 0) return;
+    updateFreightLeg(leg.id, { amountSinIva: String(stripVatToSubtotal(cur, 0.16)) });
+  };
+
   const freightSinIvaNum = Number(form.freight_national) || 0;
   const totalMaritimeUsd =
     (Number(form.freight_maritime) || 0) +
@@ -130,8 +163,8 @@ export default function LandedCostsCard({
         </span>
       </div>
 
-      {/* Quick GLO / Carrier Route Selector (when routes are configured in /dashboard/proveedores) */}
-      {inlandTariffGroups.length > 0 && !isDisabled && !form.freight_external && (
+      {/* Quick GLO / Carrier Route Selector (when routes are configured in /dashboard/proveedores and single-leg) */}
+      {inlandTariffGroups.length > 0 && !isDisabled && !form.freight_external && !multiLegActive && (
         <div className="mb-4 p-3 rounded-2xl bg-emerald-50/60 border border-emerald-200/80 flex flex-wrap items-center justify-between gap-2 text-xs">
           <span className="font-bold text-emerald-900 flex items-center gap-1.5">
             <Truck size={14} className="text-[#6a9a04]" />
@@ -161,8 +194,9 @@ export default function LandedCostsCard({
       )}
 
       <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-4">
-        {fields.map(({ key, label, isUsd, isSinIva, canStripVat, hint }) => {
+        {fields.map(({ key, label, isUsd, isSinIva, canStripVat, isAutoSum, hint }) => {
           const valNum = Number(form[key]) || 0;
+          const fieldDisabled = isDisabled || !!isAutoSum;
           return (
             <div key={key}>
               <div className="flex items-center justify-between mb-1 gap-1">
@@ -172,10 +206,16 @@ export default function LandedCostsCard({
                     USD
                   </span>
                 )}
-                {isSinIva && (
-                  <span className="text-[10px] font-black text-emerald-700 bg-emerald-50 border border-emerald-200 px-1.5 py-0.5 rounded uppercase">
-                    SIN IVA
+                {isAutoSum ? (
+                  <span className="text-[10px] font-black text-indigo-700 bg-indigo-50 border border-indigo-200 px-1.5 py-0.5 rounded uppercase">
+                    {freightLegs.length} VIAJES
                   </span>
+                ) : (
+                  isSinIva && (
+                    <span className="text-[10px] font-black text-emerald-700 bg-emerald-50 border border-emerald-200 px-1.5 py-0.5 rounded uppercase">
+                      SIN IVA
+                    </span>
+                  )
                 )}
               </div>
               <div className="flex items-center gap-1.5">
@@ -188,9 +228,12 @@ export default function LandedCostsCard({
                     value={form[key] || ''}
                     onChange={(e) => setForm((f) => ({ ...f, [key]: e.target.value }))}
                     onFocus={(e) => e.target.select()}
-                    disabled={isDisabled}
+                    disabled={fieldDisabled}
+                    readOnly={!!isAutoSum}
                     placeholder="0.00"
-                    className="w-full pl-7 pr-3 py-3 bg-white border border-slate-200 rounded-xl text-sm text-slate-800 outline-none focus:ring-2 focus:ring-[#6a9a04]/20 shadow-sm text-right font-bold disabled:opacity-60"
+                    className={`w-full pl-7 pr-3 py-3 border rounded-xl text-sm text-slate-800 outline-none focus:ring-2 focus:ring-[#6a9a04]/20 shadow-sm text-right font-bold disabled:opacity-60 ${
+                      isAutoSum ? 'bg-indigo-50/60 border-indigo-200 text-indigo-900' : 'bg-white border-slate-200'
+                    }`}
                   />
                 </div>
                 {canStripVat && !isDisabled && valNum > 0 && (
@@ -243,35 +286,270 @@ export default function LandedCostsCard({
         </div>
       )}
 
-      {/* GLO Service Order Payable Amount vs SIN IVA Inventory Cost */}
-      {!form.freight_external && freightSinIvaNum > 0 && (
-        <div className="mt-4 p-4 rounded-2xl bg-slate-50 border border-slate-200 flex flex-wrap items-center justify-between gap-3 text-xs">
-          <div className="space-y-0.5">
-            <div className="font-bold text-slate-800 flex items-center gap-1.5">
-              <Truck size={14} className="text-[#6a9a04]" />
-              <span>Orden de Servicio para Transportista (GLO en Proveedores)</span>
+      {/* GLO Service Order Payable Amount vs SIN IVA Inventory Cost (Single or Multi-Leg) */}
+      {!form.freight_external && multiLegActive ? (
+        <div className="mt-4 p-4 rounded-2xl bg-indigo-50/50 border border-indigo-200 space-y-3 text-xs">
+          <div className="flex flex-wrap items-start justify-between gap-2 pb-2 border-b border-indigo-200/70">
+            <div className="space-y-0.5">
+              <div className="font-black text-indigo-950 flex items-center gap-1.5 text-sm">
+                <Layers size={15} className="text-indigo-600" />
+                <span>Órdenes de Servicio GLO por Viaje ({freightLegs.length} viajes independientes)</span>
+              </div>
+              <p className="text-[11px] text-slate-600 m-0">
+                Tu inventario (<code>avg_cost</code>) toma la suma SIN IVA (<strong>${fmt(freightSinIvaNum)}</strong>). Al confirmar se generará <strong>1 orden independiente por cada viaje</strong> para que GLO cargue su CFDI y Carta Porte por separado.
+              </p>
             </div>
-            <p className="text-[11px] text-slate-500 m-0">
-              Tu inventario (<code>avg_cost</code>) toma limpio <strong>${fmt(freightSinIvaNum)} SIN IVA</strong>. Elige con qué total se genera la orden de flete para que cuadre con la factura de GLO:
-            </p>
+            {!isDisabled && disableMultiFreightLegs && (
+              <button
+                type="button"
+                onClick={disableMultiFreightLegs}
+                className="px-3 py-1.5 rounded-xl bg-white hover:bg-slate-100 text-slate-700 border border-slate-300 text-[11px] font-bold cursor-pointer transition-colors shrink-0"
+              >
+                Volver a 1 solo flete
+              </button>
+            )}
           </div>
-          <div className="flex flex-wrap items-center gap-2">
-            <select
-              aria-label="Cálculo de orden de servicio de flete"
-              value={form.freight_order_tax_mode || 'with_iva'}
-              onChange={(e) => setForm((f) => ({ ...f, freight_order_tax_mode: e.target.value }))}
-              disabled={isDisabled}
-              className="px-3 py-2 rounded-xl border border-slate-300 bg-white text-xs font-bold text-slate-800 outline-none focus:ring-2 focus:ring-[#6a9a04]/30 disabled:opacity-60"
-            >
-              <option value="with_iva">Total factura (+16% IVA — Servicio Logístico GLO)</option>
-              <option value="net_with_ret">Autotransporte c/Ret. (+16% IVA − 4% Ret.)</option>
-              <option value="sin_iva">Mismo monto SIN IVA</option>
-            </select>
-            <div className="px-3 py-2 rounded-xl bg-emerald-50 border border-emerald-200 font-mono font-black text-emerald-900 text-xs">
-              Orden GLO: ${fmt(freightServiceOrderAmount)}
+
+          <div className="space-y-2.5">
+            {freightLegs.map((leg, idx) => {
+              const legSinIva = Number(leg.amountSinIva) || 0;
+              const legPayable = computeFreightLegPayable(leg.amountSinIva, leg.taxMode);
+              return (
+                <div
+                  key={leg.id}
+                  className="p-3 rounded-xl bg-white border border-indigo-200/80 shadow-xs space-y-2.5"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <span className="inline-flex items-center px-2 py-0.5 rounded-md bg-indigo-100 text-indigo-800 font-black text-[11px]">
+                        Viaje {idx + 1}
+                      </span>
+                      {leg.serviceOrderId && (
+                        <span className="text-[10px] font-bold text-emerald-700 bg-emerald-50 border border-emerald-200 px-1.5 py-0.5 rounded">
+                          Orden GLO vinculada
+                        </span>
+                      )}
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <span className="px-2.5 py-1 rounded-lg bg-emerald-50 border border-emerald-200 font-mono font-black text-emerald-900 text-[11px]">
+                        Orden GLO Viaje {idx + 1}: ${fmt(legPayable)}
+                      </span>
+                      {!isDisabled && removeFreightLeg && (
+                        <button
+                          type="button"
+                          onClick={() => removeFreightLeg(leg.id)}
+                          aria-label={`Eliminar viaje ${idx + 1}`}
+                          title="Eliminar este viaje"
+                          className="p-1.5 rounded-lg text-slate-400 hover:text-red-600 hover:bg-red-50 transition-colors cursor-pointer bg-transparent border-none"
+                        >
+                          <Trash2 size={14} />
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                    <div>
+                      <label className="block text-[10px] font-bold text-slate-500 uppercase mb-1">
+                        Etiqueta / Modalidad
+                      </label>
+                      <input
+                        type="text"
+                        aria-label={`Etiqueta viaje ${idx + 1}`}
+                        value={leg.label || ''}
+                        onChange={(e) => updateFreightLeg?.(leg.id, { label: e.target.value })}
+                        disabled={isDisabled}
+                        placeholder="Ej: Full (-00) o Sencillo (-01)"
+                        className="w-full px-3 py-2 bg-slate-50/70 border border-slate-200 rounded-lg text-xs font-bold text-slate-800 outline-none focus:bg-white focus:ring-2 focus:ring-indigo-300/40 disabled:opacity-60"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[10px] font-bold text-slate-500 uppercase mb-1">
+                        Contenedor(es) del viaje
+                      </label>
+                      <input
+                        type="text"
+                        aria-label={`Contenedores viaje ${idx + 1}`}
+                        value={leg.containers || ''}
+                        onChange={(e) => updateFreightLeg?.(leg.id, { containers: e.target.value })}
+                        disabled={isDisabled}
+                        placeholder="Ej: PCIU9184336 / BSIU8139387"
+                        className="w-full px-3 py-2 bg-slate-50/70 border border-slate-200 rounded-lg text-xs font-mono font-semibold text-slate-800 outline-none focus:bg-white focus:ring-2 focus:ring-indigo-300/40 disabled:opacity-60"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[10px] font-bold text-slate-500 uppercase mb-1">
+                        Ref. Aduanal (opcional)
+                      </label>
+                      <input
+                        type="text"
+                        aria-label={`Ref aduanal viaje ${idx + 1}`}
+                        value={leg.customsRef || ''}
+                        onChange={(e) => updateFreightLeg?.(leg.id, { customsRef: e.target.value })}
+                        disabled={isDisabled}
+                        placeholder="Ej: LZ26-1675-00"
+                        className="w-full px-3 py-2 bg-slate-50/70 border border-slate-200 rounded-lg text-xs font-mono font-semibold text-slate-800 outline-none focus:bg-white focus:ring-2 focus:ring-indigo-300/40 disabled:opacity-60"
+                      />
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-12 gap-2 items-end">
+                    <div className={inlandTariffGroups.length > 0 && !isDisabled ? 'sm:col-span-4' : 'sm:col-span-6'}>
+                      <label className="block text-[10px] font-bold text-slate-500 uppercase mb-1">
+                        Subtotal SIN IVA (MXN) *
+                      </label>
+                      <div className="flex items-center gap-1.5">
+                        <div className="relative flex-1">
+                          <span className="absolute left-2.5 top-1/2 -translate-y-1/2 text-slate-400 text-xs font-bold">$</span>
+                          <input
+                            type="number"
+                            min="0"
+                            step="0.01"
+                            aria-label={`Monto SIN IVA viaje ${idx + 1}`}
+                            value={leg.amountSinIva ?? ''}
+                            onChange={(e) => updateFreightLeg?.(leg.id, { amountSinIva: e.target.value })}
+                            onFocus={(e) => e.target.select()}
+                            disabled={isDisabled}
+                            placeholder="0.00"
+                            className="w-full pl-6 pr-2.5 py-2 bg-white border border-slate-300 rounded-lg text-xs text-right font-mono font-black text-slate-900 outline-none focus:ring-2 focus:ring-[#6a9a04]/30 disabled:opacity-60"
+                          />
+                        </div>
+                        {!isDisabled && legSinIva > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => handleStripVatForLeg(leg)}
+                            title="Quitar 16% IVA (÷ 1.16) para dejar subtotal SIN IVA"
+                            className="px-2 py-2 rounded-lg bg-slate-100 hover:bg-amber-100 text-slate-700 hover:text-amber-900 border border-slate-200 text-[11px] font-extrabold cursor-pointer transition-colors shrink-0"
+                          >
+                            ÷1.16
+                          </button>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className={inlandTariffGroups.length > 0 && !isDisabled ? 'sm:col-span-4' : 'sm:col-span-6'}>
+                      <label className="block text-[10px] font-bold text-slate-500 uppercase mb-1">
+                        Total orden GLO
+                      </label>
+                      <select
+                        aria-label={`Modo fiscal viaje ${idx + 1}`}
+                        value={leg.taxMode || 'with_iva'}
+                        onChange={(e) => updateFreightLeg?.(leg.id, { taxMode: e.target.value })}
+                        disabled={isDisabled}
+                        className="w-full px-2.5 py-2 rounded-lg border border-slate-300 bg-white text-xs font-bold text-slate-800 outline-none focus:ring-2 focus:ring-[#6a9a04]/30 disabled:opacity-60"
+                      >
+                        <option value="with_iva">+16% IVA (Servicio Logístico GLO)</option>
+                        <option value="net_with_ret">Autotransporte (+16% − 4% Ret.)</option>
+                        <option value="sin_iva">Mismo monto SIN IVA</option>
+                      </select>
+                    </div>
+
+                    {inlandTariffGroups.length > 0 && !isDisabled && (
+                      <div className="sm:col-span-4">
+                        <label className="block text-[10px] font-bold text-slate-500 uppercase mb-1">
+                          Tarifa rápida GLO
+                        </label>
+                        <select
+                          aria-label={`Tarifa GLO viaje ${idx + 1}`}
+                          defaultValue=""
+                          onChange={(e) => {
+                            handleSelectCarrierRouteForLeg(leg.id, e.target.value);
+                            e.target.value = '';
+                          }}
+                          className="w-full px-2.5 py-2 rounded-lg border border-emerald-300 bg-emerald-50/40 text-xs font-bold text-slate-800 outline-none focus:ring-2 focus:ring-[#6a9a04]/30"
+                        >
+                          <option value="">— Elegir ruta SIN IVA —</option>
+                          {inlandTariffGroups.map((group) => (
+                            <optgroup key={group.supplierId} label={group.carrier}>
+                              {group.routes.map((r) => (
+                                <option key={r.id} value={r.id}>
+                                  {r.originShort} → {r.destination} ({r.mode}) · ${r.amountSinIva.toLocaleString('es-MX')}
+                                </option>
+                              ))}
+                            </optgroup>
+                          ))}
+                        </select>
+                      </div>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+
+          <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-indigo-200/70">
+            {!isDisabled && addFreightLeg ? (
+              <button
+                type="button"
+                onClick={addFreightLeg}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-white hover:bg-indigo-100/60 text-indigo-800 border border-indigo-300 text-xs font-bold cursor-pointer transition-colors"
+              >
+                <Plus size={14} />
+                Agregar otro viaje
+              </button>
+            ) : (
+              <span />
+            )}
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="px-2.5 py-1.5 rounded-xl bg-white border border-indigo-200 font-mono font-bold text-indigo-950 text-[11px]">
+                Suma Inventario SIN IVA: ${fmt(freightSinIvaNum)}
+              </span>
+              <span className="px-3 py-1.5 rounded-xl bg-emerald-600 text-white font-mono font-black text-xs shadow-xs">
+                Total Órdenes GLO ({freightLegs.length}): ${fmt(freightServiceOrderAmount)}
+              </span>
             </div>
           </div>
         </div>
+      ) : (
+        !form.freight_external && (freightSinIvaNum > 0 || (!isDisabled && !!enableMultiFreightLegs)) && (
+          <div className="mt-4 p-4 rounded-2xl bg-slate-50 border border-slate-200 flex flex-wrap items-center justify-between gap-3 text-xs">
+            <div className="space-y-0.5">
+              <div className="font-bold text-slate-800 flex items-center gap-1.5">
+                <Truck size={14} className="text-[#6a9a04]" />
+                <span>Orden de Servicio para Transportista (GLO en Proveedores)</span>
+              </div>
+              {freightSinIvaNum > 0 ? (
+                <p className="text-[11px] text-slate-500 m-0">
+                  Tu inventario (<code>avg_cost</code>) toma limpio <strong>${fmt(freightSinIvaNum)} SIN IVA</strong>. Elige con qué total se genera la orden de flete para que cuadre con la factura de GLO:
+                </p>
+              ) : (
+                <p className="text-[11px] text-slate-500 m-0">
+                  ¿Esta operación llegó en 2 o más viajes con facturas separadas de GLO (ej. Full -00 + Sencillo -01)? Divídela aquí para generar 1 orden por viaje sin duplicar la recepción.
+                </p>
+              )}
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              {freightSinIvaNum > 0 && (
+                <>
+                  <select
+                    aria-label="Cálculo de orden de servicio de flete"
+                    value={form.freight_order_tax_mode || 'with_iva'}
+                    onChange={(e) => setForm((f) => ({ ...f, freight_order_tax_mode: e.target.value }))}
+                    disabled={isDisabled}
+                    className="px-3 py-2 rounded-xl border border-slate-300 bg-white text-xs font-bold text-slate-800 outline-none focus:ring-2 focus:ring-[#6a9a04]/30 disabled:opacity-60"
+                  >
+                    <option value="with_iva">Total factura (+16% IVA — Servicio Logístico GLO)</option>
+                    <option value="net_with_ret">Autotransporte c/Ret. (+16% IVA − 4% Ret.)</option>
+                    <option value="sin_iva">Mismo monto SIN IVA</option>
+                  </select>
+                  <div className="px-3 py-2 rounded-xl bg-emerald-50 border border-emerald-200 font-mono font-black text-emerald-900 text-xs">
+                    Orden GLO: ${fmt(freightServiceOrderAmount)}
+                  </div>
+                </>
+              )}
+              {!isDisabled && enableMultiFreightLegs && (
+                <button
+                  type="button"
+                  onClick={enableMultiFreightLegs}
+                  className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-indigo-50 hover:bg-indigo-100 text-indigo-800 border border-indigo-200 text-xs font-bold cursor-pointer transition-colors"
+                >
+                  <Layers size={13} />
+                  Dividir en varios viajes (Full + Sencillo)
+                </button>
+              )}
+            </div>
+          </div>
+        )
       )}
 
       {/* Flete con transportista externo / no frecuente */}

@@ -55,6 +55,14 @@ export default function NuevaRecepcionPage() {
     inlandTariffGroups,
     freightServiceOrderAmount,
     estimatedServicesVatMxn,
+    // Multi-leg national freight
+    freightLegs,
+    isMultiFreight,
+    enableMultiFreightLegs,
+    disableMultiFreightLegs,
+    addFreightLeg,
+    updateFreightLeg,
+    removeFreightLeg,
     // Methods
     handlePOChange,
     handleWarehouseChange,
@@ -212,6 +220,13 @@ export default function NuevaRecepcionPage() {
         totalAdditionalCosts={totalAdditionalCosts}
         inlandTariffGroups={inlandTariffGroups}
         freightServiceOrderAmount={freightServiceOrderAmount}
+        freightLegs={freightLegs}
+        isMultiFreight={isMultiFreight}
+        enableMultiFreightLegs={enableMultiFreightLegs}
+        disableMultiFreightLegs={disableMultiFreightLegs}
+        addFreightLeg={addFreightLeg}
+        updateFreightLeg={updateFreightLeg}
+        removeFreightLeg={removeFreightLeg}
         isCompleted={isCompleted}
         isAuthorized={isAuthorized}
       />
@@ -228,6 +243,7 @@ export default function NuevaRecepcionPage() {
         totalAdditionalCosts={totalAdditionalCosts}
         totalLandedCost={totalLandedCost}
         freightServiceOrderAmount={freightServiceOrderAmount}
+        freightLegsCount={isMultiFreight ? freightLegs.length : 1}
         estimatedServicesVatMxn={estimatedServicesVatMxn}
         chargeAmount={chargeAmount}
         tcGoods={tcGoods}

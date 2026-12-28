@@ -177,4 +177,112 @@ describe('Recepciones LandedCostsCard (NIF C-4 SIN IVA + GLO Order Separation)',
     expect(history.totals.weightedAvgFreightPerCtrUsd).toBe(5000);
     rerender(<div />);
   });
+
+  test('supports multi-leg GLO freight (Full + Sencillo) with per-leg tariff selection, ÷1.16, and combined SIN IVA sum', () => {
+    const gloNotes = embedInlandRoutesInNotes('', [
+      {
+        id: 'glo-tlal-full',
+        originPort: 'Lázaro Cárdenas (510)',
+        originShort: 'LZC',
+        destination: 'Tlalnepantla',
+        mode: 'FULL',
+        amountSinIva: 79000,
+        retentionRate: 0,
+        tariffYear: '2026',
+      },
+      {
+        id: 'glo-tlal-sencillo',
+        originPort: 'Lázaro Cárdenas (510)',
+        originShort: 'LZC',
+        destination: 'Tlalnepantla',
+        mode: 'SENCILLO',
+        amountSinIva: 56000,
+        retentionRate: 0,
+        tariffYear: '2026',
+      },
+    ]);
+    const { groups } = buildDynamicInlandTariffs([
+      {
+        id: 'sup-glo',
+        company_name: 'GLO Shipping & Services',
+        short_name: 'GLO',
+        service_types: ['flete'],
+        notes: gloNotes,
+        is_active: true,
+      },
+    ]);
+
+    const enableMultiFreightLegs = jest.fn();
+    const disableMultiFreightLegs = jest.fn();
+    const addFreightLeg = jest.fn();
+    const updateFreightLeg = jest.fn();
+    const removeFreightLeg = jest.fn();
+
+    const legs = [
+      {
+        id: 'leg_1',
+        label: 'Full (-00)',
+        containers: 'PCIU9184336 / BSIU8139387',
+        customsRef: 'LZ26-1675-00',
+        amountSinIva: '79000',
+        taxMode: 'with_iva',
+      },
+      {
+        id: 'leg_2',
+        label: 'Sencillo (-01)',
+        containers: 'PIDU4091629',
+        customsRef: 'LZ26-1675-01',
+        amountSinIva: '64960', // User typed total WITH 16% IVA -> ÷1.16 should convert to 56000
+        taxMode: 'with_iva',
+      },
+    ];
+
+    render(
+      <LandedCostsCard
+        form={{
+          freight_national: '143960',
+          freight_external: false,
+          freight_order_tax_mode: 'with_iva',
+        }}
+        setForm={jest.fn()}
+        totalAdditionalCosts={143960}
+        inlandTariffGroups={groups}
+        freightServiceOrderAmount={166993.6}
+        freightLegs={legs}
+        isMultiFreight={true}
+        enableMultiFreightLegs={enableMultiFreightLegs}
+        disableMultiFreightLegs={disableMultiFreightLegs}
+        addFreightLeg={addFreightLeg}
+        updateFreightLeg={updateFreightLeg}
+        removeFreightLeg={removeFreightLeg}
+        isCompleted={false}
+        isAuthorized={true}
+      />
+    );
+
+    expect(screen.getByText(/Órdenes de Servicio GLO por Viaje \(2 viajes independientes\)/i)).toBeInTheDocument();
+    expect(screen.getByText(/Orden GLO Viaje 1: \$91,640\.00/i)).toBeInTheDocument();
+    expect(screen.getByText(/Total Órdenes GLO \(2\): \$166,993\.60/i)).toBeInTheDocument();
+
+    // Clicking ÷1.16 on Viaje 2 converts 64960 -> 56000
+    const legStripBtns = screen.getAllByRole('button', { name: '÷1.16' });
+    expect(legStripBtns).toHaveLength(2);
+    fireEvent.click(legStripBtns[1]);
+    expect(updateFreightLeg).toHaveBeenCalledWith('leg_2', { amountSinIva: '56000' });
+
+    // Selecting a GLO tariff on Viaje 1 updates leg_1
+    const leg1TariffSelect = screen.getByLabelText('Tarifa GLO viaje 1');
+    fireEvent.change(leg1TariffSelect, { target: { value: 'sup-glo::glo-tlal-full' } });
+    expect(updateFreightLeg).toHaveBeenCalledWith('leg_1', {
+      amountSinIva: '79000',
+      taxMode: 'with_iva',
+    });
+
+    // Adding a 3rd trip and collapsing back work
+    fireEvent.click(screen.getByRole('button', { name: /Agregar otro viaje/i }));
+    expect(addFreightLeg).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(screen.getByRole('button', { name: /Volver a 1 solo flete/i }));
+    expect(disableMultiFreightLegs).toHaveBeenCalledTimes(1);
+  });
 });

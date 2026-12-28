@@ -8,6 +8,17 @@ import {
   computeInlandFiscalSummary,
 } from '@/lib/comercio-exterior/inland-freight.mjs';
 import {
+  computeFreightLegPayable,
+  sumFreightLegsSinIva,
+  sumFreightLegsPayable,
+  stripFreightLegsTag,
+  parseFreightLegsFromNotes,
+  embedFreightLegsInNotes,
+  createDefaultFreightLegs,
+  buildFreightLegServiceOrderPayload,
+  reconcileFreightLegsWithServiceOrders,
+} from '@/lib/comercio-exterior/freight-legs.mjs';
+import {
   resolveWarehouseIdFromCode,
   resolvePreReceptionDestination,
   detectMultiProBillingConflict,
@@ -45,12 +56,13 @@ export const getWarehouseFromCode = (code, warehousesList = []) =>
 // Etiquetas técnicas que versiones anteriores guardaban dentro de las notas.
 // Ya no se usan (la bodega vive en container_reception_items.warehouse_id).
 const stripTechnicalTags = (notes) =>
-  (notes || '')
-    .replace(/\[ITEM_WAREHOUSES:[^\]]*\]/g, '')
-    .replace(/\[BODEGAS:[^\]]*\]/g, '')
-    .replace(/\[Full - POs vinculadas:[^\]]*\]/g, '')
-    .replace(/\[FT_SHIPMENT:[^\]]*\]/g, '')
-    .trim();
+  stripFreightLegsTag(
+    (notes || '')
+      .replace(/\[ITEM_WAREHOUSES:[^\]]*\]/g, '')
+      .replace(/\[BODEGAS:[^\]]*\]/g, '')
+      .replace(/\[Full - POs vinculadas:[^\]]*\]/g, '')
+      .replace(/\[FT_SHIPMENT:[^\]]*\]/g, '')
+  ).trim();
 
 // Scopes PO items strictly to the SKUs & quantities shipped in a matched Operation Group (e.g. Op49 only, not Op50).
 // Falls back to the full poItems list when the shipment has no container SKU breakdown captured yet.
@@ -144,6 +156,8 @@ export function useReceptionForm() {
 
   // Multi-PO State: [{ id, po_number, supplier_id, supplier_name, destination_warehouse_id, is_final }]
   const [linkedPOs, setLinkedPOs] = useState([]);
+  // Multi-leg national freight (2+ GLO trips in one reception, e.g., Full -00 + Sencillo -01)
+  const [freightLegs, setFreightLegs] = useState([]);
   const [items, setItems] = useState([]); // [{ id, product_id, name, sku, quantity, warehouse_id, purchase_order_id, po_number, unit_origin_cost, unit_pro_price }]
   const [loadingPoItems, setLoadingPoItems] = useState(false);
   const [poLoadFeedback, setPoLoadFeedback] = useState(null);
@@ -310,10 +324,21 @@ export function useReceptionForm() {
           status: reception.status,
         });
 
-        const [{ data: existingItems }, { data: existingDocs }] = await Promise.all([
+        const [{ data: existingItems }, { data: existingDocs }, { data: existingServiceOrders }] = await Promise.all([
           supabase.from('container_reception_items').select('*, product:products(name, sku)').eq('reception_id', editId),
           supabase.from('reception_documents').select('*').eq('reception_id', editId).order('created_at'),
+          supabase
+            .from('service_orders')
+            .select('id, description, agreed_amount, created_at')
+            .eq('reception_id', editId)
+            .order('created_at', { ascending: true }),
         ]);
+
+        const parsedLegs = parseFreightLegsFromNotes(reception.notes);
+        const reconciledLegs = reconcileFreightLegsWithServiceOrders(parsedLegs, existingServiceOrders || []);
+        if (reconciledLegs.length >= 2) {
+          setFreightLegs(reconciledLegs);
+        }
 
         if ((existingItems || []).length > 0) {
           // NEVER overwrite or touch already-captured items!
@@ -972,16 +997,93 @@ export function useReceptionForm() {
     [serviceSuppliers]
   );
 
+  const isMultiFreight = !form.freight_external && freightLegs.length >= 2;
+
+  const syncFreightTotalFromLegs = (nextLegs) => {
+    const sumSinIva = sumFreightLegsSinIva(nextLegs);
+    setForm(f => ({ ...f, freight_national: sumSinIva > 0 ? String(sumSinIva) : '' }));
+  };
+
+  const enableMultiFreightLegs = () => {
+    const defaults = createDefaultFreightLegs({
+      currentFreightNational: form.freight_national,
+      currentTaxMode: form.freight_order_tax_mode,
+      containerLabel: form.container_label,
+      customsBrokerRef: form.customs_broker_ref,
+    });
+    setFreightLegs(defaults);
+    syncFreightTotalFromLegs(defaults);
+  };
+
+  const disableMultiFreightLegs = () => {
+    const sumSinIva = sumFreightLegsSinIva(freightLegs);
+    const firstTaxMode = freightLegs[0]?.taxMode || form.freight_order_tax_mode || 'with_iva';
+    setFreightLegs([]);
+    setForm(f => ({
+      ...f,
+      freight_national: sumSinIva > 0 ? String(sumSinIva) : f.freight_national,
+      freight_order_tax_mode: firstTaxMode,
+    }));
+  };
+
+  const addFreightLeg = () => {
+    setFreightLegs(prev => {
+      const nextNum = prev.length + 1;
+      const next = [
+        ...prev,
+        {
+          id: `leg_${Date.now()}_${nextNum}`,
+          serviceOrderId: null,
+          label: `Viaje ${nextNum}`,
+          containers: '',
+          customsRef: '',
+          amountSinIva: '',
+          taxMode: form.freight_order_tax_mode || 'with_iva',
+        },
+      ];
+      syncFreightTotalFromLegs(next);
+      return next;
+    });
+  };
+
+  const updateFreightLeg = (legId, patch) => {
+    setFreightLegs(prev => {
+      const next = prev.map(leg => (leg.id === legId ? { ...leg, ...patch } : leg));
+      syncFreightTotalFromLegs(next);
+      return next;
+    });
+  };
+
+  const removeFreightLeg = (legId) => {
+    setFreightLegs(prev => {
+      const remaining = prev.filter(leg => leg.id !== legId);
+      if (remaining.length < 2) {
+        const lone = remaining[0];
+        setForm(f => ({
+          ...f,
+          freight_national: lone?.amountSinIva ?? '',
+          freight_order_tax_mode: lone?.taxMode || f.freight_order_tax_mode || 'with_iva',
+        }));
+        return [];
+      }
+      syncFreightTotalFromLegs(remaining);
+      return remaining;
+    });
+  };
+
   // Separate GLO Service Order payable amount from NIF C-4 SIN IVA inventory cost
   // GLO Shipping & Services invoices under Servicio Logístico (81141601): +16% IVA, 0% retention (default 'with_iva')
   const freightServiceOrderAmount = useMemo(() => {
+    if (isMultiFreight) {
+      return sumFreightLegsPayable(freightLegs);
+    }
     const baseSinIva = toNum(form.freight_national);
     if (baseSinIva <= 0) return 0;
     const mode = form.freight_order_tax_mode || 'with_iva';
     if (mode === 'sin_iva') return Math.round(baseSinIva * 100) / 100;
     const retention = mode === 'net_with_ret' ? 0.04 : 0;
     return computeInlandFiscalSummary(baseSinIva, 0.16, retention).netPayableToCarrierMxn;
-  }, [form.freight_national, form.freight_order_tax_mode]);
+  }, [isMultiFreight, freightLegs, form.freight_national, form.freight_order_tax_mode]);
 
   // Reference VAT (16%) on Mexican national services (not added to inventory; Treasury / IVA Acreditable only)
   const estimatedServicesVatMxn = useMemo(() => {
@@ -1102,7 +1204,7 @@ export function useReceptionForm() {
     return suppliers.find(s => s.id === form.supplier_id)?.short_name || 'Puerto';
   };
 
-  const buildNotes = () => {
+  const buildNotes = (legsOverride = null) => {
     let notes = stripTechnicalTags(form.notes);
     if (linkedPOs.length > 1) {
       const poListTag = `[Full - POs vinculadas: ${linkedPOs.map(p => p.po_number).join(' / ')}]`;
@@ -1110,6 +1212,10 @@ export function useReceptionForm() {
     }
     if (ftShipmentIdRef.current) {
       notes = embedShipmentIdInReceptionNotes(notes, ftShipmentIdRef.current) || '';
+    }
+    const activeLegs = legsOverride ?? (isMultiFreight ? freightLegs : []);
+    if (activeLegs.length >= 2) {
+      notes = embedFreightLegsInNotes(notes, activeLegs) || '';
     }
     return notes || null;
   };
@@ -1205,17 +1311,150 @@ export function useReceptionForm() {
 
   const saveDraft = async () => (await saveReception(false))?.id || null;
 
-  // Creates or updates the inland freight service order linked to this reception
+  // Creates or updates the inland freight service order(s) linked to this reception.
+  // Supports both single-leg (1 service_order) and multi-leg (N service_orders, e.g., Full -00 + Sencillo -01).
   const syncFreightServiceOrder = async (id, { matchByOperation = false } = {}) => {
     try {
       const formattedOp = cleanOperationNumber(form.operation_number);
       const destLocation = getUnifiedDestination();
+      const poNumbers = linkedPOs.map(p => p.po_number).filter(Boolean);
+
+      let { data: existingList, error: fetchErr } = await supabase
+        .from('service_orders')
+        .select('id, supplier_id')
+        .eq('reception_id', id)
+        .order('created_at', { ascending: true });
+      if (fetchErr) {
+        console.error('Error fetching service_orders:', fetchErr);
+        return { error: fetchErr.message };
+      }
+
+      let existingOrders = existingList || [];
+      if (existingOrders.length === 0 && matchByOperation && formattedOp) {
+        // Legacy orders created before reception_id existed
+        const { data: matched } = await supabase
+          .from('service_orders')
+          .select('id, supplier_id')
+          .ilike('description', `%${formattedOp}%`)
+          .order('created_at', { ascending: false })
+          .limit(1);
+        if (matched?.length) existingOrders = matched;
+      }
+
+      // Transportista externo / no frecuente: no se genera orden de servicio
+      if (form.freight_external) {
+        if (existingOrders.length > 0) {
+          return {
+            warning:
+              existingOrders.length > 1
+                ? `Esta recepción ya tenía ${existingOrders.length} órdenes de flete con el transportista registrado. Como ahora el flete es externo, revisa y cancela esas órdenes en Proveedores si no aplican.`
+                : 'Esta recepción ya tenía una orden de flete con el transportista registrado. Como ahora el flete es externo, revisa y cancela esa orden en Proveedores si no aplica.',
+          };
+        }
+        return {};
+      }
+
+      const resolveFreightSupplierId = async () => {
+        if (existingOrders[0]?.supplier_id) return existingOrders[0].supplier_id;
+        const { data: fleteSuppliers } = await supabase
+          .from('suppliers')
+          .select('id')
+          .contains('service_types', ['flete'])
+          .eq('is_active', true)
+          .limit(1);
+        return fleteSuppliers?.[0]?.id || null;
+      };
+
+      // ─── Multi-leg mode (2+ GLO trips in one reception) ─────────────────
+      if (isMultiFreight) {
+        const supplierId = await resolveFreightSupplierId();
+        if (!supplierId) {
+          return { error: 'No hay transportista activo registrado para el flete (GLO).' };
+        }
+
+        const usedOrderIds = new Set();
+        const updatedLegs = [];
+        const errors = [];
+
+        for (let i = 0; i < freightLegs.length; i++) {
+          const leg = freightLegs[i];
+          const payload = buildFreightLegServiceOrderPayload(leg, i, freightLegs.length, {
+            receptionId: id,
+            operationNumber: formattedOp,
+            containerLabel: form.container_label,
+            pedimentoNumber: form.pedimento_number,
+            customsBrokerRef: form.customs_broker_ref,
+            poNumbers,
+            destination: destLocation,
+            receptionDate: form.reception_date,
+          });
+
+          // Match existing order by saved serviceOrderId first, otherwise first unused existing row
+          let targetOrder =
+            (leg.serviceOrderId &&
+              existingOrders.find(o => o.id === leg.serviceOrderId && !usedOrderIds.has(o.id))) ||
+            existingOrders.find(o => !usedOrderIds.has(o.id)) ||
+            null;
+
+          if (targetOrder) {
+            usedOrderIds.add(targetOrder.id);
+            const { error: updErr } = await supabase
+              .from('service_orders')
+              .update(payload)
+              .eq('id', targetOrder.id);
+            if (updErr) {
+              errors.push(`Viaje ${i + 1} (${leg.label || 'Flete'}): ${updErr.message}`);
+            }
+            updatedLegs.push({ ...leg, serviceOrderId: targetOrder.id });
+          } else {
+            const { data: inserted, error: insErr } = await supabase
+              .from('service_orders')
+              .insert({
+                ...payload,
+                supplier_id: supplierId,
+                service_type: 'flete',
+                status: 'completada',
+                ...(userId ? { created_by: userId } : {}),
+              })
+              .select('id')
+              .single();
+            if (insErr) {
+              errors.push(`Viaje ${i + 1} (${leg.label || 'Flete'}): ${insErr.message}`);
+              updatedLegs.push(leg);
+            } else {
+              if (inserted?.id) usedOrderIds.add(inserted.id);
+              updatedLegs.push({ ...leg, serviceOrderId: inserted?.id || null });
+            }
+          }
+        }
+
+        // Persist the linked serviceOrderId UUIDs inside container_receptions.notes so future edits map 1:1
+        setFreightLegs(updatedLegs);
+        await supabase
+          .from('container_receptions')
+          .update({ notes: buildNotes(updatedLegs) })
+          .eq('id', id);
+
+        const unusedCount = existingOrders.filter(o => !usedOrderIds.has(o.id)).length;
+        const warning =
+          unusedCount > 0
+            ? `Esta recepción tenía ${existingOrders.length} órdenes de flete en Proveedores y ahora dejaste ${freightLegs.length}. Revisa en Proveedores si sobra ${unusedCount === 1 ? '1 orden' : `${unusedCount} órdenes`} para cancelarla manualmente.`
+            : undefined;
+
+        return {
+          count: updatedLegs.length,
+          ...(errors.length > 0 ? { error: errors.join('\n') } : {}),
+          ...(warning ? { warning } : {}),
+        };
+      }
+
+      // ─── Single-leg mode (default: 1 GLO service_order) ─────────────────
       const refParts = [
         form.container_label && `Contenedor: ${form.container_label}`,
         form.pedimento_number && `Pedimento: ${form.pedimento_number}`,
         form.customs_broker_ref && `Ref. Aduanal: ${form.customs_broker_ref}`,
         formattedOp && `Operación: ${formattedOp}`,
-        linkedPOs.length > 0 && `POs: ${linkedPOs.map(p => p.po_number).join(' / ')}`,
+        poNumbers.length > 0 && `POs: ${poNumbers.join(' / ')}`,
         destLocation && `Destino: ${destLocation}`,
       ].filter(Boolean);
 
@@ -1228,46 +1467,30 @@ export function useReceptionForm() {
         scheduled_date: form.reception_date,
       };
 
-      let { data: existing } = await supabase.from('service_orders').select('id').eq('reception_id', id).maybeSingle();
-      if (!existing && matchByOperation && formattedOp) {
-        // Legacy orders created before reception_id existed
-        const { data: matched } = await supabase
-          .from('service_orders')
-          .select('id')
-          .ilike('description', `%${formattedOp}%`)
-          .order('created_at', { ascending: false })
-          .limit(1);
-        existing = matched?.[0] || null;
-      }
-
-      if (existing) {
-        if (form.freight_external) {
-          // No se toca una orden ya existente: se avisa para cancelarla a mano si corresponde
-          return { warning: 'Esta recepción ya tenía una orden de flete con el transportista registrado. Como ahora el flete es externo, revisa y cancela esa orden en Proveedores si no aplica.' };
+      if (existingOrders.length > 0) {
+        await supabase.from('service_orders').update(fields).eq('id', existingOrders[0].id);
+        if (existingOrders.length > 1) {
+          return {
+            warning: `Esta recepción tenía ${existingOrders.length} órdenes de flete en Proveedores y ahora dejaste 1 solo flete. Se actualizó la primera orden; revisa y cancela las adicionales en Proveedores si ya no aplican.`,
+          };
         }
-        await supabase.from('service_orders').update(fields).eq('id', existing.id);
-        return;
+        return { count: 1 };
       }
 
-      // Transportista externo / no frecuente: no se genera orden de servicio
-      if (form.freight_external) return;
-
-      const { data: fleteSuppliers } = await supabase
-        .from('suppliers')
-        .select('id')
-        .contains('service_types', ['flete'])
-        .eq('is_active', true)
-        .limit(1);
-      if (fleteSuppliers?.length) {
+      const supplierId = await resolveFreightSupplierId();
+      if (supplierId) {
         await supabase.from('service_orders').insert({
           ...fields,
-          supplier_id: fleteSuppliers[0].id,
+          supplier_id: supplierId,
           service_type: 'flete',
           status: 'completada',
+          ...(userId ? { created_by: userId } : {}),
         });
       }
+      return { count: 1 };
     } catch (soErr) {
       console.error('Error syncing service order:', soErr);
+      return { error: soErr?.message || 'Error al sincronizar órdenes de flete' };
     }
   };
 
@@ -1279,6 +1502,10 @@ export function useReceptionForm() {
   const handleSaveCompleted = async () => {
     if (form.freight_external && !form.freight_external_carrier?.trim()) {
       alert('Indica el nombre del transportista externo del flete nacional');
+      return;
+    }
+    if (isMultiFreight && freightLegs.some(leg => toNum(leg.amountSinIva) <= 0)) {
+      alert('Todos los viajes de flete nacional deben tener un monto SIN IVA mayor a 0 (o elimina los viajes vacíos).');
       return;
     }
     setSaving(true);
@@ -1344,10 +1571,17 @@ export function useReceptionForm() {
     const soResult = await syncFreightServiceOrder(editId, { matchByOperation: true });
 
     setSaving(false);
+    const extraNotices = [
+      soResult?.warning ? `⚠️ ${soResult.warning}` : '',
+      soResult?.error ? `⚠️ Error sincronizando órdenes de flete:\n${soResult.error}` : '',
+    ].filter(Boolean);
     alert(
-      form.freight_external
-        ? `✅ Recepción actualizada. Flete externo (${form.freight_external_carrier}): no se generó orden de flete.` + (soResult?.warning ? `\n\n⚠️ ${soResult.warning}` : '')
-        : '✅ Recepción actualizada exitosamente. Orden de flete sincronizada.'
+      (form.freight_external
+        ? `✅ Recepción actualizada. Flete externo (${form.freight_external_carrier}): no se generó orden de flete.`
+        : isMultiFreight
+          ? `✅ Recepción actualizada exitosamente. Se sincronizaron ${freightLegs.length} órdenes de flete (GLO).`
+          : '✅ Recepción actualizada exitosamente. Orden de flete sincronizada.') +
+      (extraNotices.length ? `\n\n${extraNotices.join('\n\n')}` : '')
     );
     router.push('/dashboard/recepciones');
   };
@@ -1376,6 +1610,10 @@ export function useReceptionForm() {
       alert(`⛔ ${multiProConflict.title}\n\n${multiProConflict.message}`);
       return;
     }
+    if (isMultiFreight && freightLegs.some(leg => toNum(leg.amountSinIva) <= 0)) {
+      alert('Todos los viajes de flete nacional deben tener un monto SIN IVA mayor a 0 (o elimina los viajes vacíos).');
+      return;
+    }
 
     // Warehouse breakdown for the confirmation dialog
     const whSummaryMap = {};
@@ -1388,6 +1626,18 @@ export function useReceptionForm() {
       ? `• Órdenes de Compra (POs):\n` + linkedPOs.map(p => `  • ${p.po_number} (${p.supplier_name}) ${p.is_final ? '[Cerrar PO]' : '[Parcial]'}`).join('\n') + '\n'
       : '';
     const isMultiWarehouse = Object.keys(whSummaryMap).length > 1;
+    const freightConfirmText = form.freight_external
+      ? `• Flete nacional con transportista externo (${form.freight_external_carrier}): NO se generará orden de flete\n`
+      : isMultiFreight
+        ? `• Órdenes de flete para transportista (GLO) — ${freightLegs.length} viajes independientes:\n` +
+          freightLegs
+            .map(
+              (leg, idx) =>
+                `  • Viaje ${idx + 1}/${freightLegs.length}${leg.label ? ` (${leg.label})` : ''}: $${computeFreightLegPayable(leg.amountSinIva, leg.taxMode).toLocaleString('es-MX', { minimumFractionDigits: 2 })} MXN`
+            )
+            .join('\n') +
+          `\n  Total GLO: $${freightServiceOrderAmount.toLocaleString('es-MX', { minimumFractionDigits: 2 })} MXN\n`
+        : `• Orden de flete para transportista (GLO): $${(freightServiceOrderAmount || toNum(form.freight_national)).toLocaleString('es-MX', { minimumFractionDigits: 2 })} MXN\n`;
 
     if (
       !confirm(
@@ -1401,9 +1651,7 @@ export function useReceptionForm() {
         (form.distributor_id
           ? `• Se generará un cargo de $${chargeAmount.toLocaleString('es-MX', { minimumFractionDigits: 2 })} al distribuidor PRO\n`
           : '') +
-        (form.freight_external
-          ? `• Flete nacional con transportista externo (${form.freight_external_carrier}): NO se generará orden de flete\n`
-          : `• Orden de flete para transportista (GLO): $${(freightServiceOrderAmount || toNum(form.freight_national)).toLocaleString('es-MX', { minimumFractionDigits: 2 })} MXN\n`) +
+        freightConfirmText +
         `\nEsta acción no se puede deshacer.`
       )
     ) {
@@ -1415,20 +1663,30 @@ export function useReceptionForm() {
     try {
       const result = await saveReception(true);
       if (!result) return;
-      // Sync GLO service order agreed_amount with the payable invoice total (+16% IVA / -4% Ret.) while keeping inventory 100% SIN IVA
-      if (
-        !result.already_completed &&
-        !form.freight_external &&
-        freightServiceOrderAmount > 0 &&
-        Math.abs(freightServiceOrderAmount - toNum(form.freight_national)) >= 0.01
-      ) {
-        await supabase
-          .from('service_orders')
-          .update({ agreed_amount: freightServiceOrderAmount })
-          .eq('reception_id', result.id);
+      let multiFreightNotice = '';
+      if (!result.already_completed && !form.freight_external) {
+        if (isMultiFreight) {
+          // RPC created service_order #1 atomically; now update #1 for Viaje 1 and insert Viaje 2..N linked to reception_id
+          const soSync = await syncFreightServiceOrder(result.id);
+          if (soSync?.error) {
+            multiFreightNotice = `\n\n⚠️ La recepción e inventario se confirmaron, pero hubo un error creando las órdenes de flete divididas:\n${soSync.error}`;
+          } else {
+            multiFreightNotice = `\n• Se generaron ${freightLegs.length} órdenes independientes de flete (GLO) para facturación por viaje.`;
+          }
+        } else if (
+          freightServiceOrderAmount > 0 &&
+          Math.abs(freightServiceOrderAmount - toNum(form.freight_national)) >= 0.01
+        ) {
+          // Sync GLO service order agreed_amount with the payable invoice total (+16% IVA / -4% Ret.) while keeping inventory 100% SIN IVA
+          await supabase
+            .from('service_orders')
+            .update({ agreed_amount: freightServiceOrderAmount })
+            .eq('reception_id', result.id);
+        }
       }
       alert(
         (result.already_completed ? 'Esta recepción ya estaba confirmada. No se duplicó inventario.' : '✅ Recepción confirmada exitosamente') +
+        multiFreightNotice +
         (result.warning ? '\n\n⚠️ ' + result.warning : '')
       );
       router.push('/dashboard/recepciones');
@@ -1490,6 +1748,14 @@ export function useReceptionForm() {
     inlandTariffGroups,
     freightServiceOrderAmount,
     estimatedServicesVatMxn,
+    // Multi-leg national freight
+    freightLegs,
+    isMultiFreight,
+    enableMultiFreightLegs,
+    disableMultiFreightLegs,
+    addFreightLeg,
+    updateFreightLeg,
+    removeFreightLeg,
     // Methods
     handlePOChange,
     handleWarehouseChange,
