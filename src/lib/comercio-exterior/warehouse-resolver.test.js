@@ -135,7 +135,7 @@ describe('warehouse-resolver', () => {
     expect(res.hasConflict).toBe(false);
   });
 
-  test('warns when items belong to one PRO warehouse but header distributor does not match', () => {
+  test('blocks when items belong to one PRO warehouse but header distributor does not match', () => {
     const res = detectMultiProBillingConflict({
       items: [{ warehouse_id: 'wh-mro', quantity: 923 }],
       defaultWarehouseId: 'wh-mro',
@@ -144,6 +144,30 @@ describe('warehouse-resolver', () => {
       distributors: DISTRIBUTORS,
     });
     expect(res.hasConflict).toBe(true);
-    expect(res.severity).toBe('warn');
+    expect(res.severity).toBe('block');
+  });
+
+  test('blocks when items belong to a PRO warehouse but header distributor is empty (Own Stock)', () => {
+    const res = detectMultiProBillingConflict({
+      items: [{ warehouse_id: 'wh-mro', quantity: 500 }],
+      defaultWarehouseId: 'wh-mro',
+      headerDistributorId: '',
+      warehouses: WAREHOUSES,
+      distributors: DISTRIBUTORS,
+    });
+    expect(res.hasConflict).toBe(true);
+    expect(res.severity).toBe('block');
+  });
+
+  test('blocks when items belong to Saltillo own-stock warehouse but a PRO distributor is selected in header', () => {
+    const res = detectMultiProBillingConflict({
+      items: [{ warehouse_id: 'wh-vito', quantity: 500 }],
+      defaultWarehouseId: 'wh-vito',
+      headerDistributorId: 'pro-qro',
+      warehouses: WAREHOUSES,
+      distributors: DISTRIBUTORS,
+    });
+    expect(res.hasConflict).toBe(true);
+    expect(res.severity).toBe('block');
   });
 });

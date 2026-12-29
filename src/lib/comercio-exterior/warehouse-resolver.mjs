@@ -197,31 +197,32 @@ export function detectMultiProBillingConflict({
     };
   }
 
-  // Single billing owner across all items: check header distributor mismatch
+  // Single billing owner across all items: block header distributor mismatch so
+  // container_receptions.distributor_id always matches the warehouse commercial channel.
   if (owners.length === 1) {
     const only = owners[0];
     const headerDist = (distributors || []).find((d) => d.id === headerDistributorId) || null;
     if (only.isPro && headerDistributorId !== only.key) {
       return {
         hasConflict: true,
-        severity: 'warn',
-        title: 'Verifica el Distribuidor PRO del encabezado',
+        severity: 'block',
+        title: 'Conflicto de canal: selecciona el Distribuidor PRO correcto en el encabezado',
         message:
           `Las partidas van a ${only.warehouses.join('/')} (PRO: ${only.label}), ` +
           `pero en el encabezado está seleccionado ${headerDist ? headerDist.full_name : 'Ninguno (Stock Propio)'}. ` +
-          `Ajusta el Distribuidor PRO arriba antes de confirmar.`,
+          `Selecciona a ${only.label} en Distribuidor PRO arriba antes de confirmar.`,
         owners,
       };
     }
     if (!only.isPro && headerDistributorId) {
       return {
         hasConflict: true,
-        severity: 'warn',
-        title: 'Distribuidor PRO seleccionado para bodega de Stock Propio',
+        severity: 'block',
+        title: 'Conflicto de canal: Distribuidor PRO seleccionado para bodega de Stock Propio',
         message:
           `Las partidas van a ${only.warehouses.join('/')} (Stock Propio), ` +
           `pero arriba está seleccionado ${headerDist?.full_name || 'un Distribuidor PRO'}. ` +
-          `Verifica si realmente corresponde generar cargo PRO.`,
+          `Cambia el encabezado a "Ninguno (Saltillo / Stock Propio)" o asigna la bodega del PRO antes de confirmar.`,
         owners,
       };
     }
