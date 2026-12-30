@@ -434,6 +434,8 @@ export default function CashMovementsTab({
                             ? 'bg-rose-100 text-rose-800'
                             : m.reference_type === 'retail_sale'
                             ? 'bg-sky-100 text-sky-800'
+                            : m.reference_type === 'order_payment'
+                            ? 'bg-indigo-100 text-indigo-800'
                             : 'bg-slate-100 text-slate-700'
                         }`}>
                           {m.reference_type === 'counter_sale'
@@ -442,6 +444,8 @@ export default function CashMovementsTab({
                             ? 'Compra Recycling'
                             : m.reference_type === 'retail_sale'
                             ? (String(m.concept || '').toLowerCase().startsWith('envío a domicilio') ? 'Envío a Domicilio' : 'Venta a Público')
+                            : m.reference_type === 'order_payment'
+                            ? 'Cobro Directo Pedido'
                             : 'Aprobado'}
                         </span>
                       )}

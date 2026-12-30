@@ -1,13 +1,17 @@
 'use client';
 import React from 'react';
-import { CreditCard, Plus, CheckCircle2, AlertCircle } from 'lucide-react';
+import { CreditCard, Plus, CheckCircle2, FileText, Loader2 } from 'lucide-react';
 import { formatDateOnly } from '@/utils/formatters';
 
 export default function OrderPaymentsCard({
   order,
   payments,
-  isAdmin,
-  setShowPaymentModal
+  canRegisterDirectPayment,
+  canReadDirectReceipt,
+  pendingDirectPayment,
+  openPaymentModal,
+  handleViewPaymentReceipt,
+  openingReceiptId,
 }) {
   if (!order) return null;
 
@@ -33,14 +37,18 @@ export default function OrderPaymentsCard({
           </div>
         </div>
 
-        {/* Admin Register Payment Button */}
-        {isAdmin && order.status !== 'cancelled' && order.status !== 'rejected' && (
+        {/* Individual Owner-Only Register Payment Button */}
+        {canRegisterDirectPayment && order.status !== 'cancelled' && order.status !== 'rejected' && (
           <button
-            onClick={() => setShowPaymentModal(true)}
-            className="px-4 py-2 rounded-2xl bg-emerald-600 hover:bg-emerald-700 active:scale-95 text-white font-extrabold text-xs flex items-center gap-1.5 transition-all cursor-pointer shadow-md shadow-emerald-500/20"
+            onClick={openPaymentModal}
+            className={`px-4 py-2 rounded-2xl active:scale-95 text-white font-extrabold text-xs flex items-center gap-1.5 transition-all cursor-pointer shadow-md ${
+              pendingDirectPayment
+                ? 'bg-amber-600 hover:bg-amber-700 shadow-amber-500/20'
+                : 'bg-emerald-600 hover:bg-emerald-700 shadow-emerald-500/20'
+            }`}
           >
             <Plus className="w-4 h-4" />
-            <span>Registrar Pago</span>
+            <span>{pendingDirectPayment ? 'Cobro Pendiente' : 'Registrar Pago'}</span>
           </button>
         )}
       </div>
@@ -98,9 +106,26 @@ export default function OrderPaymentsCard({
                     </p>
                   </div>
                 </div>
-                <span className="font-extrabold text-xs text-emerald-600 dark:text-emerald-400">
-                  +${Number(p.amount).toLocaleString('es-MX', { minimumFractionDigits: 2 })}
-                </span>
+                <div className="flex items-center gap-2.5">
+                  {canReadDirectReceipt && p.receipt_url && (
+                    <button
+                      type="button"
+                      onClick={() => handleViewPaymentReceipt(p)}
+                      disabled={openingReceiptId === p.id}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-bold bg-slate-100 hover:bg-slate-200 text-slate-700 dark:bg-slate-800 dark:hover:bg-slate-700 dark:text-slate-200 transition-colors cursor-pointer disabled:opacity-50"
+                    >
+                      {openingReceiptId === p.id ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <FileText className="w-3.5 h-3.5" />
+                      )}
+                      <span>Comprobante</span>
+                    </button>
+                  )}
+                  <span className="font-extrabold text-xs text-emerald-600 dark:text-emerald-400">
+                    +${Number(p.amount).toLocaleString('es-MX', { minimumFractionDigits: 2 })}
+                  </span>
+                </div>
               </div>
             ))}
           </div>

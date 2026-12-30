@@ -4,6 +4,19 @@ import { useState, useEffect, useRef } from 'react';
 import { useParams, useRouter } from 'next/navigation';
 import { createClient } from '@/utils/supabase/client';
 import { Html5Qrcode } from 'html5-qrcode';
+import {
+  DIRECT_PAYMENT_BUCKET,
+  DIRECT_PAYMENT_SIGNED_URL_TTL,
+  validateDirectPaymentReceiptFile,
+  buildDirectPaymentReceiptPath,
+  buildRegisterPaymentRpcArgs,
+  classifyRegisterPaymentOutcome,
+  checkDirectPaymentExists,
+  discardDirectPaymentOnServer,
+  loadPendingDirectPayment,
+  savePendingDirectPayment,
+  clearPendingDirectPayment,
+} from '@/lib/direct-order-payments.mjs';
 
 export const OP_STATUS = {
   pending: { label: 'Pendiente', color: '#fbbf24', bg: 'rgba(234, 179, 8, 0.15)' },
@@ -48,6 +61,8 @@ export function useOrderDetail() {
   const [loading, setLoading] = useState(true);
   const [isAdmin, setIsAdmin] = useState(false);
   const [isSuperAdmin, setIsSuperAdmin] = useState(false);
+  const [canRegisterDirectPayment, setCanRegisterDirectPayment] = useState(false);
+  const [canReadDirectReceipt, setCanReadDirectReceipt] = useState(false);
   const [actionLoading, setActionLoading] = useState(null);
   
   // Modals state
@@ -57,6 +72,16 @@ export function useOrderDetail() {
   const [paymentForm, setPaymentForm] = useState({
     amount: '', payment_method: 'transferencia', reference: '',
     payment_date: todayMX(), notes: ''
+  });
+  const [paymentFile, setPaymentFile] = useState(null);
+  const [openingReceiptId, setOpeningReceiptId] = useState(null);
+  const [pendingDirectPayment, setPendingDirectPayment] = useState(null);
+  const currentUserIdRef = useRef(null);
+  const paymentAttemptRef = useRef({
+    requestId: null,
+    uploadedPath: null,
+    uploadedFileSignature: null,
+    uploadAttempt: 1,
   });
   
   const [editingItems, setEditingItems] = useState({});
@@ -149,6 +174,22 @@ export function useOrderDetail() {
 
     setIsAdmin(admin);
     setIsSuperAdmin(admin && profile?.sub_role === 'super_admin');
+    currentUserIdRef.current = user.id;
+
+    let canRegisterDirect = false;
+    if (admin) {
+      const [regPermRes, readReceiptRes] = await Promise.all([
+        supabase.rpc('can_register_direct_order_payment'),
+        supabase.rpc('can_read_direct_order_receipt'),
+      ]);
+      canRegisterDirect = !regPermRes.error && regPermRes.data === true;
+      setCanRegisterDirectPayment(canRegisterDirect);
+      setCanReadDirectReceipt(!readReceiptRes.error && readReceiptRes.data === true);
+    } else {
+      setCanRegisterDirectPayment(false);
+      setCanReadDirectReceipt(false);
+      setPendingDirectPayment(null);
+    }
 
     const { data, error } = await supabase
       .from('orders')
@@ -210,6 +251,23 @@ export function useOrderDetail() {
       .order('payment_date', { ascending: false });
 
     if (paymentsData) setPayments(paymentsData);
+
+    if (canRegisterDirect && typeof window !== 'undefined') {
+      const storedPending = loadPendingDirectPayment(getBrowserSessionStorage(), user.id, id);
+      if (storedPending) {
+        const alreadyConfirmed = (paymentsData || []).some(
+          (p) => p.direct_request_id === storedPending.requestId
+        );
+        if (alreadyConfirmed) {
+          clearPendingDirectPayment(getBrowserSessionStorage(), user.id, id);
+          setPendingDirectPayment(null);
+        } else {
+          setPendingDirectPayment(storedPending);
+        }
+      } else {
+        setPendingDirectPayment(null);
+      }
+    }
 
     const { data: evidenceData } = await supabase
       .from('order_evidence')
@@ -841,41 +899,454 @@ export function useOrderDetail() {
     setActionLoading(null);
   };
 
-  const handleRegisterPayment = async () => {
-    if (!paymentForm.amount || parseFloat(paymentForm.amount) <= 0) {
-      alert('Por favor ingresa un monto válido.');
+  function getBrowserSessionStorage() {
+    try { return typeof window !== 'undefined' ? window.sessionStorage : null; }
+    catch { return null; }
+  }
+
+  const resetDraftPaymentAttempt = () => {
+    paymentAttemptRef.current = {
+      requestId: null,
+      uploadedPath: null,
+      uploadedFileSignature: null,
+      uploadAttempt: 1,
+    };
+  };
+
+  const clearLockedPendingPayment = (userIdOverride = null) => {
+    const uid = userIdOverride || currentUserIdRef.current;
+    clearPendingDirectPayment(getBrowserSessionStorage(), uid, id);
+    setPendingDirectPayment(null);
+    resetDraftPaymentAttempt();
+  };
+
+  const openPaymentModal = () => {
+    if (!canRegisterDirectPayment) return;
+    const uid = currentUserIdRef.current;
+    const storedPending =
+      pendingDirectPayment ||
+      loadPendingDirectPayment(getBrowserSessionStorage(), uid, id);
+
+    if (storedPending) {
+      setPendingDirectPayment(storedPending);
+      setPaymentFile(null);
+      setPaymentForm({
+        amount: String(storedPending.args.p_amount ?? ''),
+        payment_method: storedPending.args.p_payment_method || 'transferencia',
+        reference: storedPending.args.p_reference || '',
+        payment_date: storedPending.args.p_payment_date || todayMX(),
+        notes: storedPending.args.p_notes || '',
+      });
+      setShowPaymentModal(true);
       return;
     }
-    setActionLoading('payment');
-    const { data, error } = await supabase.from('order_payments').insert({
-      order_id: id,
-      amount: parseFloat(paymentForm.amount),
-      payment_method: paymentForm.payment_method,
-      reference: paymentForm.reference || null,
-      payment_date: paymentForm.payment_date,
-      notes: paymentForm.notes || null,
-      registered_by: (await supabase.auth.getUser()).data.user?.id
-    }).select().single();
 
-    if (error) {
-      alert('Error al registrar pago: ' + error.message);
-    } else {
-      const newTotalPaid = payments.reduce((acc, p) => acc + Number(p.amount), 0) + parseFloat(paymentForm.amount);
-      const totalAmount = Number(order.total_amount);
-      let newPayStatus = 'partial';
-      if (newTotalPaid >= totalAmount) newPayStatus = 'paid';
-      if (newTotalPaid <= 0) newPayStatus = 'unpaid';
+    paymentAttemptRef.current = {
+      requestId: crypto.randomUUID(),
+      uploadedPath: null,
+      uploadedFileSignature: null,
+      uploadAttempt: 1,
+    };
+    setPaymentFile(null);
+    setPaymentForm({
+      amount: '',
+      payment_method: 'transferencia',
+      reference: '',
+      payment_date: todayMX(),
+      notes: '',
+    });
+    setShowPaymentModal(true);
+  };
 
-      await supabase.from('orders').update({ payment_status: newPayStatus }).eq('id', id);
-
-      setShowPaymentModal(false);
-      setPaymentForm({
-        amount: '', payment_method: 'transferencia', reference: '',
-        payment_date: todayMX(), notes: ''
-      });
-      await fetchOrderDetails();
+  const closePaymentModal = () => {
+    if (actionLoading === 'payment') return;
+    // Never clear an uncertain pending payment when closing the modal.
+    if (!pendingDirectPayment) {
+      resetDraftPaymentAttempt();
+      setPaymentFile(null);
     }
-    setActionLoading(null);
+    setShowPaymentModal(false);
+  };
+
+  const handleSelectPaymentFile = (file) => {
+    if (pendingDirectPayment) return;
+
+    if (!file) {
+      // Do not rotate requestId; if a file was already uploaded before any RPC call,
+      // simply clear the selected file and advance uploadAttempt so a future upload never collides.
+      if (paymentAttemptRef.current.uploadedPath) {
+        paymentAttemptRef.current.uploadedPath = null;
+        paymentAttemptRef.current.uploadedFileSignature = null;
+        paymentAttemptRef.current.uploadAttempt += 1;
+      }
+      setPaymentFile(null);
+      return;
+    }
+
+    const validation = validateDirectPaymentReceiptFile(file);
+    if (!validation.valid) {
+      alert(validation.error);
+      return;
+    }
+
+    const sig = `${file.name}|${file.size}|${file.lastModified}`;
+    if (
+      paymentAttemptRef.current.uploadedPath &&
+      paymentAttemptRef.current.uploadedFileSignature !== sig
+    ) {
+      // Keep the same requestId; advance uploadAttempt so we never overwrite Storage objects.
+      paymentAttemptRef.current.uploadedPath = null;
+      paymentAttemptRef.current.uploadedFileSignature = null;
+      paymentAttemptRef.current.uploadAttempt += 1;
+    }
+    setPaymentFile(file);
+  };
+
+  const handleDiscardPendingPayment = async () => {
+    if (!pendingDirectPayment || actionLoading === 'payment') return;
+    setActionLoading('payment');
+    try {
+      const check = await checkDirectPaymentExists(
+        supabase,
+        id,
+        pendingDirectPayment.requestId
+      );
+      if (check.status === 'found') {
+        clearLockedPendingPayment();
+        setPaymentFile(null);
+        setShowPaymentModal(false);
+        await fetchOrderDetails();
+        alert(
+          'Este cobro SÍ quedó registrado en el servidor. Se actualizó el historial sin duplicarlo.'
+        );
+        return;
+      }
+      if (check.status === 'error') {
+        alert(
+          'No se pudo verificar con el servidor si el cobro anterior entró (' +
+            check.error +
+            '). Espera a recuperar conexión y usa "Verificar / Reintentar" para evitar duplicados.'
+        );
+        return;
+      }
+
+      const confirmed = confirm(
+        'El cobro aún no aparece. ¿Quieres pedir al servidor que descarte este intento si sigue sin registrarse?'
+      );
+      if (!confirmed) return;
+
+      const discardRes = await discardDirectPaymentOnServer(
+        supabase,
+        id,
+        pendingDirectPayment.requestId
+      );
+      if (discardRes.status === 'registered') {
+        clearLockedPendingPayment();
+        setPaymentFile(null);
+        setShowPaymentModal(false);
+        await fetchOrderDetails();
+        alert('El cobro ya estaba registrado. Se actualizó el historial.');
+        return;
+      }
+      if (discardRes.status !== 'discarded') {
+        alert('No se confirmó el descarte. Conservamos el intento pendiente.');
+        return;
+      }
+      clearLockedPendingPayment();
+      paymentAttemptRef.current = {
+        requestId: crypto.randomUUID(),
+        uploadedPath: null,
+        uploadedFileSignature: null,
+        uploadAttempt: 1,
+      };
+      setPaymentFile(null);
+      setPaymentForm({
+        amount: '',
+        payment_method: 'transferencia',
+        reference: '',
+        payment_date: todayMX(),
+        notes: '',
+      });
+    } catch {
+      alert('No se pudo completar la verificación. Consulta el historial antes de volver a cobrar.');
+    } finally {
+      setActionLoading(null);
+    }
+  };
+
+  const handleRegisterPayment = async () => {
+    if (!canRegisterDirectPayment) {
+      alert('No tienes permiso para registrar pagos directos en pedidos.');
+      return;
+    }
+    if (!order || order.status === 'cancelled' || order.status === 'rejected') {
+      alert('No se pueden registrar pagos en un pedido cancelado o rechazado.');
+      return;
+    }
+
+    setActionLoading('payment');
+    try {
+      // CASE 1: Reconcile / retry an existing uncertain pending payment with its EXACT original requestId & args.
+      if (pendingDirectPayment) {
+        const check = await checkDirectPaymentExists(
+          supabase,
+          id,
+          pendingDirectPayment.requestId
+        );
+        if (check.status === 'found') {
+          clearLockedPendingPayment();
+          setPaymentFile(null);
+          setShowPaymentModal(false);
+          await fetchOrderDetails();
+          alert(
+            'El cobro pendiente ya había quedado registrado en el servidor. Se actualizó el historial sin duplicarlo.'
+          );
+          return;
+        }
+        if (check.status === 'error') {
+          alert(
+            'No se pudo verificar el cobro pendiente en el servidor (' +
+              check.error +
+              '). Conservamos el intento para evitar duplicados; reintenta cuando regrese la conexión.'
+          );
+          return;
+        }
+
+        // Confirmed not yet recorded -> safely replay EXACT original args & requestId (no file re-upload)
+        let rpcRes = { data: null, error: null };
+        try {
+          rpcRes = await supabase.rpc('register_payment', pendingDirectPayment.args);
+        } catch (err) {
+          rpcRes = { data: null, error: { message: err?.message || 'Error de conexión' } };
+        }
+
+        const outcome = classifyRegisterPaymentOutcome(rpcRes);
+        if (outcome.kind === 'confirmed') {
+          clearLockedPendingPayment();
+          setPaymentFile(null);
+          setShowPaymentModal(false);
+          setPaymentForm({
+            amount: '',
+            payment_method: 'transferencia',
+            reference: '',
+            payment_date: todayMX(),
+            notes: '',
+          });
+          await fetchOrderDetails();
+          return;
+        }
+        if (outcome.kind === 'definitive_reject') {
+          clearLockedPendingPayment();
+          alert('Error al registrar pago: ' + outcome.message);
+          return;
+        }
+
+        // Still uncertain -> check once more if it committed before notifying
+        const postCheck = await checkDirectPaymentExists(
+          supabase,
+          id,
+          pendingDirectPayment.requestId
+        );
+        if (postCheck.status === 'found') {
+          clearLockedPendingPayment();
+          setPaymentFile(null);
+          setShowPaymentModal(false);
+          await fetchOrderDetails();
+          alert(
+            'El cobro quedó registrado en el servidor aunque se interrumpió la respuesta. Se actualizó el historial.'
+          );
+          return;
+        }
+        alert(
+          'No se recibió confirmación del servidor (' +
+            outcome.message +
+            '). Conservamos la misma solicitud pendiente para evitar duplicados.'
+        );
+        return;
+      }
+
+      // CASE 2: New payment attempt (no uncertain pending attempt).
+      if (!paymentAttemptRef.current.requestId) {
+        paymentAttemptRef.current.requestId = crypto.randomUUID();
+      }
+      const requestId = paymentAttemptRef.current.requestId;
+
+      const fileCheck = validateDirectPaymentReceiptFile(paymentFile);
+      if (!fileCheck.valid) {
+        alert(fileCheck.error);
+        return;
+      }
+
+      const precheck = buildRegisterPaymentRpcArgs({
+        orderId: id,
+        amount: paymentForm.amount,
+        paymentMethod: paymentForm.payment_method,
+        reference: paymentForm.reference,
+        paymentDate: paymentForm.payment_date,
+        notes: paymentForm.notes,
+        receiptUrl: null,
+        requestId,
+        fallbackDate: todayMX(),
+      });
+      if (!precheck.valid) {
+        alert(precheck.error);
+        return;
+      }
+
+      const { data: authData, error: authErr } = await supabase.auth.getUser();
+      const userId = authData?.user?.id || currentUserIdRef.current;
+      if (authErr || !userId) {
+        alert('Sesión no válida. Recarga la página e intenta nuevamente.');
+        return;
+      }
+      currentUserIdRef.current = userId;
+
+      let storagePath = null;
+      if (paymentFile) {
+        const sig = `${paymentFile.name}|${paymentFile.size}|${paymentFile.lastModified}`;
+        if (
+          paymentAttemptRef.current.uploadedPath &&
+          paymentAttemptRef.current.uploadedFileSignature === sig
+        ) {
+          storagePath = paymentAttemptRef.current.uploadedPath;
+        } else {
+          storagePath = buildDirectPaymentReceiptPath({
+            userId,
+            orderId: id,
+            requestId,
+            ext: fileCheck.ext,
+            uploadAttempt: paymentAttemptRef.current.uploadAttempt,
+          });
+
+          let uploadErr = null;
+          try {
+            const uploadRes = await supabase.storage
+              .from(DIRECT_PAYMENT_BUCKET)
+              .upload(storagePath, paymentFile, {
+                upsert: false,
+                contentType: fileCheck.contentType,
+              });
+            uploadErr = uploadRes.error;
+          } catch (err) {
+            uploadErr = { message: err?.message || 'Error de conexión al subir comprobante' };
+          }
+
+          if (uploadErr) {
+            // Never overwrite objects or assume a colliding path has the same content.
+            paymentAttemptRef.current.uploadAttempt += 1;
+            alert('Error al subir el comprobante privado: ' + uploadErr.message);
+            return;
+          }
+
+          paymentAttemptRef.current.uploadedPath = storagePath;
+          paymentAttemptRef.current.uploadedFileSignature = sig;
+        }
+      }
+
+      const rpcPayload = buildRegisterPaymentRpcArgs({
+        orderId: id,
+        amount: paymentForm.amount,
+        paymentMethod: paymentForm.payment_method,
+        reference: paymentForm.reference,
+        paymentDate: paymentForm.payment_date,
+        notes: paymentForm.notes,
+        receiptUrl: storagePath,
+        requestId,
+        fallbackDate: todayMX(),
+      });
+
+      // Persist pending requestId + exact args BEFORE sending the RPC so lost responses
+      // or modal close/reopen can NEVER generate a new UUID and duplicate the payment.
+      const pendingRecord = {
+        requestId,
+        status: 'uncertain',
+        args: rpcPayload.args,
+        receiptName: paymentFile?.name || null,
+        receiptSize: paymentFile?.size || null,
+        createdAt: new Date().toISOString(),
+      };
+      if (!savePendingDirectPayment(getBrowserSessionStorage(), userId, id, pendingRecord)) {
+        alert('No se pudo guardar el intento en esta pestaña. El cobro no se envió. Revisa el almacenamiento del navegador.');
+        return;
+      }
+      setPendingDirectPayment(pendingRecord);
+
+      let rpcRes = { data: null, error: null };
+      try {
+        rpcRes = await supabase.rpc('register_payment', rpcPayload.args);
+      } catch (err) {
+        rpcRes = { data: null, error: { message: err?.message || 'Error de conexión' } };
+      }
+
+      const outcome = classifyRegisterPaymentOutcome(rpcRes);
+      if (outcome.kind === 'confirmed') {
+        clearLockedPendingPayment(userId);
+        setPaymentFile(null);
+        setShowPaymentModal(false);
+        setPaymentForm({
+          amount: '',
+          payment_method: 'transferencia',
+          reference: '',
+          payment_date: todayMX(),
+          notes: '',
+        });
+        await fetchOrderDetails();
+        return;
+      }
+
+      if (outcome.kind === 'definitive_reject') {
+        clearPendingDirectPayment(getBrowserSessionStorage(), userId, id);
+        setPendingDirectPayment(null);
+        alert('Error al registrar pago: ' + outcome.message);
+        return;
+      }
+
+      // Uncertain outcome (network drop / timeout / reused key conflict):
+      // Verify immediately in order_payments by (order_id, direct_request_id).
+      const check = await checkDirectPaymentExists(supabase, id, requestId);
+      if (check.status === 'found') {
+        clearLockedPendingPayment(userId);
+        setPaymentFile(null);
+        setShowPaymentModal(false);
+        setPaymentForm({
+          amount: '',
+          payment_method: 'transferencia',
+          reference: '',
+          payment_date: todayMX(),
+          notes: '',
+        });
+        await fetchOrderDetails();
+        alert(
+          'El cobro sí quedó registrado en el servidor (aunque se interrumpió la conexión). Se actualizó el historial sin duplicarlo.'
+        );
+        return;
+      }
+
+      alert(
+        'No se recibió confirmación del servidor (' +
+          outcome.message +
+          '). Conservamos esta solicitud bloqueada para verificar o reintentar sin riesgo de duplicar el cobro.'
+      );
+    } finally {
+      setActionLoading(null);
+    }
+  };
+
+  const handleViewPaymentReceipt = async (payment) => {
+    if (!canReadDirectReceipt || !payment?.receipt_url) return;
+    setOpeningReceiptId(payment.id);
+    try {
+      const { data, error } = await supabase.storage
+        .from(DIRECT_PAYMENT_BUCKET)
+        .createSignedUrl(payment.receipt_url, DIRECT_PAYMENT_SIGNED_URL_TTL);
+      if (error || !data?.signedUrl) {
+        alert('No se pudo abrir el comprobante privado: ' + (error?.message || 'Acceso restringido.'));
+        return;
+      }
+      window.open(data.signedUrl, '_blank', 'noopener,noreferrer');
+    } finally {
+      setOpeningReceiptId(null);
+    }
   };
 
   const handleEvidenceUpload = async (files, type) => {
@@ -1002,10 +1473,13 @@ export function useOrderDetail() {
     id, router, supabase,
     order, setOrder, payments, evidence, evidenceTab, setEvidenceTab, uploading, lightboxImg, setLightboxImg,
     loading, actionLoading, receivingOrder, submittingIncident,
-    isAdmin, isSuperAdmin,
+    isAdmin, isSuperAdmin, canRegisterDirectPayment, canReadDirectReceipt,
     warehouses, warehouseStock,
     showRejectModal, setShowRejectModal, rejectionReason, setRejectionReason,
     showPaymentModal, setShowPaymentModal, paymentForm, setPaymentForm,
+    paymentFile, handleSelectPaymentFile, openPaymentModal, closePaymentModal,
+    pendingDirectPayment, handleDiscardPendingPayment,
+    openingReceiptId, handleViewPaymentReceipt,
     showCancelModal, setShowCancelModal, cancelReason, setCancelReason,
     showIncidentModal, setShowIncidentModal, incidentForm, setIncidentForm,
     showTransportModal, setShowTransportModal, transportData, setTransportData, pendingPrintWindow, setPendingPrintWindow,

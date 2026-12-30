@@ -21,10 +21,13 @@ export default function OrderDetailsPage() {
   const {
     order, payments, evidence, evidenceTab, setEvidenceTab, uploading, lightboxImg, setLightboxImg,
     loading, actionLoading, receivingOrder, submittingIncident,
-    isAdmin, isSuperAdmin,
+    isAdmin, isSuperAdmin, canRegisterDirectPayment, canReadDirectReceipt,
     warehouses, warehouseStock,
     showRejectModal, setShowRejectModal, rejectionReason, setRejectionReason,
     showPaymentModal, setShowPaymentModal, paymentForm, setPaymentForm,
+    paymentFile, handleSelectPaymentFile, openPaymentModal, closePaymentModal,
+    pendingDirectPayment, handleDiscardPendingPayment,
+    openingReceiptId, handleViewPaymentReceipt,
     showCancelModal, setShowCancelModal, cancelReason, setCancelReason,
     showIncidentModal, setShowIncidentModal, incidentForm, setIncidentForm,
     showTransportModal, setShowTransportModal, transportData, setTransportData, pendingPrintWindow, setPendingPrintWindow,
@@ -142,8 +145,12 @@ export default function OrderDetailsPage() {
           <OrderPaymentsCard
             order={order}
             payments={payments}
-            isAdmin={isAdmin}
-            setShowPaymentModal={setShowPaymentModal}
+            canRegisterDirectPayment={canRegisterDirectPayment}
+            canReadDirectReceipt={canReadDirectReceipt}
+            pendingDirectPayment={pendingDirectPayment}
+            openPaymentModal={openPaymentModal}
+            handleViewPaymentReceipt={handleViewPaymentReceipt}
+            openingReceiptId={openingReceiptId}
           />
         </div>
 
@@ -185,15 +192,21 @@ export default function OrderDetailsPage() {
         actionLoading={actionLoading}
       />
 
-      <PaymentModal
-        showPaymentModal={showPaymentModal}
-        setShowPaymentModal={setShowPaymentModal}
-        paymentForm={paymentForm}
-        setPaymentForm={setPaymentForm}
-        handleRegisterPayment={handleRegisterPayment}
-        actionLoading={actionLoading}
-        balance={balance}
-      />
+      {canRegisterDirectPayment && (
+        <PaymentModal
+          showPaymentModal={showPaymentModal}
+          closePaymentModal={closePaymentModal}
+          paymentForm={paymentForm}
+          setPaymentForm={setPaymentForm}
+          paymentFile={paymentFile}
+          handleSelectPaymentFile={handleSelectPaymentFile}
+          handleRegisterPayment={handleRegisterPayment}
+          pendingDirectPayment={pendingDirectPayment}
+          handleDiscardPendingPayment={handleDiscardPendingPayment}
+          actionLoading={actionLoading}
+          balance={balance}
+        />
+      )}
 
       <CancelOrderModal
         showCancelModal={showCancelModal}
