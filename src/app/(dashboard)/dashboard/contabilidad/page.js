@@ -6,6 +6,7 @@ import {
   FileSpreadsheet,
   Ship,
   Settings,
+  Scale,
   RefreshCw,
   ShieldCheck,
   Lock,
@@ -18,6 +19,7 @@ import TesoreriaTab from './components/TesoreriaTab';
 import FacturasFxTab from './components/FacturasFxTab';
 import BslTab from './components/BslTab';
 import CatalogoPeriodosTab from './components/CatalogoPeriodosTab';
+import AperturaTab from './components/AperturaTab';
 import FinanceRecordModal from './components/FinanceRecordModal';
 
 const TABS = [
@@ -25,6 +27,7 @@ const TABS = [
   { id: 'tesoreria', label: 'Tesorería y Bancos', icon: Landmark },
   { id: 'facturas', label: 'Facturas Vivas y USD', icon: FileSpreadsheet },
   { id: 'bsl', label: 'Agencias Aduanales', icon: Ship },
+  { id: 'apertura', label: 'Apertura Contable', icon: Scale },
   { id: 'catalogo', label: 'Configuración y Catálogo', icon: Settings },
 ];
 
@@ -55,11 +58,16 @@ export default function ContabilidadPage() {
     bslMovements,
     warehousesById,
     distributorsById,
+    activeDistributors,
+    openingState,
+    openingPendingMigration,
     pendingCapture,
     refreshAll,
     runAccountingSetup,
     saveBankAccount,
     submitFinanceRecord,
+    loadOpeningStock,
+    saveOpening,
   } = useContabilidad();
 
   const [activeTab, setActiveTab] = useState('costos');
@@ -253,6 +261,24 @@ export default function ContabilidadPage() {
                   {holds.length}
                 </span>
               )}
+              {t.id === 'apertura' && openingState?.opening?.status === 'provisional' && (
+                <span
+                  className={`px-1.5 py-0.5 rounded-full text-[10px] font-black ${
+                    active ? 'bg-amber-400 text-slate-950' : 'bg-amber-100 text-amber-800'
+                  }`}
+                >
+                  Prov.
+                </span>
+              )}
+              {t.id === 'apertura' && openingState?.opening?.status === 'final' && (
+                <span
+                  className={`px-1.5 py-0.5 rounded-full text-[10px] font-black ${
+                    active ? 'bg-emerald-400 text-slate-950' : 'bg-emerald-100 text-emerald-800'
+                  }`}
+                >
+                  OK
+                </span>
+              )}
             </button>
           );
         })}
@@ -309,6 +335,22 @@ export default function ContabilidadPage() {
               canCapture={access.capture}
               hasOpenPeriods={hasOpenPeriods}
               onOpenCapture={handleOpenCapture}
+            />
+          )}
+          {activeTab === 'apertura' && (
+            <AperturaTab
+              openingState={openingState}
+              openingPendingMigration={openingPendingMigration}
+              banks={banks}
+              accounts={accounts}
+              openPeriods={openPeriods}
+              costs={costs}
+              activeDistributors={activeDistributors}
+              warehousesById={warehousesById}
+              canCapture={access.capture}
+              canApprove={access.approve}
+              onLoadOpeningStock={loadOpeningStock}
+              onSaveOpening={saveOpening}
             />
           )}
           {activeTab === 'catalogo' && (

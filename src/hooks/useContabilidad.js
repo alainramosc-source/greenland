@@ -10,6 +10,11 @@ import {
   matchesPendingFinanceRecord,
   isFinanceRejection,
 } from '@/lib/accounting-phase1.mjs';
+import {
+  fetchAllOpeningStock,
+  isPreCutoffError,
+  isOpeningRpcMissingError,
+} from '@/lib/accounting-opening.mjs';
 
 export function useContabilidad() {
   const supabase = useMemo(() => createClient(), []);
@@ -45,9 +50,19 @@ export function useContabilidad() {
   const [bslSummary, setBslSummary] = useState([]);
   const [bslMovements, setBslMovements] = useState([]);
 
-  // Reference lookups (public read-only for readable names in PRO layers)
+  // Opening balance state (070800)
+  const [openingState, setOpeningState] = useState({
+    opening: null,
+    inventory_active: false,
+    holds: 0,
+    warehouses: [],
+  });
+  const [openingPendingMigration, setOpeningPendingMigration] = useState(false);
+
+  // Reference lookups (public read-only for readable names in PRO layers & channel config)
   const [warehousesById, setWarehousesById] = useState({});
   const [distributorsById, setDistributorsById] = useState({});
+  const [activeDistributors, setActiveDistributors] = useState([]);
 
   // Pending uncertain finance_record attempt (persisted by user_id + company)
   const [pendingCapture, setPendingCapture] = useState(null);
@@ -118,6 +133,7 @@ export function useContabilidad() {
           allocRes,
           bslRes,
           bslMovRes,
+          openingRes,
           whRes,
           distRes,
         ] = await Promise.all([
@@ -135,8 +151,12 @@ export function useContabilidad() {
           fetchAllAccountingPages(supabase, 'finance_read', 'allocations'),
           fetchAllAccountingPages(supabase, 'finance_read', 'bsl'),
           fetchAllAccountingPages(supabase, 'finance_read', 'bsl_movements'),
+          supabase.rpc('opening_read'),
           supabase.from('warehouses').select('id, name'),
-          supabase.from('profiles').select('id, full_name').eq('role', 'distributor'),
+          supabase
+            .from('profiles')
+            .select('id, full_name, email, is_active')
+            .eq('role', 'distributor'),
         ]);
 
         const firstErr = [
@@ -182,11 +202,47 @@ export function useContabilidad() {
         setBslSummary(bslRes.data || []);
         setBslMovements(bslMovRes.data || []);
 
+        if (openingRes?.error) {
+          if (isOpeningRpcMissingError(openingRes.error)) {
+            setOpeningPendingMigration(true);
+            setOpeningState({
+              opening: null,
+              inventory_active: false,
+              holds: (holdsRes.data || []).length,
+              warehouses: [],
+            });
+          } else {
+            setOpeningPendingMigration(false);
+          }
+        } else if (openingRes?.data) {
+          setOpeningPendingMigration(false);
+          setOpeningState({
+            opening: openingRes.data.opening || null,
+            inventory_active: Boolean(openingRes.data.inventory_active),
+            holds: Number(openingRes.data.holds || 0),
+            warehouses: Array.isArray(openingRes.data.warehouses) ? openingRes.data.warehouses : [],
+          });
+        }
+
         if (whRes.data) {
           setWarehousesById(Object.fromEntries(whRes.data.map((w) => [w.id, w.name])));
         }
         if (distRes.data) {
-          setDistributorsById(Object.fromEntries(distRes.data.map((d) => [d.id, d.full_name])));
+          setDistributorsById(
+            Object.fromEntries(
+              distRes.data.map((d) => [d.id, d.full_name || d.email || d.id])
+            )
+          );
+          setActiveDistributors(
+            distRes.data
+              .filter((d) => d.is_active === true)
+              .sort((a, b) =>
+                String(a.full_name || a.email || '').localeCompare(
+                  String(b.full_name || b.email || ''),
+                  'es-MX'
+                )
+              )
+          );
         }
 
         // Hydrate any pending uncertain finance_record persisted in this browser session
@@ -381,6 +437,97 @@ export function useContabilidad() {
     [access.capture, access.user_id, organization?.company, supabase, loadAllData, checkFinanceRequestStatus]
   );
 
+  const loadOpeningStock = useCallback(
+    async (starts) => {
+      if (!access.read) {
+        return { ok: false, data: [], error: 'Sin acceso contable.', preCutoff: false };
+      }
+      const res = await fetchAllOpeningStock(supabase, starts);
+      if (res.error) {
+        return {
+          ok: false,
+          data: [],
+          error: res.error.message || 'No se pudo reconstruir el corte de existencias.',
+          preCutoff: isPreCutoffError(res.error),
+        };
+      }
+      return { ok: true, data: res.data || [], error: null, preCutoff: false };
+    },
+    [access.read, supabase]
+  );
+
+  const saveOpening = useCallback(
+    async (action, revision, data = {}) => {
+      if (!access.capture) {
+        return { ok: false, error: 'Tu usuario no cuenta con permiso de captura.' };
+      }
+      if (action !== 'provisional' && !access.approve) {
+        return { ok: false, error: 'Solo Dirección puede activar costos o certificar la apertura definitiva.' };
+      }
+      try {
+        const { data: resData, error } = await supabase.rpc('opening_save', {
+          p_action: action,
+          p_revision: revision,
+          p_data: data,
+        });
+        if (error) {
+          const msg = String(error.message || 'No se pudo guardar la apertura.');
+          // Reload server state so UI can compare revision before retrying
+          const latestRes = await supabase.rpc('opening_read');
+          let latest = null;
+          if (!latestRes.error && latestRes.data) {
+            latest = {
+              opening: latestRes.data.opening || null,
+              inventory_active: Boolean(latestRes.data.inventory_active),
+              holds: Number(latestRes.data.holds || 0),
+              warehouses: Array.isArray(latestRes.data.warehouses) ? latestRes.data.warehouses : [],
+            };
+            setOpeningState(latest);
+          }
+          const isConflict = msg.toLowerCase().includes('desactualizada');
+          return { ok: false, error: msg, conflict: isConflict, uncertain: false, latest };
+        }
+        if (resData) {
+          setOpeningState({
+            opening: resData.opening || null,
+            inventory_active: Boolean(resData.inventory_active),
+            holds: Number(resData.holds || 0),
+            warehouses: Array.isArray(resData.warehouses) ? resData.warehouses : [],
+          });
+        }
+        await loadAllData();
+        return { ok: true, data: resData || null };
+      } catch (err) {
+        // Network error / uncertain response: reload latest server opening to compare before retrying
+        let latest = null;
+        try {
+          const latestRes = await supabase.rpc('opening_read');
+          if (!latestRes.error && latestRes.data) {
+            latest = {
+              opening: latestRes.data.opening || null,
+              inventory_active: Boolean(latestRes.data.inventory_active),
+              holds: Number(latestRes.data.holds || 0),
+              warehouses: Array.isArray(latestRes.data.warehouses) ? latestRes.data.warehouses : [],
+            };
+            setOpeningState(latest);
+          }
+        } catch {
+          // Ignore follow-up read error
+        }
+        return {
+          ok: false,
+          error:
+            err?.message ||
+            'Se perdió la conexión al guardar la apertura. Recarga y compara la revisión actual antes de reintentar.',
+          conflict: false,
+          uncertain: true,
+          latest,
+        };
+      }
+    },
+    [access.capture, access.approve, supabase, loadAllData]
+  );
+
   const groupedTransactions = useMemo(
     () => groupBankTransactionsByRequest(transactions),
     [transactions]
@@ -433,10 +580,15 @@ export function useContabilidad() {
     bslMovements,
     warehousesById,
     distributorsById,
+    activeDistributors,
+    openingState,
+    openingPendingMigration,
     pendingCapture,
     refreshAll: loadAllData,
     runAccountingSetup,
     saveBankAccount,
     submitFinanceRecord,
+    loadOpeningStock,
+    saveOpening,
   };
 }

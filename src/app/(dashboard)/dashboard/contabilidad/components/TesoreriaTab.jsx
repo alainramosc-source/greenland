@@ -254,15 +254,58 @@ export default function TesoreriaTab({
                   )}
                 </div>
 
-                <div className="pt-2 border-t border-slate-100">
-                  <p className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
-                    Movimiento Neto Capturado
-                  </p>
-                  <p className="text-xl font-black text-slate-900 mt-0.5">
-                    {fmtCurr(b.net_movement, b.currency)}
-                  </p>
-                  <p className="text-[10px] text-slate-400 mt-1">
-                    Falta sumar apertura y conciliar extractos bancarios.
+                <div className="pt-2.5 border-t border-slate-100 space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
+                      Estado de Apertura
+                    </span>
+                    {b.opening_status === 'final' ? (
+                      <span className="px-2 py-0.5 rounded-full text-[10px] font-black bg-emerald-100 text-emerald-800 border border-emerald-200">
+                        Apertura Definitiva{b.opening_date ? ` · ${b.opening_date}` : ''}
+                      </span>
+                    ) : b.opening_status === 'provisional' ? (
+                      <span className="px-2 py-0.5 rounded-full text-[10px] font-black bg-amber-100 text-amber-800 border border-amber-200">
+                        Apertura Provisional{b.opening_date ? ` · ${b.opening_date}` : ''}
+                      </span>
+                    ) : (
+                      <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-slate-100 text-slate-500">
+                        Sin apertura
+                      </span>
+                    )}
+                  </div>
+
+                  <div className="space-y-1 text-xs">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-slate-500 font-semibold">Saldo inicial</span>
+                      <span className="font-mono font-bold text-slate-800">
+                        {b.opening_balance !== null && b.opening_balance !== undefined
+                          ? fmtCurr(b.opening_balance, b.currency)
+                          : 'Sin apertura'}
+                      </span>
+                    </div>
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-slate-500 font-semibold">
+                        Movimiento neto{b.opening_date ? ` (desde ${b.opening_date})` : ''}
+                      </span>
+                      <span className="font-mono font-bold text-slate-800">
+                        {fmtCurr(b.net_movement, b.currency)}
+                      </span>
+                    </div>
+                  </div>
+
+                  <div className="pt-1.5 border-t border-slate-100/80 flex items-baseline justify-between gap-2">
+                    <span className="text-[10px] font-extrabold uppercase tracking-wider text-slate-500">
+                      Saldo en Libros
+                    </span>
+                    <span className="text-lg font-black font-mono text-slate-900">
+                      {b.book_balance !== null && b.book_balance !== undefined
+                        ? fmtCurr(b.book_balance, b.currency)
+                        : 'Sin apertura'}
+                    </span>
+                  </div>
+
+                  <p className="text-[10px] text-slate-400">
+                    El saldo en libros no implica conciliación bancaria.
                   </p>
                 </div>
 
