@@ -1,3 +1,4 @@
+import { collectAccountingRows } from './accounting-pages.mjs';
 export const ACCOUNTING_PAGE_SIZE = 200;
 
 export const COST_HOLD_LABELS = {
@@ -107,27 +108,8 @@ export function getInitialOpenPeriodDay(periods = [], todayIso = null) {
  * until an incomplete page is returned, per CONTABILIDAD_2027_RPC_FASE1.md.
  */
 export async function fetchAllAccountingPages(supabase, rpcName, view, pageSize = ACCOUNTING_PAGE_SIZE) {
-  const limit = Math.min(Math.max(Number(pageSize) || 100, 1), 250);
-  const all = [];
-  let offset = 0;
-
-  while (true) {
-    const { data, error } = await supabase.rpc(rpcName, {
-      p_view: view,
-      p_limit: limit,
-      p_offset: offset,
-    });
-    if (error) {
-      return { data: all, error };
-    }
-    const page = Array.isArray(data) ? data : [];
-    all.push(...page);
-    if (page.length < limit) break;
-    offset += limit;
-    if (offset >= 50000) break;
-  }
-
-  return { data: all, error: null };
+  return collectAccountingRows((limit, offset) =>
+    supabase.rpc(rpcName, { p_view: view, p_limit: limit, p_offset: offset }), pageSize);
 }
 
 /**

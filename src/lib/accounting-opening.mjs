@@ -1,3 +1,4 @@
+import { collectAccountingRows } from './accounting-pages.mjs';
 import { round2, round8 } from './accounting-phase1.mjs';
 
 export const OPENING_LINE_SECTIONS = [
@@ -24,27 +25,8 @@ export async function fetchAllOpeningStock(supabase, starts, pageSize = OPENING_
   if (!starts) {
     return { data: [], error: { message: 'Selecciona primero la fecha de apertura.' } };
   }
-  const limit = Math.min(Math.max(Number(pageSize) || 100, 1), 250);
-  const all = [];
-  let offset = 0;
-
-  while (true) {
-    const { data, error } = await supabase.rpc('opening_stock', {
-      p_starts: starts,
-      p_limit: limit,
-      p_offset: offset,
-    });
-    if (error) {
-      return { data: all, error };
-    }
-    const page = Array.isArray(data) ? data : [];
-    all.push(...page);
-    if (page.length < limit) break;
-    offset += limit;
-    if (offset >= 50000) break;
-  }
-
-  return { data: all, error: null };
+  return collectAccountingRows((limit, offset) =>
+    supabase.rpc('opening_stock', { p_starts: starts, p_limit: limit, p_offset: offset }), pageSize);
 }
 
 /**

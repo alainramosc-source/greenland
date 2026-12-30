@@ -1,6 +1,7 @@
 'use client';
 import { useState, useEffect, useCallback, useMemo } from 'react';
 import { createClient } from '@/utils/supabase/client';
+import { fetchAccountingDirectory } from '@/lib/accounting-pages.mjs';
 import {
   fetchAllAccountingPages,
   groupBankTransactionsByRequest,
@@ -15,6 +16,10 @@ import {
   isPreCutoffError,
   isOpeningRpcMissingError,
 } from '@/lib/accounting-opening.mjs';
+import {
+  isFxRpcMissingError,
+  isFxMissingOpeningError,
+} from '@/lib/accounting-fx.mjs';
 
 export function useContabilidad() {
   const supabase = useMemo(() => createClient(), []);
@@ -152,11 +157,11 @@ export function useContabilidad() {
           fetchAllAccountingPages(supabase, 'finance_read', 'bsl'),
           fetchAllAccountingPages(supabase, 'finance_read', 'bsl_movements'),
           supabase.rpc('opening_read'),
-          supabase.from('warehouses').select('id, name'),
-          supabase
+          fetchAccountingDirectory(() => supabase.from('warehouses').select('id, name')),
+          fetchAccountingDirectory(() => supabase
             .from('profiles')
             .select('id, full_name, email, is_active')
-            .eq('role', 'distributor'),
+            .eq('role', 'distributor')),
         ]);
 
         const firstErr = [
@@ -174,6 +179,9 @@ export function useContabilidad() {
           allocRes.error,
           bslRes.error,
           bslMovRes.error,
+          whRes.error,
+          distRes.error,
+          openingRes.error && !isOpeningRpcMissingError(openingRes.error) ? openingRes.error : null,
         ].find(Boolean);
 
         if (firstErr) {
@@ -181,8 +189,9 @@ export function useContabilidad() {
           if (msg.toLowerCase().includes('could not find the function')) {
             setMigrationsPending(true);
           } else {
-            setErrorMessage(msg);
+            setErrorMessage('No se completó la actualización. Se conservan los últimos datos cargados. ' + msg);
           }
+          return;
         }
 
         const orgRow = Array.isArray(orgRes.data) && orgRes.data.length > 0 ? orgRes.data[0] : null;
@@ -528,6 +537,94 @@ export function useContabilidad() {
     [access.capture, access.approve, supabase, loadAllData]
   );
 
+  const loadFxObligations = useCallback(
+    async (day) => {
+      if (!access.read) {
+        return { ok: false, data: null, error: 'Sin acceso contable.', rpcMissing: false };
+      }
+      if (!day) {
+        return { ok: false, data: null, error: 'Selecciona una fecha de aplicación.', rpcMissing: false };
+      }
+      try {
+        const { data, error } = await supabase.rpc('fx_obligations', { p_day: day });
+        if (error) {
+          return {
+            ok: false,
+            data: null,
+            error: error.message || 'No se pudo consultar el tipo de cambio de obligaciones.',
+            rpcMissing: isFxRpcMissingError(error),
+          };
+        }
+        return { ok: true, data, error: null, rpcMissing: false };
+      } catch (err) {
+        return { ok: false, data: null, error: err?.message || 'Error de conexión.', rpcMissing: false };
+      }
+    },
+    [access.read, supabase]
+  );
+
+  const loadFxHistory = useCallback(
+    async (from, to) => {
+      if (!access.read) {
+        return { ok: false, data: [], error: 'Sin acceso contable.', rpcMissing: false };
+      }
+      try {
+        const { data, error } = await supabase.rpc('fx_history', { p_from: from, p_to: to });
+        if (error) {
+          return {
+            ok: false,
+            data: [],
+            error: error.message || 'No se pudo consultar el histórico de tipos de cambio.',
+            rpcMissing: isFxRpcMissingError(error),
+          };
+        }
+        return { ok: true, data: Array.isArray(data) ? data : [], error: null, rpcMissing: false };
+      } catch (err) {
+        return { ok: false, data: [], error: err?.message || 'Error de conexión.', rpcMissing: false };
+      }
+    },
+    [access.read, supabase]
+  );
+
+  const loadFxPreview = useCallback(
+    async (day, closeId = null) => {
+      if (!access.read) {
+        return {
+          ok: false,
+          data: null,
+          error: 'Sin acceso contable.',
+          rpcMissing: false,
+          missingOpening: false,
+        };
+      }
+      try {
+        const { data, error } = await supabase.rpc('fx_preview', {
+          p_day: day,
+          p_close_id: closeId === '' || closeId === undefined ? null : closeId,
+        });
+        if (error) {
+          return {
+            ok: false,
+            data: null,
+            error: error.message || 'No se pudo calcular la simulación multidivisa.',
+            rpcMissing: isFxRpcMissingError(error),
+            missingOpening: isFxMissingOpeningError(error),
+          };
+        }
+        return { ok: true, data, error: null, rpcMissing: false, missingOpening: false };
+      } catch (err) {
+        return {
+          ok: false,
+          data: null,
+          error: err?.message || 'Error de conexión.',
+          rpcMissing: false,
+          missingOpening: false,
+        };
+      }
+    },
+    [access.read, supabase]
+  );
+
   const groupedTransactions = useMemo(
     () => groupBankTransactionsByRequest(transactions),
     [transactions]
@@ -590,5 +687,8 @@ export function useContabilidad() {
     submitFinanceRecord,
     loadOpeningStock,
     saveOpening,
+    loadFxObligations,
+    loadFxHistory,
+    loadFxPreview,
   };
 }

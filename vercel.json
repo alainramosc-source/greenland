@@ -2,6 +2,10 @@
   "framework": "nextjs",
   "crons": [
     {
+      "path": "/api/contabilidad/banxico",
+      "schedule": "15 13,22 * * *"
+    },
+    {
       "path": "/api/inbox/push/dispatch",
       "schedule": "*/5 * * * *"
     },

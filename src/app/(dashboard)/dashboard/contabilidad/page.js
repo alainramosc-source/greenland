@@ -7,6 +7,7 @@ import {
   Ship,
   Settings,
   Scale,
+  DollarSign,
   RefreshCw,
   ShieldCheck,
   Lock,
@@ -20,12 +21,14 @@ import FacturasFxTab from './components/FacturasFxTab';
 import BslTab from './components/BslTab';
 import CatalogoPeriodosTab from './components/CatalogoPeriodosTab';
 import AperturaTab from './components/AperturaTab';
+import MultidivisaTab from './components/MultidivisaTab';
 import FinanceRecordModal from './components/FinanceRecordModal';
 
 const TABS = [
   { id: 'costos', label: 'Inteligencia de Costos', icon: BarChart2 },
   { id: 'tesoreria', label: 'Tesorería y Bancos', icon: Landmark },
   { id: 'facturas', label: 'Facturas Vivas y USD', icon: FileSpreadsheet },
+  { id: 'multidivisa', label: 'Multidivisa y Banxico', icon: DollarSign },
   { id: 'bsl', label: 'Agencias Aduanales', icon: Ship },
   { id: 'apertura', label: 'Apertura Contable', icon: Scale },
   { id: 'catalogo', label: 'Configuración y Catálogo', icon: Settings },
@@ -68,6 +71,9 @@ export default function ContabilidadPage() {
     submitFinanceRecord,
     loadOpeningStock,
     saveOpening,
+    loadFxObligations,
+    loadFxHistory,
+    loadFxPreview,
   } = useContabilidad();
 
   const [activeTab, setActiveTab] = useState('costos');
@@ -324,6 +330,16 @@ export default function ContabilidadPage() {
               canCapture={access.capture}
               hasOpenPeriods={hasOpenPeriods}
               onOpenCapture={handleOpenCapture}
+            />
+          )}
+          {activeTab === 'multidivisa' && (
+            <MultidivisaTab
+              openingState={openingState}
+              banksByCode={banksByCode}
+              allocations={allocations}
+              onLoadFxObligations={loadFxObligations}
+              onLoadFxHistory={loadFxHistory}
+              onLoadFxPreview={loadFxPreview}
             />
           )}
           {activeTab === 'bsl' && (
