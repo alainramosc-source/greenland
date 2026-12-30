@@ -20,6 +20,11 @@ import {
   isFxRpcMissingError,
   isFxMissingOpeningError,
 } from '@/lib/accounting-fx.mjs';
+import {
+  FISCAL_PAGE_SIZE,
+  buildFiscalFiltersPayload,
+  isFiscalRpcMissingError,
+} from '@/lib/accounting-fiscal-vault.mjs';
 
 export function useContabilidad() {
   const supabase = useMemo(() => createClient(), []);
@@ -625,6 +630,150 @@ export function useContabilidad() {
     [access.read, supabase]
   );
 
+  const loadFiscalDocuments = useCallback(
+    async (filters = {}, cursor = null, limit = FISCAL_PAGE_SIZE) => {
+      if (!access.read) {
+        return { ok: false, items: [], nextCursor: null, error: 'Sin acceso contable.', rpcMissing: false };
+      }
+      try {
+        const { data, error } = await supabase.rpc('fiscal_documents', {
+          p_filters: buildFiscalFiltersPayload(filters),
+          p_cursor: cursor || null,
+          p_limit: Math.min(Math.max(Number(limit) || FISCAL_PAGE_SIZE, 1), 100),
+        });
+        if (error) {
+          return {
+            ok: false,
+            items: [],
+            nextCursor: null,
+            error: error.message || 'No se pudieron consultar los comprobantes fiscales.',
+            rpcMissing: isFiscalRpcMissingError(error),
+          };
+        }
+        return {
+          ok: true,
+          items: Array.isArray(data?.items) ? data.items : [],
+          nextCursor: data?.next_cursor ?? null,
+          firstCursor: data?.first_cursor ?? null,
+          summary: data?.summary ?? null,
+          error: null,
+          rpcMissing: false,
+        };
+      } catch (err) {
+        return { ok: false, items: [], nextCursor: null, error: err?.message || 'Error de conexión.', rpcMissing: false };
+      }
+    },
+    [access.read, supabase]
+  );
+
+  const loadFiscalSummary = useCallback(
+    async (filters = {}) => {
+      if (!access.read) {
+        return { ok: false, data: null, error: 'Sin acceso contable.', rpcMissing: false };
+      }
+      try {
+        const { data, error } = await supabase.rpc('fiscal_summary', {
+          p_filters: buildFiscalFiltersPayload(filters),
+        });
+        if (error) {
+          return {
+            ok: false,
+            data: null,
+            error: error.message || 'No se pudo consultar el resumen fiscal.',
+            rpcMissing: isFiscalRpcMissingError(error),
+          };
+        }
+        return { ok: true, data: data || null, error: null, rpcMissing: false };
+      } catch (err) {
+        return { ok: false, data: null, error: err?.message || 'Error de conexión.', rpcMissing: false };
+      }
+    },
+    [access.read, supabase]
+  );
+
+  const loadFiscalDocument = useCallback(
+    async (uuid) => {
+      if (!access.read) {
+        return { ok: false, data: null, error: 'Sin acceso contable.', rpcMissing: false };
+      }
+      if (!uuid) {
+        return { ok: false, data: null, error: 'Falta UUID del comprobante.', rpcMissing: false };
+      }
+      try {
+        const { data, error } = await supabase.rpc('fiscal_document', { p_uuid: uuid });
+        if (error) {
+          return {
+            ok: false,
+            data: null,
+            error: error.message || 'No se pudo cargar el detalle del comprobante.',
+            rpcMissing: isFiscalRpcMissingError(error),
+          };
+        }
+        return { ok: true, data: data || null, error: null, rpcMissing: false };
+      } catch (err) {
+        return { ok: false, data: null, error: err?.message || 'Error de conexión.', rpcMissing: false };
+      }
+    },
+    [access.read, supabase]
+  );
+
+  const importFiscalFiles = useCallback(
+    async (files = [], requestId) => {
+      if (!access.capture) {
+        return { ok: false, data: null, error: 'Tu usuario no cuenta con permiso de captura.', routeMissing: false, uncertain: false };
+      }
+      if (!requestId) {
+        return { ok: false, data: null, error: 'Falta identificador estable de solicitud (request_id).', routeMissing: false, uncertain: false };
+      }
+      try {
+        const formData = new FormData();
+        formData.append('request_id', requestId);
+        for (const file of files) {
+          formData.append('files', file, file.name);
+        }
+        const response = await fetch('/api/contabilidad/boveda/importar', {
+          method: 'POST',
+          body: formData,
+          credentials: 'same-origin',
+        });
+        if (response.status === 404 || response.status === 405) {
+          return {
+            ok: false,
+            data: null,
+            error: 'El endpoint de importación XML aún no está desplegado en el servidor.',
+            routeMissing: true,
+            uncertain: false,
+          };
+        }
+        let body = null;
+        try {
+          body = await response.json();
+        } catch {
+          body = null;
+        }
+        if (!response.ok) {
+          return {
+            ok: false,
+            data: body,
+            error: body?.error || `Error al importar comprobantes (HTTP ${response.status}).`,
+            routeMissing: false,
+            uncertain: response.status >= 500,
+          };
+        }
+        return { ok: true, data: body, error: null, routeMissing: false, uncertain: false };
+      } catch (err) {
+        return {
+          ok: false,
+          data: null,
+          error: err?.message || 'Se perdió la conexión durante la carga. Puedes reintentar con el mismo folio para recuperar sin duplicar.',
+          routeMissing: false,
+          uncertain: true,
+        };
+      }
+    },
+    [access.capture]
+  );
+
   const groupedTransactions = useMemo(
     () => groupBankTransactionsByRequest(transactions),
     [transactions]
@@ -690,5 +839,9 @@ export function useContabilidad() {
     loadFxObligations,
     loadFxHistory,
     loadFxPreview,
+    loadFiscalDocuments,
+    loadFiscalSummary,
+    loadFiscalDocument,
+    importFiscalFiles,
   };
 }

@@ -8,6 +8,7 @@ import {
   Settings,
   Scale,
   DollarSign,
+  FileCode2,
   RefreshCw,
   ShieldCheck,
   Lock,
@@ -22,16 +23,18 @@ import BslTab from './components/BslTab';
 import CatalogoPeriodosTab from './components/CatalogoPeriodosTab';
 import AperturaTab from './components/AperturaTab';
 import MultidivisaTab from './components/MultidivisaTab';
+import BovedaFiscalTab from './components/BovedaFiscalTab';
 import FinanceRecordModal from './components/FinanceRecordModal';
 
 const TABS = [
-  { id: 'costos', label: 'Inteligencia de Costos', icon: BarChart2 },
-  { id: 'tesoreria', label: 'Tesorería y Bancos', icon: Landmark },
-  { id: 'facturas', label: 'Facturas Vivas y USD', icon: FileSpreadsheet },
+  { id: 'costos', label: 'Costos', icon: BarChart2 },
+  { id: 'tesoreria', label: 'Tesorería', icon: Landmark },
+  { id: 'facturas', label: 'Facturas y USD', icon: FileSpreadsheet },
   { id: 'multidivisa', label: 'Multidivisa y Banxico', icon: DollarSign },
+  { id: 'boveda', label: 'Bóveda XML', icon: FileCode2 },
   { id: 'bsl', label: 'Agencias Aduanales', icon: Ship },
-  { id: 'apertura', label: 'Apertura Contable', icon: Scale },
-  { id: 'catalogo', label: 'Configuración y Catálogo', icon: Settings },
+  { id: 'apertura', label: 'Apertura', icon: Scale },
+  { id: 'catalogo', label: 'Configuración', icon: Settings },
 ];
 
 export default function ContabilidadPage() {
@@ -74,6 +77,10 @@ export default function ContabilidadPage() {
     loadFxObligations,
     loadFxHistory,
     loadFxPreview,
+    loadFiscalDocuments,
+    loadFiscalSummary,
+    loadFiscalDocument,
+    importFiscalFiles,
   } = useContabilidad();
 
   const [activeTab, setActiveTab] = useState('costos');
@@ -241,7 +248,7 @@ export default function ContabilidadPage() {
       )}
 
       {/* Navigation Tabs */}
-      <div className="bg-white/70 backdrop-blur-md border border-slate-200/80 p-1.5 rounded-2xl shadow-xs flex items-center gap-1 overflow-x-auto">
+      <div className="bg-white/70 backdrop-blur-md border border-slate-200/80 p-1.5 rounded-2xl shadow-xs flex flex-wrap items-center gap-1">
         {TABS.map((t) => {
           const Icon = t.icon;
           const active = activeTab === t.id;
@@ -250,7 +257,7 @@ export default function ContabilidadPage() {
               key={t.id}
               type="button"
               onClick={() => setActiveTab(t.id)}
-              className={`flex items-center gap-2 px-4 py-2.5 rounded-xl text-xs font-extrabold whitespace-nowrap transition-all cursor-pointer border-none ${
+              className={`flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-extrabold whitespace-nowrap transition-all cursor-pointer border-none ${
                 active
                   ? 'bg-slate-900 text-white shadow-sm'
                   : 'bg-transparent text-slate-600 hover:bg-slate-100 hover:text-slate-900'
@@ -340,6 +347,15 @@ export default function ContabilidadPage() {
               onLoadFxObligations={loadFxObligations}
               onLoadFxHistory={loadFxHistory}
               onLoadFxPreview={loadFxPreview}
+            />
+          )}
+          {activeTab === 'boveda' && (
+            <BovedaFiscalTab
+              canCapture={access.capture}
+              onLoadFiscalDocuments={loadFiscalDocuments}
+              onLoadFiscalSummary={loadFiscalSummary}
+              onLoadFiscalDocument={loadFiscalDocument}
+              onImportFiscalFiles={importFiscalFiles}
             />
           )}
           {activeTab === 'bsl' && (
