@@ -1,0 +1,442 @@
+'use client';
+import { useState, useEffect, useCallback, useMemo } from 'react';
+import { createClient } from '@/utils/supabase/client';
+import {
+  fetchAllAccountingPages,
+  groupBankTransactionsByRequest,
+  loadPendingFinanceRequest,
+  savePendingFinanceRequest,
+  clearPendingFinanceRequest,
+  matchesPendingFinanceRecord,
+  isFinanceRejection,
+} from '@/lib/accounting-phase1.mjs';
+
+export function useContabilidad() {
+  const supabase = useMemo(() => createClient(), []);
+
+  const [access, setAccess] = useState({
+    read: false,
+    capture: false,
+    write: false,
+    approve: false,
+    user_id: null,
+  });
+  const [checkingAccess, setCheckingAccess] = useState(true);
+  const [migrationsPending, setMigrationsPending] = useState(false);
+
+  const [loading, setLoading] = useState(false);
+  const [errorMessage, setErrorMessage] = useState(null);
+
+  // Dashboard views (070600)
+  const [organization, setOrganization] = useState(null);
+  const [accounts, setAccounts] = useState([]);
+  const [mappings, setMappings] = useState([]);
+  const [periods, setPeriods] = useState([]);
+  const [costs, setCosts] = useState([]);
+  const [holds, setHolds] = useState([]);
+  const [exceptions, setExceptions] = useState([]);
+
+  // Treasury views (070700)
+  const [banks, setBanks] = useState([]);
+  const [transactions, setTransactions] = useState([]);
+  const [fxPurchases, setFxPurchases] = useState([]);
+  const [invoices, setInvoices] = useState([]);
+  const [allocations, setAllocations] = useState([]);
+  const [bslSummary, setBslSummary] = useState([]);
+  const [bslMovements, setBslMovements] = useState([]);
+
+  // Reference lookups (public read-only for readable names in PRO layers)
+  const [warehousesById, setWarehousesById] = useState({});
+  const [distributorsById, setDistributorsById] = useState({});
+
+  // Pending uncertain finance_record attempt (persisted by user_id + company)
+  const [pendingCapture, setPendingCapture] = useState(null);
+
+  const getStorage = () => (typeof window !== 'undefined' ? window.sessionStorage : null);
+
+  const checkAccess = useCallback(async () => {
+    setCheckingAccess(true);
+    setMigrationsPending(false);
+    try {
+      if (
+        typeof window !== 'undefined' &&
+        (sessionStorage.getItem('test_view_role') === 'distributor' ||
+          sessionStorage.getItem('test_view_role') === 'supplier')
+      ) {
+        const empty = { read: false, capture: false, write: false, approve: false, user_id: null };
+        setAccess(empty);
+        return empty;
+      }
+
+      const { data, error } = await supabase.rpc('accounting_access');
+      if (error) {
+        const msg = String(error.message || '').toLowerCase();
+        if (msg.includes('could not find the function') || msg.includes('accounting_access')) {
+          setMigrationsPending(true);
+        }
+        const empty = { read: false, capture: false, write: false, approve: false, user_id: null };
+        setAccess(empty);
+        return empty;
+      }
+
+      const parsed = {
+        read: data?.read === true,
+        capture: data?.capture === true || data?.write === true,
+        write: data?.write === true || data?.capture === true,
+        approve: data?.approve === true,
+        user_id: data?.user_id || null,
+      };
+      setAccess(parsed);
+      return parsed;
+    } catch {
+      const empty = { read: false, capture: false, write: false, approve: false, user_id: null };
+      setAccess(empty);
+      return empty;
+    } finally {
+      setCheckingAccess(false);
+    }
+  }, [supabase]);
+
+  const loadAllData = useCallback(
+    async (accessOverride = null) => {
+      const activeAccess = accessOverride || access;
+      setLoading(true);
+      setErrorMessage(null);
+      try {
+        const [
+          orgRes,
+          accRes,
+          mapRes,
+          perRes,
+          costsRes,
+          holdsRes,
+          excRes,
+          banksRes,
+          txRes,
+          fxRes,
+          invRes,
+          allocRes,
+          bslRes,
+          bslMovRes,
+          whRes,
+          distRes,
+        ] = await Promise.all([
+          fetchAllAccountingPages(supabase, 'accounting_dashboard', 'organization'),
+          fetchAllAccountingPages(supabase, 'accounting_dashboard', 'accounts'),
+          fetchAllAccountingPages(supabase, 'accounting_dashboard', 'mappings'),
+          fetchAllAccountingPages(supabase, 'accounting_dashboard', 'periods'),
+          fetchAllAccountingPages(supabase, 'accounting_dashboard', 'costs'),
+          fetchAllAccountingPages(supabase, 'accounting_dashboard', 'holds'),
+          fetchAllAccountingPages(supabase, 'accounting_dashboard', 'exceptions'),
+          fetchAllAccountingPages(supabase, 'finance_read', 'banks'),
+          fetchAllAccountingPages(supabase, 'finance_read', 'transactions'),
+          fetchAllAccountingPages(supabase, 'finance_read', 'fx_purchases'),
+          fetchAllAccountingPages(supabase, 'finance_read', 'invoices'),
+          fetchAllAccountingPages(supabase, 'finance_read', 'allocations'),
+          fetchAllAccountingPages(supabase, 'finance_read', 'bsl'),
+          fetchAllAccountingPages(supabase, 'finance_read', 'bsl_movements'),
+          supabase.from('warehouses').select('id, name'),
+          supabase.from('profiles').select('id, full_name').eq('role', 'distributor'),
+        ]);
+
+        const firstErr = [
+          orgRes.error,
+          accRes.error,
+          mapRes.error,
+          perRes.error,
+          costsRes.error,
+          holdsRes.error,
+          excRes.error,
+          banksRes.error,
+          txRes.error,
+          fxRes.error,
+          invRes.error,
+          allocRes.error,
+          bslRes.error,
+          bslMovRes.error,
+        ].find(Boolean);
+
+        if (firstErr) {
+          const msg = String(firstErr.message || '');
+          if (msg.toLowerCase().includes('could not find the function')) {
+            setMigrationsPending(true);
+          } else {
+            setErrorMessage(msg);
+          }
+        }
+
+        const orgRow = Array.isArray(orgRes.data) && orgRes.data.length > 0 ? orgRes.data[0] : null;
+        setOrganization(orgRow);
+        setAccounts(accRes.data || []);
+        setMappings(mapRes.data || []);
+        setPeriods(perRes.data || []);
+        setCosts(costsRes.data || []);
+        setHolds(holdsRes.data || []);
+        setExceptions(excRes.data || []);
+
+        setBanks(banksRes.data || []);
+        setTransactions(txRes.data || []);
+        setFxPurchases(fxRes.data || []);
+        setInvoices(invRes.data || []);
+        setAllocations(allocRes.data || []);
+        setBslSummary(bslRes.data || []);
+        setBslMovements(bslMovRes.data || []);
+
+        if (whRes.data) {
+          setWarehousesById(Object.fromEntries(whRes.data.map((w) => [w.id, w.name])));
+        }
+        if (distRes.data) {
+          setDistributorsById(Object.fromEntries(distRes.data.map((d) => [d.id, d.full_name])));
+        }
+
+        // Hydrate any pending uncertain finance_record persisted in this browser session
+        if (activeAccess.capture && activeAccess.user_id && orgRow?.company) {
+          const stored = loadPendingFinanceRequest(
+            getStorage(),
+            activeAccess.user_id,
+            orgRow.company
+          );
+          if (stored) {
+            const { data: statusData, error: statusErr } = await supabase.rpc(
+              'finance_request_status',
+              { p_request_id: stored.requestId }
+            );
+            if (!statusErr && matchesPendingFinanceRecord(statusData, stored.args)) {
+              clearPendingFinanceRequest(getStorage(), activeAccess.user_id, orgRow.company);
+              setPendingCapture(null);
+            } else {
+              setPendingCapture(stored);
+            }
+          } else {
+            setPendingCapture(null);
+          }
+        }
+      } catch (err) {
+        setErrorMessage(err?.message || 'Error al cargar los datos contables.');
+      } finally {
+        setLoading(false);
+      }
+    },
+    [supabase, access]
+  );
+
+  useEffect(() => {
+    let active = true;
+    (async () => {
+      const perms = await checkAccess();
+      if (active && perms.read) {
+        await loadAllData(perms);
+      }
+    })();
+    return () => {
+      active = false;
+    };
+  }, [checkAccess]);
+
+  const runAccountingSetup = useCallback(
+    async (action, data) => {
+      if (!access.capture) {
+        return { ok: false, error: 'Tu usuario no cuenta con permiso de configuración.' };
+      }
+      try {
+        const { data: resData, error } = await supabase.rpc('accounting_setup', {
+          p_action: action,
+          p_data: data,
+        });
+        if (error) {
+          return { ok: false, error: error.message || 'No se pudo guardar la configuración.' };
+        }
+        await loadAllData();
+        return { ok: true, data: resData };
+      } catch (err) {
+        return { ok: false, error: err?.message || 'Error de conexión al guardar configuración.' };
+      }
+    },
+    [access.capture, supabase, loadAllData]
+  );
+
+  const saveBankAccount = useCallback(
+    async (action, data) => {
+      if (!access.capture) {
+        return { ok: false, error: 'Tu usuario no cuenta con permiso para administrar bancos.' };
+      }
+      try {
+        const { data: resData, error } = await supabase.rpc('finance_bank_save', {
+          p_action: action,
+          p_data: data,
+        });
+        if (error) {
+          return { ok: false, error: error.message || 'No se pudo guardar la cuenta bancaria.' };
+        }
+        await loadAllData();
+        return { ok: true, data: resData };
+      } catch (err) {
+        return { ok: false, error: err?.message || 'Error de conexión al guardar banco.' };
+      }
+    },
+    [access.capture, supabase, loadAllData]
+  );
+
+  const checkFinanceRequestStatus = useCallback(
+    async (requestId) => {
+      try {
+        const { data, error } = await supabase.rpc('finance_request_status', {
+          p_request_id: requestId,
+        });
+        if (error) return { ok: false, error: error.message, data: null };
+        return { ok: true, error: null, data };
+      } catch (err) {
+        return { ok: false, error: err?.message || 'Error de conexión', data: null };
+      }
+    },
+    [supabase]
+  );
+
+  const submitFinanceRecord = useCallback(
+    async (args) => {
+      if (!access.capture) {
+        return { ok: false, uncertain: false, error: 'Tu usuario no tiene permiso de captura.' };
+      }
+      if (!access.user_id || !organization?.company) {
+        return {
+          ok: false,
+          uncertain: false,
+          error: 'Configura primero la empresa antes de registrar movimientos.',
+        };
+      }
+
+      const record = {
+        requestId: args.p_request_id,
+        args,
+        savedAt: new Date().toISOString(),
+      };
+
+      // Persist all 4 arguments BEFORE calling finance_record. If browser storage fails, abort!
+      if (!savePendingFinanceRequest(getStorage(), access.user_id, organization.company, record)) {
+        return {
+          ok: false,
+          uncertain: false,
+          error:
+            'No se pudo resguardar el intento en el navegador. La operación no se envió; revisa el almacenamiento de tu navegador.',
+        };
+      }
+      setPendingCapture(record);
+
+      try {
+        const { data, error } = await supabase.rpc('finance_record', args);
+        if (!error && data?.id) {
+          clearPendingFinanceRequest(getStorage(), access.user_id, organization.company);
+          setPendingCapture(null);
+          await loadAllData();
+          return { ok: true, uncertain: false, id: data.id, replayed: Boolean(data.replayed) };
+        }
+
+        // Check server via finance_request_status before deciding if it committed or failed cleanly
+        const statusCheck = await checkFinanceRequestStatus(args.p_request_id);
+        if (statusCheck.ok && matchesPendingFinanceRecord(statusCheck.data, args)) {
+          clearPendingFinanceRequest(getStorage(), access.user_id, organization.company);
+          setPendingCapture(null);
+          await loadAllData();
+          return {
+            ok: true,
+            uncertain: false,
+            id: statusCheck.data.id,
+            replayed: true,
+            recovered: true,
+          };
+        }
+
+        const msg = String(error?.message || 'No se confirmó el registro.');
+        if (isFinanceRejection(error) && !msg.toLowerCase().includes('reutilizada') &&
+            statusCheck.ok && statusCheck.data?.status === 'unconfirmed') {
+          // Definitive server-side validation rejection (no commit). Keep requestId safe to clear.
+          clearPendingFinanceRequest(getStorage(), access.user_id, organization.company);
+          setPendingCapture(null);
+          return { ok: false, uncertain: false, error: msg };
+        }
+
+        // Uncertain: keep locked in sessionStorage + state!
+        return { ok: false, uncertain: true, error: msg };
+      } catch (err) {
+        const statusCheck = await checkFinanceRequestStatus(args.p_request_id);
+        if (statusCheck.ok && matchesPendingFinanceRecord(statusCheck.data, args)) {
+          clearPendingFinanceRequest(getStorage(), access.user_id, organization.company);
+          setPendingCapture(null);
+          await loadAllData();
+          return {
+            ok: true,
+            uncertain: false,
+            id: statusCheck.data.id,
+            replayed: true,
+            recovered: true,
+          };
+        }
+        return {
+          ok: false,
+          uncertain: true,
+          error: err?.message || 'Se perdió la conexión durante el envío.',
+        };
+      }
+    },
+    [access.capture, access.user_id, organization?.company, supabase, loadAllData, checkFinanceRequestStatus]
+  );
+
+  const groupedTransactions = useMemo(
+    () => groupBankTransactionsByRequest(transactions),
+    [transactions]
+  );
+
+  const openInvoices = useMemo(
+    () => (invoices || []).filter((inv) => Number(inv.outstanding || 0) > 0),
+    [invoices]
+  );
+
+  const activeBanks = useMemo(
+    () => (banks || []).filter((b) => b.is_active),
+    [banks]
+  );
+
+  const openPeriods = useMemo(
+    () => (periods || []).filter((p) => p.closed === false),
+    [periods]
+  );
+
+  const banksByCode = useMemo(
+    () => Object.fromEntries((banks || []).map((b) => [b.code, b])),
+    [banks]
+  );
+
+  return {
+    access,
+    checkingAccess,
+    migrationsPending,
+    loading,
+    errorMessage,
+    organization,
+    accounts,
+    mappings,
+    periods,
+    openPeriods,
+    costs,
+    holds,
+    exceptions,
+    banks,
+    activeBanks,
+    banksByCode,
+    transactions,
+    groupedTransactions,
+    fxPurchases,
+    invoices,
+    openInvoices,
+    allocations,
+    bslSummary,
+    bslMovements,
+    warehousesById,
+    distributorsById,
+    pendingCapture,
+    refreshAll: loadAllData,
+    runAccountingSetup,
+    saveBankAccount,
+    submitFinanceRecord,
+  };
+}

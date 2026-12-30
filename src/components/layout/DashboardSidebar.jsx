@@ -3,7 +3,7 @@ import { disableInboxPush } from '@/lib/inbox-push-browser';
 import Link from 'next/link';
 import { usePathname, useRouter } from 'next/navigation';
 import { useState, useEffect } from 'react';
-import { LayoutDashboard, ShoppingCart, Package, FileText, Users, LogOut, BarChart3, Grid, Shield, ShieldCheck, MapPin, DollarSign, CreditCard, ScrollText, ClipboardCheck, Eye, EyeOff, ArrowLeft, MessageSquare, Truck, FileBox, FolderOpen, Globe, Factory, Box, Container, ShoppingBag, Tag, FileSpreadsheet, Recycle, Wallet, TrendingUp } from 'lucide-react';
+import { LayoutDashboard, ShoppingCart, Package, FileText, Users, LogOut, BarChart3, Grid, Shield, ShieldCheck, MapPin, DollarSign, CreditCard, ScrollText, ClipboardCheck, Eye, EyeOff, ArrowLeft, MessageSquare, Truck, FileBox, FolderOpen, Globe, Factory, Box, Container, ShoppingBag, Tag, FileSpreadsheet, Recycle, Wallet, TrendingUp, Landmark } from 'lucide-react';
 import { createClient } from '@/utils/supabase/client';
 
 const DashboardSidebar = ({ isOpen, onClose, userRole, actualRole, subRole, isManufacturer = false }) => {
@@ -18,9 +18,29 @@ const DashboardSidebar = ({ isOpen, onClose, userRole, actualRole, subRole, isMa
   const [selectedMfgId, setSelectedMfgId] = useState('');
   const [isImpersonating, setIsImpersonating] = useState(false);
   const [impersonatedName, setImpersonatedName] = useState('');
+  const [canReadAccounting, setCanReadAccounting] = useState(false);
 
   const isSuperAdmin = actualRole === 'admin' && subRole === 'super_admin';
   const isDistributorPro = userRole === 'distributor' && subRole === 'distributor_pro';
+
+  // Check individual accounting_access() RPC (fail-closed false on error or impersonation)
+  useEffect(() => {
+    if (userRole !== 'admin') {
+      setCanReadAccounting(false);
+      return;
+    }
+    let active = true;
+    (async () => {
+      try {
+        const { data, error } = await supabase.rpc('accounting_access');
+        if (!active) return;
+        setCanReadAccounting(!error && data?.read === true);
+      } catch {
+        if (active) setCanReadAccounting(false);
+      }
+    })();
+    return () => { active = false; };
+  }, [userRole, subRole]);
 
   // Load distributors & manufacturers list and check current impersonation state
   useEffect(() => {
@@ -164,13 +184,18 @@ const DashboardSidebar = ({ isOpen, onClose, userRole, actualRole, subRole, isMa
   ];
 
   const adminItems = userRole === 'admin'
-    ? allAdminItems.filter(item => !subRole || item.roles.includes(subRole)).map(item => {
-        // Rename 'Pagos' to 'Caja' for warehouse_admin since they only see the cash tab
-        if (subRole === 'warehouse_admin' && item.name === 'Pagos') {
-          return { ...item, name: 'Caja', icon: Wallet };
-        }
-        return item;
-      })
+    ? [
+        ...(canReadAccounting
+          ? [{ name: 'Contabilidad', href: '/dashboard/contabilidad', icon: Landmark }]
+          : []),
+        ...allAdminItems.filter(item => !subRole || item.roles.includes(subRole)).map(item => {
+          // Rename 'Pagos' to 'Caja' for warehouse_admin since they only see the cash tab
+          if (subRole === 'warehouse_admin' && item.name === 'Pagos') {
+            return { ...item, name: 'Caja', icon: Wallet };
+          }
+          return item;
+        }),
+      ]
     : [];
 
   return (
