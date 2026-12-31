@@ -1,5 +1,5 @@
 'use client';
-import { FileText, Download, Filter, Search, Calendar, Edit3, Trash2, ShoppingCart, Send, ArrowUpRight, ArrowDownLeft } from 'lucide-react';
+import { FileText, Download, Filter, Search, Calendar, Trash2, ShoppingCart, Send, ArrowUpRight, ArrowDownLeft } from 'lucide-react';
 
 const fmt = (n) => Number(n || 0).toLocaleString('es-MX', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 const fmtKg = (n) => Number(n || 0).toLocaleString('es-MX', { minimumFractionDigits: 3, maximumFractionDigits: 3 });
@@ -10,9 +10,8 @@ export default function MovementHistoryView({
   setHistoryFilter,
   exportHistoryExcel,
   materialTypes,
-  openEditMovementModal,
   handleDeleteMovement,
-  isAdmin,
+  isSuperAdmin,
 }) {
   return (
     <div className="space-y-6 animate-[fadeIn_0.3s_ease]">
@@ -117,7 +116,7 @@ export default function MovementHistoryView({
                   <th className="px-6 py-4 text-right">Kilos</th>
                   <th className="px-6 py-4 text-right">Precio/KG</th>
                   <th className="px-6 py-4 text-right">Monto Total</th>
-                  {isAdmin && <th className="px-6 py-4 text-center">Acciones</th>}
+                  {isSuperAdmin && <th className="px-6 py-4 text-center">Acciones</th>}
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100 font-medium">
@@ -173,20 +172,13 @@ export default function MovementHistoryView({
                           {isCompra ? '-' : '+'}${fmt(item.total_amount)}
                         </span>
                       </td>
-                      {isAdmin && (
+                      {isSuperAdmin && (
                         <td className="px-6 py-4 text-center">
-                          <div className="flex items-center justify-center gap-1.5">
-                            <button
-                              onClick={() => openEditMovementModal(item)}
-                              className="p-1.5 rounded-xl text-slate-600 hover:text-blue-600 hover:bg-blue-50 border border-transparent hover:border-blue-200 transition-all cursor-pointer"
-                              title="Editar movimiento"
-                            >
-                              <Edit3 size={14} />
-                            </button>
+                          <div className="flex items-center justify-center">
                             <button
                               onClick={() => handleDeleteMovement(item)}
                               className="p-1.5 rounded-xl text-slate-400 hover:text-red-600 hover:bg-red-50 border border-transparent hover:border-red-200 transition-all cursor-pointer"
-                              title="Eliminar movimiento"
+                              title="Eliminar movimiento (Solo Super Admin)"
                             >
                               <Trash2 size={14} />
                             </button>

@@ -55,13 +55,6 @@ export function useRecycling() {
   });
   const [submittingAdjustment, setSubmittingAdjustment] = useState(false);
 
-  // Movement Edit Modal
-  const [editingMovementModal, setEditingMovementModal] = useState(null);
-  const [editMovementForm, setEditMovementForm] = useState({
-    material_type_id: '', quantity_kg: '', price_per_kg: '', who: '', notes: ''
-  });
-  const [submittingEditMovement, setSubmittingEditMovement] = useState(false);
-
   // Material & Supplier Settings State
   const [newMaterial, setNewMaterial] = useState({ name: '', buy_price_per_kg: '' });
   const [editingMaterial, setEditingMaterial] = useState(null);
@@ -85,10 +78,18 @@ export function useRecycling() {
     setTimeout(() => setToast(null), 3500);
   }, []);
 
-  // Admin Role Check
+  // Admin & Super Admin Role Checks
   const isAdmin = useMemo(() => {
-    if (!currentUserProfile) return true;
-    return currentUserProfile.role === 'admin' || currentUserProfile.sub_role === 'super_admin';
+    if (!currentUserProfile) return false;
+    return currentUserProfile.role === 'admin';
+  }, [currentUserProfile]);
+
+  const isSuperAdmin = useMemo(() => {
+    if (!currentUserProfile) return false;
+    return (
+      currentUserProfile.role === 'admin' &&
+      (currentUserProfile.sub_role === 'super_admin' || !currentUserProfile.sub_role)
+    );
   }, [currentUserProfile]);
 
   // Fetch All Data
@@ -679,76 +680,9 @@ export function useRecycling() {
     }
   };
 
-  // Movement Edit / Delete
-  const openEditMovementModal = (item) => {
-    setEditingMovementModal(item);
-    setEditMovementForm({
-      material_type_id: item.material_type_id || '',
-      quantity_kg: String(item.quantity_kg || ''),
-      price_per_kg: String(item.price_per_kg || ''),
-      who: item.who || '',
-      notes: item.notes || ''
-    });
-  };
-
-  const handleSaveMovementEdit = async () => {
-    if (!isAdmin) return showToast('Solo Administradores pueden editar o eliminar movimientos', 'error');
-    if (!editingMovementModal) return;
-    const qty = parseFloat(editMovementForm.quantity_kg);
-    const price = parseFloat(editMovementForm.price_per_kg);
-    if (isNaN(qty) || qty <= 0) return showToast('Ingresa una cantidad de kilos válida', 'error');
-    if (isNaN(price) || price < 0) return showToast('Ingresa un precio válido', 'error');
-    if (!editMovementForm.material_type_id) return showToast('Selecciona un material', 'error');
-
-    setSubmittingEditMovement(true);
-    try {
-      const item = editingMovementModal;
-      const isCompra = item.type === 'compra';
-      const total = qty * price;
-      const materialName = materialTypes.find(m => m.id === editMovementForm.material_type_id)?.name || '';
-      const whoText = editMovementForm.who.trim() || (isCompra ? 'Público en General' : 'Comprador');
-
-      const tableName = isCompra ? 'recycling_purchases' : 'recycling_sales';
-      const payload = {
-        material_type_id: editMovementForm.material_type_id,
-        quantity_kg: qty,
-        price_per_kg: price,
-        total_amount: total,
-        notes: editMovementForm.notes.trim() || null,
-        ...(isCompra ? { supplier_name: whoText } : { buyer_name: whoText })
-      };
-
-      const { error: updateErr } = await supabase.from(tableName).update(payload).eq('id', item.id);
-      if (updateErr) throw updateErr;
-
-      const refType = isCompra ? 'recycling_purchase' : 'recycling_sale';
-      const { data: existingCash } = await supabase.from('cash_movements')
-        .select('id')
-        .eq('reference_id', item.id)
-        .eq('reference_type', refType);
-
-      if (existingCash && existingCash.length > 0) {
-        await supabase.from('cash_movements').update({
-          amount: total,
-          concept: isCompra
-            ? `Compra tungsteno: ${qty} kg de ${materialName}`
-            : `Venta reciclaje: ${qty} kg de ${materialName}`,
-          responsible: whoText,
-        }).eq('id', existingCash[0].id);
-      }
-
-      setEditingMovementModal(null);
-      showToast(`Movimiento ${item.number} actualizado — Stock y Caja recalculados`);
-      fetchData();
-    } catch (err) {
-      showToast('Error al actualizar movimiento: ' + err.message, 'error');
-    } finally {
-      setSubmittingEditMovement(false);
-    }
-  };
-
+  // Movement Delete (Super Admin Only — no editing allowed to keep Cash Control in sync)
   const handleDeleteMovement = async (item) => {
-    if (!isAdmin) return showToast('Solo Administradores pueden editar o eliminar movimientos', 'error');
+    if (!isSuperAdmin) return showToast('Solo el Super Administrador puede eliminar movimientos', 'error');
     if (!confirm(`¿Eliminar definitivamente el movimiento ${item.number}? Esta acción actualizará la caja y el stock.`)) return;
 
     try {
@@ -756,19 +690,17 @@ export function useRecycling() {
       const refType = isCompra ? 'recycling_purchase' : 'recycling_sale';
       const tableName = isCompra ? 'recycling_purchases' : 'recycling_sales';
 
-      await supabase.from('cash_movements')
+      const { error: cashDeleteErr } = await supabase.from('cash_movements')
         .delete()
         .eq('reference_id', item.id)
         .eq('reference_type', refType);
 
+      if (cashDeleteErr) throw cashDeleteErr;
+
       const { error } = await supabase.from(tableName).delete().eq('id', item.id);
       if (error) throw error;
 
-      if (editingMovementModal && editingMovementModal.id === item.id) {
-        setEditingMovementModal(null);
-      }
-
-      showToast(`Movimiento ${item.number} eliminado`);
+      showToast(`Movimiento ${item.number} eliminado — Stock y Caja actualizados`);
       fetchData();
     } catch (err) {
       showToast('Error al eliminar: ' + err.message, 'error');
@@ -836,6 +768,7 @@ export function useRecycling() {
     activeTab,
     setActiveTab,
     isAdmin,
+    isSuperAdmin,
     materialTypes,
     activeMaterials,
     suppliers,
@@ -897,14 +830,7 @@ export function useRecycling() {
     openAdjustmentModal,
     handleSubmitAdjustment,
 
-    // Edit Movement Modal State
-    editingMovementModal,
-    setEditingMovementModal,
-    editMovementForm,
-    setEditMovementForm,
-    submittingEditMovement,
-    openEditMovementModal,
-    handleSaveMovementEdit,
+    // Movement Delete (Super Admin Only)
     handleDeleteMovement,
 
     // Config / Catalog State

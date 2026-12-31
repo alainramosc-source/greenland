@@ -13,7 +13,6 @@ import MaterialSettingsView from './components/MaterialSettingsView';
 
 import BuyerPinModal from './components/BuyerPinModal';
 import StockAdjustmentModal from './components/StockAdjustmentModal';
-import EditMovementModal from './components/EditMovementModal';
 
 export default function RecyclingPage() {
   const recycling = useRecycling();
@@ -148,9 +147,8 @@ export default function RecyclingPage() {
             setHistoryFilter={recycling.setHistoryFilter}
             exportHistoryExcel={recycling.exportHistoryExcel}
             materialTypes={recycling.materialTypes}
-            openEditMovementModal={recycling.openEditMovementModal}
             handleDeleteMovement={recycling.handleDeleteMovement}
-            isAdmin={recycling.isAdmin}
+            isSuperAdmin={recycling.isSuperAdmin}
           />
         )}
 
@@ -201,16 +199,6 @@ export default function RecyclingPage() {
         setAdjustForm={recycling.setAdjustForm}
         submittingAdjustment={recycling.submittingAdjustment}
         handleSubmitAdjustment={recycling.handleSubmitAdjustment}
-      />
-
-      <EditMovementModal
-        editingMovementModal={recycling.editingMovementModal}
-        setEditingMovementModal={recycling.setEditingMovementModal}
-        editMovementForm={recycling.editMovementForm}
-        setEditMovementForm={recycling.setEditMovementForm}
-        submittingEditMovement={recycling.submittingEditMovement}
-        handleSaveMovementEdit={recycling.handleSaveMovementEdit}
-        materialTypes={recycling.materialTypes}
       />
     </div>
   );
