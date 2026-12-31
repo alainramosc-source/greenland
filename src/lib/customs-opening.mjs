@@ -1,6 +1,6 @@
 // Server only. One "Disponible" per stock block, never one per movement.
 import {createHash} from 'node:crypto';
-import XLSX from 'xlsx';
+import * as XLSX from 'xlsx';
 import {parseCustomsNumber} from './customs-number.mjs';
 
 export function customsNumber(raw){
