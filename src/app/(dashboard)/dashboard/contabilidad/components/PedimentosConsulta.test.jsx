@@ -1,0 +1,17 @@
+import {render,screen,fireEvent} from '@testing-library/react';
+import {createClient} from '@/utils/supabase/client';
+import PedimentosConsulta from './PedimentosConsulta';
+jest.mock('@/utils/supabase/client',()=>({createClient:jest.fn()}));
+test('consulta paginada, busca también fuera de la página y no ofrece escrituras',async()=>{
+ const rpc=jest.fn().mockResolvedValue({data:{total:51,received:102,snapshot:'v1',items:Array.from({length:51},(_,i)=>({
+   id:String(i+100),reception_id:'r',sku:'SKU'+i,operation_number:'Op'+i,qty:2,pedimento_number:'26 16 0000 0000001',reception_date:'2026-01-01'
+ }))}});
+ createClient.mockReturnValue({rpc});
+ render(<PedimentosConsulta canCapture/>);
+ await screen.findByText(/Página 1 de 2/);
+ expect(screen.queryByText('SKU9')).toBeNull();
+ fireEvent.change(screen.getByRole('searchbox'),{target:{value:'SKU9'}});
+ expect(screen.getByText('SKU9')).toBeTruthy();
+ expect(screen.queryByText(/activar|guardar/i)).toBeNull();
+ expect(rpc.mock.calls.every(([name])=>name==='customs_inquiry_page')).toBe(true);
+});

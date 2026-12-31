@@ -9,6 +9,7 @@ import {
   Scale,
   DollarSign,
   FileCode2,
+  PackageCheck,
   RefreshCw,
   ShieldCheck,
   Lock,
@@ -24,6 +25,7 @@ import CatalogoPeriodosTab from './components/CatalogoPeriodosTab';
 import AperturaTab from './components/AperturaTab';
 import MultidivisaTab from './components/MultidivisaTab';
 import BovedaFiscalTab from './components/BovedaFiscalTab';
+import PedimentosConsulta from './components/PedimentosConsulta';
 import FinanceRecordModal from './components/FinanceRecordModal';
 
 const TABS = [
@@ -32,6 +34,7 @@ const TABS = [
   { id: 'facturas', label: 'Facturas y USD', icon: FileSpreadsheet },
   { id: 'multidivisa', label: 'Multidivisa y Banxico', icon: DollarSign },
   { id: 'boveda', label: 'Bóveda XML', icon: FileCode2 },
+  { id: 'pedimentos', label: 'Pedimentos', icon: PackageCheck },
   { id: 'bsl', label: 'Agencias Aduanales', icon: Ship },
   { id: 'apertura', label: 'Apertura', icon: Scale },
   { id: 'catalogo', label: 'Configuración', icon: Settings },
@@ -81,6 +84,7 @@ export default function ContabilidadPage() {
     loadFiscalSummary,
     loadFiscalDocument,
     importFiscalFiles,
+    runCustomsDiagnostic,
   } = useContabilidad();
 
   const [activeTab, setActiveTab] = useState('costos');
@@ -357,6 +361,9 @@ export default function ContabilidadPage() {
               onLoadFiscalDocument={loadFiscalDocument}
               onImportFiscalFiles={importFiscalFiles}
             />
+          )}
+          {activeTab === 'pedimentos' && (
+            <PedimentosConsulta canCapture={access.capture} onRunCustomsDiagnostic={runCustomsDiagnostic} />
           )}
           {activeTab === 'bsl' && (
             <BslTab

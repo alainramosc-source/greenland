@@ -25,6 +25,10 @@ import {
   buildFiscalFiltersPayload,
   isFiscalRpcMissingError,
 } from '@/lib/accounting-fiscal-vault.mjs';
+import {
+  validateCustomsDiagnosticFile,
+  validateCustomsCutoffDay,
+} from '@/lib/accounting-customs.mjs';
 
 export function useContabilidad() {
   const supabase = useMemo(() => createClient(), []);
@@ -774,6 +778,81 @@ export function useContabilidad() {
     [access.capture]
   );
 
+  const runCustomsDiagnostic = useCallback(
+    async (file, options = {}) => {
+      if (!access.capture) {
+        return {
+          ok: false,
+          status: 403,
+          data: null,
+          error: 'Tu usuario no cuenta con permiso de captura para ejecutar prevalidaciones de pedimentos.',
+        };
+      }
+      const check = validateCustomsDiagnosticFile(file);
+      if (!check.valid) {
+        return { ok: false, status: 400, data: null, error: check.error };
+      }
+      const rawCutoff = options?.cutoff ? String(options.cutoff).trim() : '';
+      let endpoint = '/api/contabilidad/pedimentos/diagnostico';
+      if (rawCutoff) {
+        const dayCheck = validateCustomsCutoffDay(rawCutoff);
+        if (!dayCheck.valid) {
+          return { ok: false, status: 400, data: null, error: dayCheck.error };
+        }
+        endpoint = `${endpoint}?cutoff=${encodeURIComponent(dayCheck.day)}`;
+      }
+      try {
+        const res = await fetch(endpoint, {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: { 'Content-Type': 'application/octet-stream' },
+          body: file,
+        });
+        let payload = null;
+        try {
+          payload = await res.json();
+        } catch {
+          payload = null;
+        }
+        if (!res.ok) {
+          const fallback =
+            res.status === 413
+              ? 'El reporte o su diagnóstico excede el límite de 4 MiB. Se rechaza completo sin entregar muestras parciales.'
+              : res.status === 409
+                ? rawCutoff
+                  ? 'No se pudo verificar el corte completo de recepciones o cambió durante la lectura. Reintenta el cruce.'
+                  : 'La razón social del reporte no coincide con la empresa configurada.'
+                : res.status === 415
+                  ? 'Envía el reporte binario .xls sin formato de CONTPAQi.'
+                  : 'No se pudo prevalidar el archivo de pedimentos.';
+          return {
+            ok: false,
+            status: res.status,
+            data: null,
+            error: payload?.error || fallback,
+          };
+        }
+        if (!payload || !Array.isArray(payload.pools) || typeof payload.sha256 !== 'string') {
+          return {
+            ok: false,
+            status: 502,
+            data: null,
+            error: 'Respuesta inesperada del servidor de prevalidación.',
+          };
+        }
+        return { ok: true, status: res.status, data: payload, error: null };
+      } catch (err) {
+        return {
+          ok: false,
+          status: 0,
+          data: null,
+          error: err?.message || 'Error de conexión al contactar el servicio de prevalidación.',
+        };
+      }
+    },
+    [access.capture]
+  );
+
   const groupedTransactions = useMemo(
     () => groupBankTransactionsByRequest(transactions),
     [transactions]
@@ -843,5 +922,6 @@ export function useContabilidad() {
     loadFiscalSummary,
     loadFiscalDocument,
     importFiscalFiles,
+    runCustomsDiagnostic,
   };
 }

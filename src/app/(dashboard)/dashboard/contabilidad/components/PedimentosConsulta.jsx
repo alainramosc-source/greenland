@@ -1,0 +1,77 @@
+'use client';
+import React,{useEffect,useMemo,useState} from 'react';
+import {createClient} from '@/utils/supabase/client';
+import {fetchInquiry,inquiryParts} from '@/lib/customs-inquiry.mjs';
+import {parseCustomsNumber} from '@/lib/customs-number.mjs';
+import CustomsReconcileView from './CustomsReconcileView';
+
+const fmt=n=>Number(n).toLocaleString('es-MX');
+const norm=s=>String(s??'').toUpperCase().replace(/\s/g,'');
+const size=50;
+export default function PedimentosConsulta({canCapture,onRunCustomsDiagnostic}){
+  const [view,setView]=useState('Recepciones');
+  const [data,setData]=useState(null), [error,setError]=useState('');
+  const [refresh,setRefresh]=useState(0), [page,setPage]=useState(0), [search,setSearch]=useState('');
+  const [diagnostic,setDiagnostic]=useState(null), [busy,setBusy]=useState(false);
+  useEffect(()=>{
+    if(!canCapture)return;
+    let current=true;
+    setData(null);setError('');setPage(0);
+    fetchInquiry(createClient()).then(result=>{if(current)setData(result)})
+      .catch(()=>{if(current)setError('No se pudo recuperar el corte completo. Vuelve a consultar.')});
+    return ()=>{current=false};
+  },[refresh,canCapture]);
+  const rows=useMemo(()=> (data?.items||[]).flatMap(r=>{
+    const parts=inquiryParts(r);
+    return (parts.length?parts:[{number:null,qty:r.qty}]).map(p=>({
+      id:r.id,op:r.operation_number,sku:r.sku,day:r.reception_date,qty:p.qty,
+      number:p.number?parseCustomsNumber(p.number).formatted:'Por cotejar',
+      invoice:p.evidence?.invoice,containers:p.evidence?.containers,ref:p.evidence?.reference
+    }));
+  }).sort((a,b)=>String(b.day).localeCompare(String(a.day))||String(a.sku).localeCompare(String(b.sku))),[data]);
+  const filtered=useMemo(()=>rows.filter(r=>Object.values(r).some(v=>norm(v).includes(norm(search)))),[rows,search]);
+  if(!canCapture)return <p>Sin acceso a la consulta de pedimentos.</p>;
+  async function run(file,opts){
+    setBusy(true);setDiagnostic(null);
+    try{
+      const res=await onRunCustomsDiagnostic(file,opts);
+      setDiagnostic(res.ok?{diagnostic:res.data,fileName:file.name}:{error:{status:res.status,message:res.error}});
+    } catch {setDiagnostic({error:{status:0,message:'No se pudo consultar el reporte.'}})}
+    finally{setBusy(false)}
+  }
+  return <section className="space-y-4 text-slate-800">
+    <div className="flex flex-wrap gap-2 items-center">
+      {['Recepciones','Conciliar XLS'].map(v=><button key={v} type="button" onClick={()=>setView(v)}
+        className={'rounded-full px-4 py-2 text-xs font-bold '+(view===v?'bg-slate-900 text-white':'bg-white border')}>{v}</button>)}
+      <span className="ml-auto text-xs font-bold text-emerald-800">Solo consulta</span>
+    </div>
+    {view==='Conciliar XLS'?<CustomsReconcileView {...diagnostic} loading={busy} canCapture={canCapture} onRunDiagnostic={run} onClearDiagnostic={()=>setDiagnostic(null)}/>:
+    <div className="rounded-2xl border bg-white/90 p-5 space-y-4">
+      <div className="flex items-center justify-between gap-2">
+        <h2 className="font-bold">Recepciones por pedimento</h2>
+        <button type="button" className="rounded-full border px-3 py-1 text-xs" onClick={()=>setRefresh(n=>n+1)}>Actualizar</button>
+      </div>
+      <p className="text-sm text-slate-600">Entradas históricas de mercancía. Las cantidades recibidas no indican disponibilidad para facturar.</p>
+      {error?<p role="alert">{error}</p>:!data?<p>Cargando recepciones…</p>:<>
+        <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+          {[['Recepciones',new Set(data.items.map(i=>i.reception_id)).size],['Partidas',data.items.length],['Filas con pedimento',rows.filter(r=>r.number!=='Por cotejar').length],['Piezas recibidas',data.received]].map(([k,v])=>
+            <div key={k} className="bg-emerald-50 rounded-xl p-3 text-xs">{k}<strong className="block mt-1 text-xl">{fmt(v)}</strong></div>)}
+        </div>
+        <input type="search" aria-label="Buscar en recepciones" className="border rounded-lg w-full px-3 py-2 text-sm" value={search}
+          placeholder="Buscar operación, SKU, pedimento, contenedor o factura" onChange={e=>{setSearch(e.target.value);setPage(0)}}/>
+        <div className="overflow-x-auto"><table className="w-full text-xs text-left whitespace-nowrap">
+          <thead className="bg-slate-100"><tr>{['Fecha','Operación','SKU','Pedimento','Recibido','Referencia','Factura','Contenedores del pedimento'].map(t=><th className="p-3" key={t}>{t}</th>)}</tr></thead>
+          <tbody>{filtered.slice(page*size,(page+1)*size).map(r=><tr key={r.id+r.number} className="border-b hover:bg-green-50">
+            {[r.day,r.op,r.sku,r.number,fmt(r.qty),r.ref,r.invoice,r.containers].map((v,i)=><td key={i} className={'p-3 '+(i===3?'whitespace-pre font-mono font-bold':'')}>{v||'—'}</td>)}
+          </tr>)}</tbody>
+        </table></div>
+        <div className="flex gap-4 items-center text-xs">
+          <span className="mr-auto">{fmt(filtered.length)} filas · Página {page+1} de {Math.max(1,Math.ceil(filtered.length/size))}</span>
+          <button type="button" className="disabled:opacity-40" disabled={!page} onClick={()=>setPage(page-1)}>Anterior</button>
+          <button type="button" className="disabled:opacity-40" disabled={(page+1)*size>=filtered.length} onClick={()=>setPage(page+1)}>Siguiente</button>
+        </div>
+        <p className="text-xs text-slate-500">La referencia, factura y contenedores aparecen cuando existe un desglose documental adicional.</p>
+      </>}
+    </div>}
+  </section>;
+}
