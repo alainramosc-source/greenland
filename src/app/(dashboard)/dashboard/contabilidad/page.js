@@ -9,6 +9,7 @@ import {
   Scale,
   DollarSign,
   FileCode2,
+  FileText,
   PackageCheck,
   RefreshCw,
   ShieldCheck,
@@ -26,6 +27,7 @@ import AperturaTab from './components/AperturaTab';
 import MultidivisaTab from './components/MultidivisaTab';
 import BovedaFiscalTab from './components/BovedaFiscalTab';
 import PedimentosConsulta from './components/PedimentosConsulta';
+import FacturacionCfdiTab from './components/FacturacionCfdiTab';
 import FinanceRecordModal from './components/FinanceRecordModal';
 
 const TABS = [
@@ -35,6 +37,7 @@ const TABS = [
   { id: 'multidivisa', label: 'Multidivisa y Banxico', icon: DollarSign },
   { id: 'boveda', label: 'Bóveda XML', icon: FileCode2 },
   { id: 'pedimentos', label: 'Pedimentos', icon: PackageCheck },
+  { id: 'cfdi', label: 'Facturación CFDI', icon: FileText },
   { id: 'bsl', label: 'Agencias Aduanales', icon: Ship },
   { id: 'apertura', label: 'Apertura', icon: Scale },
   { id: 'catalogo', label: 'Configuración', icon: Settings },
@@ -364,6 +367,9 @@ export default function ContabilidadPage() {
           )}
           {activeTab === 'pedimentos' && (
             <PedimentosConsulta canCapture={access.capture} onRunCustomsDiagnostic={runCustomsDiagnostic} />
+          )}
+          {activeTab === 'cfdi' && (
+            <FacturacionCfdiTab organization={organization} canCapture={access.capture} />
           )}
           {activeTab === 'bsl' && (
             <BslTab

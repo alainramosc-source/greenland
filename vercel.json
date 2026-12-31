@@ -13,5 +13,6 @@
       "path": "/api/inbox/followup",
       "schedule": "*/5 * * * *"
     }
-  ]
+  ],
+  "buildCommand": "npm run build && node scripts/cfdi-preview-check.mjs"
 }
