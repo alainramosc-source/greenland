@@ -23,10 +23,12 @@ import {
   BILLING_OPERATIONAL_STATUS_META,
   BILLING_PAYMENT_STATUS_META,
   BILLING_INVOICE_STATUS_META,
+  DISTRIBUTOR_INVOICE_REQUEST_STATUS_META,
   computeBillingLinePending,
   formatBillingPendingQty,
   summarizeRemisionesQueue,
   validateRemisionesConsolidation,
+  detectOrderPaymentBillingAlerts,
 } from '@/lib/accounting-cfdi.mjs';
 
 const fmtMoney = (val, currency = 'MXN') => {
@@ -52,7 +54,8 @@ const fmtInt = (val) => {
  * - Never renders live links to synthetic demo order IDs.
  */
 export default function FacturacionRemisionesView({
-  portalLab = false, remisiones = [],
+  portalLab = false,
+  remisiones = [],
   clients = [],
   serverMode = false,
   serverSummary = null,
@@ -65,6 +68,8 @@ export default function FacturacionRemisionesView({
   onServerNextPage,
   onServerFilterChange,
   onExpandRow,
+  onLoadOrderReceipts = null,
+  onSaveInvoiceRequest = null,
   canApprove = false,
   onSetBoundary,
   onConvertToInvoice,
@@ -75,12 +80,14 @@ export default function FacturacionRemisionesView({
   const [opFilter, setOpFilter] = useState('ALL');
   const [payFilter, setPayFilter] = useState('ALL');
   const [billFilter, setBillFilter] = useState('ALL');
+  const [requestFilter, setRequestFilter] = useState('ALL');
   const [page, setPage] = useState(1);
 
   const [expandedId, setExpandedId] = useState(null);
   const [selectedIds, setSelectedIds] = useState(() => new Set());
   const [consolidationReceiverId, setConsolidationReceiverId] = useState('');
   const [partialOverrides, setPartialOverrides] = useState({}); // { "orderId::lineId": rawString }
+  const [invoiceRequestsByOrder, setInvoiceRequestsByOrder] = useState({}); // { [orderId]: { status, reason, owner } }
   const [consolidationError, setConsolidationError] = useState(null);
   const [convertingBusy, setConvertingBusy] = useState(false);
   const [boundaryDay, setBoundaryDay] = useState('');
@@ -116,13 +123,17 @@ export default function FacturacionRemisionesView({
       if (payFilter !== 'ALL' && r.payment_status !== payFilter) return false;
       if (billFilter === 'OPEN' && !['pending', 'partial'].includes(r.billing_status)) return false;
       if (billFilter !== 'ALL' && billFilter !== 'OPEN' && r.billing_status !== billFilter) return false;
+      if (requestFilter !== 'ALL') {
+        const reqStatus = invoiceRequestsByOrder[r.order_id]?.status || r.invoice_request_status || 'not_classified';
+        if (reqStatus !== requestFilter) return false;
+      }
       if (q) {
         const hay = `${r.order_folio} ${r.commercial_client} ${r.fiscal_receptor_label || ''} ${r.warehouse || ''}`.toUpperCase();
         if (!hay.includes(q)) return false;
       }
       return true;
     });
-  }, [remisiones, search, warehouseFilter, opFilter, payFilter, billFilter]);
+  }, [remisiones, search, warehouseFilter, opFilter, payFilter, billFilter, requestFilter, invoiceRequestsByOrder]);
 
   const summary = useMemo(() => summarizeRemisionesQueue(filtered), [filtered]);
   const totalPages = Math.max(1, Math.ceil(filtered.length / CFDI_PAGE_SIZE));
@@ -553,6 +564,22 @@ export default function FacturacionRemisionesView({
                 </button>
               )}
             </div>
+            <select
+              aria-label="Filtrar solicitud de factura"
+              value={requestFilter}
+              onChange={(e) => {
+                setRequestFilter(e.target.value);
+                setPage(1);
+              }}
+              className="px-2.5 py-1.5 rounded-xl border border-slate-200 bg-white text-xs font-bold sm:col-span-2 lg:col-span-2"
+            >
+              <option value="ALL">Solicitud (esta página): Todas</option>
+              {Object.values(DISTRIBUTOR_INVOICE_REQUEST_STATUS_META).map((m) => (
+                <option key={m.code} value={m.code}>
+                  {m.label}
+                </option>
+              ))}
+            </select>
           </form>
         </div>
 
@@ -652,6 +679,19 @@ export default function FacturacionRemisionesView({
                           <span className={`px-2 py-0.5 rounded-full text-[10px] font-extrabold border ${billMeta.badge}`}>
                             {billMeta.label}
                           </span>
+                          {(() => {
+                            const reqCode =
+                              invoiceRequestsByOrder[rem.order_id]?.status ||
+                              rem.invoice_request_status ||
+                              'not_classified';
+                            if (reqCode === 'not_classified') return null;
+                            const rMeta = DISTRIBUTOR_INVOICE_REQUEST_STATUS_META[reqCode];
+                            return rMeta ? (
+                              <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold border ${rMeta.badge}`}>
+                                {rMeta.label}
+                              </span>
+                            ) : null;
+                          })()}
                         </div>
                       </td>
                       <td className="py-2.5 px-3 text-right whitespace-nowrap space-x-1.5">
@@ -697,35 +737,141 @@ export default function FacturacionRemisionesView({
                               </p>
                             </div>
                             <div className="p-3 rounded-xl bg-white border border-slate-200 space-y-1">
-                              <p className="text-[10px] font-extrabold uppercase text-slate-400">Cobranza Registrada</p>
+                              <p className="text-[10px] font-extrabold uppercase text-slate-400">
+                                Cobranza Registrada (Referencia)
+                              </p>
                               <p className="font-mono font-black text-slate-900">
                                 Pagado: {fmtMoney(rem.paid_amount, rem.currency)}
                               </p>
                               <p className="font-mono text-[11px] text-slate-600">
                                 Saldo pedido: {fmtMoney(Math.max(0, rem.total_amount - rem.paid_amount), rem.currency)}
                               </p>
-                            </div>
-                            <div className="p-3 rounded-xl bg-white border border-slate-200 space-y-1">
-                              {portalLab && !rem.synthetic ? <OrderReceipts key={rem.order_id} orderId={rem.order_id} currency={rem.currency} /> : <><p className="text-[10px] font-extrabold uppercase text-slate-400">
-                                CFDI Relacionados ({rem.related_cfdis?.length || 0})
+                              <p className="text-[10px] text-slate-500">
+                                El cobro no dispara facturación automática ni fija método/forma como en POS.
                               </p>
-                              {!rem.related_cfdis?.length ? (
-                                <p className="text-[11px] text-slate-500">
-                                  {hasUnknown
-                                    ? 'Pedido histórico sin cotejar contra CFDI externos.'
-                                    : 'Sin facturas emitidas todavía.'}
-                                </p>
+                            </div>
+                            <div className="p-3 rounded-xl bg-white border border-slate-200 space-y-1.5">
+                              {((portalLab || onLoadOrderReceipts) && !rem.synthetic) ? (
+                                <OrderReceipts
+                                  key={rem.order_id}
+                                  orderId={rem.order_id}
+                                  currency={rem.currency}
+                                  onLoadOrderReceipts={onLoadOrderReceipts}
+                                  onOpenHistoryFilter={onOpenHistoryFilter}
+                                />
                               ) : (
-                                <div className="space-y-1">
-                                  {rem.related_cfdis.map((c, idx) => (
-                                    <p key={idx} className="font-mono text-[11px] text-emerald-800 font-bold">
-                                      {c.series}-{c.folio} · {fmtMoney(c.total, rem.currency)}
+                                <>
+                                  <p className="text-[10px] font-extrabold uppercase text-slate-400">
+                                    CFDI Relacionados ({rem.related_cfdis?.length || 0})
+                                  </p>
+                                  {!rem.related_cfdis?.length ? (
+                                    <p className="text-[11px] text-slate-500">
+                                      {hasUnknown
+                                        ? 'Pedido histórico sin cotejar contra CFDI externos.'
+                                        : 'Sin facturas emitidas todavía.'}
                                     </p>
-                                  ))}
-                                </div>
+                                  ) : (
+                                    <div className="space-y-1.5">
+                                      {rem.related_cfdis.map((c, idx) => {
+                                        const applied = c.applied ?? c.total;
+                                        const isConsolidated = Number(c.total) !== Number(applied);
+                                        return (
+                                          <div key={idx} className="p-2 rounded-lg bg-emerald-50/60 border border-emerald-200 space-y-0.5">
+                                            <div className="flex items-center justify-between gap-1 flex-wrap">
+                                              <span className="font-mono text-[11px] text-emerald-900 font-black">
+                                                {c.series}-{c.folio} · {fmtMoney(applied, rem.currency)} de este pedido
+                                              </span>
+                                              {isConsolidated && (
+                                                <span className="px-1.5 py-0.5 rounded bg-indigo-100 text-indigo-900 text-[9px] font-extrabold">
+                                                  Consolidado
+                                                </span>
+                                              )}
+                                            </div>
+                                            {isConsolidated && (
+                                              <p className="text-[10px] text-slate-600 font-mono">
+                                                Total del CFDI: {fmtMoney(c.total, rem.currency)}
+                                              </p>
+                                            )}
+                                            {c.uuid && <p className="font-mono text-[10px] text-slate-500 break-all">{c.uuid}</p>}
+                                          </div>
+                                        );
+                                      })}
+                                    </div>
+                                  )}
+                                </>
                               )}
-                            </>}</div>
+                            </div>
                           </div>
+
+                          {/* Solicitud de Factura y Aclaraciones (Pedidos · independiente de Cobranza y Saldo Facturable) */}
+                          {(() => {
+                            const reqState = invoiceRequestsByOrder[rem.order_id] || {
+                              status: rem.invoice_request_status || 'not_classified',
+                              reason: rem.clarification_reason || '',
+                              owner: rem.clarification_owner || '',
+                            };
+                            const alerts = detectOrderPaymentBillingAlerts(rem, reqState);
+                            const updateReq = (patch) => {
+                              const next = { ...reqState, ...patch };
+                              setInvoiceRequestsByOrder((prev) => ({ ...prev, [rem.order_id]: next }));
+                              if (onSaveInvoiceRequest) onSaveInvoiceRequest(rem.order_id, next);
+                            };
+                            return (
+                              <div className="p-3 rounded-xl bg-white border border-slate-200 space-y-2 text-xs">
+                                <div className="flex flex-wrap items-center justify-between gap-2">
+                                  <div>
+                                    <p className="text-[10px] font-extrabold uppercase text-slate-500">
+                                      Solicitud de factura · Simulación local, se pierde al salir de Remisiones
+                                    </p>
+                                    <p className="text-[10px] text-slate-500">
+                                      Distribuidor, pagador y receptor fiscal pueden diferir. Sin asignación automática de Público en General ni RFC del depositante.
+                                    </p>
+                                  </div>
+                                  <select
+                                    aria-label={`Estado de solicitud ${rem.order_folio}`}
+                                    value={reqState.status}
+                                    onChange={(e) => updateReq({ status: e.target.value })}
+                                    className="px-2.5 py-1.5 rounded-xl border border-slate-200 bg-slate-50 text-xs font-bold text-slate-900"
+                                  >
+                                    {Object.values(DISTRIBUTOR_INVOICE_REQUEST_STATUS_META).map((m) => (
+                                      <option key={m.code} value={m.code}>
+                                        {m.label}
+                                      </option>
+                                    ))}
+                                  </select>
+                                </div>
+                                {reqState.status === 'clarification_pending' && (
+                                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                                    <input
+                                      type="text"
+                                      aria-label={`Motivo aclaración ${rem.order_folio}`}
+                                      value={reqState.reason}
+                                      onChange={(e) => updateReq({ reason: e.target.value })}
+                                      placeholder="Motivo (ej. depósito de tercero, confirmar RFC receptor)..."
+                                      className="px-2.5 py-1.5 rounded-xl border border-amber-300 bg-amber-50/40 text-xs"
+                                    />
+                                    <input
+                                      type="text"
+                                      aria-label={`Responsable aclaración ${rem.order_folio}`}
+                                      value={reqState.owner}
+                                      onChange={(e) => updateReq({ owner: e.target.value })}
+                                      placeholder="Responsable de seguimiento..."
+                                      className="px-2.5 py-1.5 rounded-xl border border-amber-300 bg-amber-50/40 text-xs"
+                                    />
+                                  </div>
+                                )}
+                                {alerts.length > 0 && (
+                                  <div className="p-2 rounded-lg bg-amber-50 border border-amber-200 text-amber-950 text-[11px] space-y-0.5">
+                                    {alerts.map((al, i) => (
+                                      <p key={i} className="font-semibold">
+                                        {al}
+                                      </p>
+                                    ))}
+                                  </div>
+                                )}
+                              </div>
+                            );
+                          })()}
 
                           {/* Partidas: Original / Surtida / Entregada / Elegible / Fact. previa / Reservada / Pendiente / Facturar ahora */}
                           <div className="overflow-x-auto bg-white border border-slate-200 rounded-xl">
@@ -866,36 +1012,129 @@ export default function FacturacionRemisionesView({
   );
 }
 
-function OrderReceipts({ orderId, currency }) {
+function OrderReceipts({ orderId, currency, onLoadOrderReceipts = null, onOpenHistoryFilter = null }) {
   const [pages, setPages] = useState([null]);
   const [result, setResult] = useState(null);
   const [error, setError] = useState(false);
+
   React.useEffect(() => {
     let active = true;
     setError(false);
     setResult(null);
     async function fetchPage() {
+      const after = pages[pages.length - 1];
+      if (onLoadOrderReceipts) {
+        const data = await onLoadOrderReceipts(orderId, after);
+        if (!Array.isArray(data?.items)) throw new Error();
+        if (active) setResult(data);
+        return;
+      }
       const { createClient } = await import('@/utils/supabase/client');
-      const { data, error } = await createClient().rpc('lab_order_receipts', {
-        p_order: orderId, p_after: pages[pages.length - 1],
+      const { data, error: rpcErr } = await createClient().rpc('lab_order_receipts', {
+        p_order: orderId,
+        p_after: after,
       });
-      if (error || !Array.isArray(data?.items)) throw new Error();
+      if (rpcErr || !Array.isArray(data?.items)) throw new Error();
       if (active) setResult(data);
     }
-    fetchPage().catch(() => { if (active) setError(true); });
-    return () => { active = false; };
-  }, [orderId, pages]);
-  if (error) return <button type="button" onClick={() => setPages([...pages])}>No se pudieron consultar los CFDI. Reintentar</button>;
-  if (!result) return <p>Consultando CFDI…</p>;
-  return <div className="text-xs space-y-2">
-    <strong>CFDI relacionados ({result.total_count})</strong>
-    {!result.total_count && <p>Sin CFDI TEST visibles para tu usuario.</p>}
-    {result.items.map(c => <div key={c.uuid}>
-      <b>{c.series}-{c.folio} · {fmtMoney(c.applied, currency)} de este pedido</b>
-      {Number(c.total) !== Number(c.applied) && <p>Total del CFDI {fmtMoney(c.total, currency)}</p>}
-      <p className="font-mono break-all">{c.uuid}</p>
-    </div>)}
-    {pages.length > 1 && <button type="button" onClick={() => setPages(pages.slice(0,-1))}>Anterior</button>}
-    {result.next_cursor && <button type="button" onClick={() => setPages([...pages,result.next_cursor])}>Siguiente</button>}
-  </div>;
+    fetchPage().catch(() => {
+      if (active) setError(true);
+    });
+    return () => {
+      active = false;
+    };
+  }, [orderId, pages, onLoadOrderReceipts]);
+
+  if (error) {
+    return (
+      <div className="space-y-1">
+        <p className="text-[10px] font-extrabold uppercase text-slate-400">CFDI Relacionados</p>
+        <button
+          type="button"
+          onClick={() => setPages([...pages])}
+          className="text-[11px] font-bold text-rose-700 underline bg-transparent border-none cursor-pointer p-0"
+        >
+          No se pudieron consultar los CFDI. Reintentar
+        </button>
+      </div>
+    );
+  }
+  if (!result) {
+    return <p className="text-[11px] text-slate-500">Consultando CFDI relacionados…</p>;
+  }
+
+  return (
+    <div className="text-xs space-y-2">
+      <div className="flex items-center justify-between gap-1">
+        <p className="text-[10px] font-extrabold uppercase text-slate-500">
+          CFDI Relacionados ({result.total_count})
+        </p>
+        {result.total_count > 1 && (
+          <span className="px-1.5 py-0.5 rounded bg-sky-100 text-sky-900 text-[9px] font-extrabold">
+            Facturación parcial ({result.total_count} CFDI)
+          </span>
+        )}
+      </div>
+      {!result.total_count && (
+        <p className="text-[11px] text-slate-500">Sin CFDI TEST visibles para tu usuario.</p>
+      )}
+      <div className="space-y-1.5">
+        {result.items.map((c) => {
+          const isConsolidated = Number(c.total) !== Number(c.applied);
+          return (
+            <div key={c.uuid} className="p-2 rounded-lg bg-emerald-50/70 border border-emerald-200 space-y-0.5">
+              <div className="flex items-center justify-between gap-1 flex-wrap">
+                <span className="font-mono text-[11px] font-black text-emerald-950">
+                  {c.series}-{c.folio} · {fmtMoney(c.applied, currency)} aplicado a este pedido
+                </span>
+                {isConsolidated && (
+                  <span className="px-1.5 py-0.5 rounded bg-indigo-100 text-indigo-900 text-[9px] font-extrabold">
+                    Consolidado
+                  </span>
+                )}
+              </div>
+              {isConsolidated && (
+                <p className="text-[10px] font-mono text-indigo-900 font-semibold">
+                  Total del CFDI consolidado: {fmtMoney(c.total, currency)}
+                </p>
+              )}
+              <div className="flex items-center justify-between gap-2 flex-wrap">
+                <p className="font-mono text-[10px] text-slate-600 break-all">{c.uuid}</p>
+                {onOpenHistoryFilter && (
+                  <button
+                    type="button"
+                    onClick={() => onOpenHistoryFilter(`${c.series}-${c.folio}`)}
+                    className="text-[10px] font-extrabold text-slate-700 hover:text-slate-950 underline bg-transparent border-none cursor-pointer p-0"
+                  >
+                    Ver en historial
+                  </button>
+                )}
+              </div>
+            </div>
+          );
+        })}
+      </div>
+      {(pages.length > 1 || result.next_cursor) && (
+        <div className="flex items-center justify-between pt-1">
+          <button
+            type="button"
+            disabled={pages.length <= 1}
+            onClick={() => setPages(pages.slice(0, -1))}
+            className="px-2 py-0.5 rounded bg-slate-100 text-slate-700 text-[10px] font-bold border-none cursor-pointer disabled:opacity-40"
+          >
+            Anterior
+          </button>
+          <span className="text-[10px] text-slate-500 font-bold">Pág. {pages.length}</span>
+          <button
+            type="button"
+            disabled={!result.next_cursor}
+            onClick={() => setPages([...pages, result.next_cursor])}
+            className="px-2 py-0.5 rounded bg-slate-900 text-white text-[10px] font-bold border-none cursor-pointer disabled:opacity-40"
+          >
+            Siguiente
+          </button>
+        </div>
+      )}
+    </div>
+  );
 }

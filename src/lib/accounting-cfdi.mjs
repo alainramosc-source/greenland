@@ -376,10 +376,15 @@ export function calculateCfdiLine(line = {}) {
   const retIvaAmount = roundMoney(taxBase * retIvaRate);
   const retIsrAmount = roundMoney(taxBase * retIsrRate);
   const total = roundMoney(taxBase + ivaAmount - retIvaAmount - retIsrAmount);
+  const unitPriceNet =
+    line.tax_included === true && quantity > 0
+      ? Math.round((gross / quantity + Number.EPSILON) * 1e6) / 1e6
+      : unitPrice;
 
   return {
     quantity,
     unit_price: unitPrice,
+    unit_price_net: unitPriceNet,
     tax_included: Boolean(line.tax_included),
     gross,
     discount,
@@ -545,16 +550,18 @@ export function buildFacturapiDraftPayload({
       discount: line.calc.discount > 0 ? line.calc.discount : undefined,
       product: {
         sku: line.sku || undefined,
-        description: String(line.description || '').trim(),
+        description: String(line.description || '').trim().replace(/,+\s*$/, ''),
         product_key: String(line.product_key || '').trim(),
         unit_key: String(line.unit_key || '').trim(),
         price: line.calc.unit_price,
+        price_net: line.calc.unit_price_net,
         tax_included: Boolean(line.tax_included),
         taxability: line.calc.tax_object,
         taxes,
       },
       customs_allocations: formattedCustoms,
       customs_keys: formattedCustoms.map((c) => c.pedimento),
+      source_remision_folio: line.sourceRemisionFolio || '',
     });
   }
 
@@ -896,7 +903,8 @@ export function normalizeServerBillingOrigin(row = {}, warehousesById = {}) {
 
   return {
     synthetic: false,
-    source_type: row.source_type || 'order', pos_form: row.pos_form ?? null,
+    source_type: row.source_type || 'order',
+    pos_form: row.pos_form ?? null,
     channel: row.source_type === 'pos' ? 'pos' : 'orders',
     order_id: row.source_id,
     source_id: row.source_id,
@@ -2548,4 +2556,127 @@ export function clearPendingTestIssue(scope = '') {
   } catch {
     // ignore storage errors
   }
+}
+
+// ============================================================================
+// Entrega 06 — Periodo Global dinámico y Solicitudes de Factura (Pedidos)
+// ============================================================================
+
+/**
+ * Extracts YYYY-MM from a ticket (`date`, `day`, or `created_at`) in America/Monterrey.
+ */
+function extractTicketYearMonth(ticket = {}) {
+  const dayStr = String(ticket.day || ticket.date || '').trim();
+  const mDay = dayStr.match(/^(\d{4})-(\d{2})/);
+  if (mDay && !ticket.created_at) return { year: mDay[1], month: mDay[2] };
+  if (ticket.created_at) {
+    const dt = new Date(ticket.created_at);
+    if (!Number.isNaN(dt.getTime())) {
+      const parts = new Intl.DateTimeFormat('en-CA', {
+        timeZone: 'America/Monterrey',
+        year: 'numeric',
+        month: '2-digit',
+      }).formatToParts(dt);
+      const year = parts.find((p) => p.type === 'year')?.value;
+      const month = parts.find((p) => p.type === 'month')?.value;
+      if (year && month) return { year, month };
+    }
+  }
+  return null;
+}
+
+/**
+ * Derives the default monthly Factura Global period (Monterrey time) from:
+ * 1) Selected POS tickets (flags mixedMonths if tickets span multiple months),
+ * 2) Otherwise the first pending POS ticket in the loaded list,
+ * 3) Otherwise the current calendar month/year in America/Monterrey (never hardcoded).
+ */
+export function deriveGlobalPeriodFromTickets(selectedTickets = [], allTickets = [], now = new Date()) {
+  const selectedPeriods = new Set();
+  for (const t of selectedTickets || []) {
+    const ym = extractTicketYearMonth(t);
+    if (ym) selectedPeriods.add(`${ym.year}-${ym.month}`);
+  }
+  if (selectedPeriods.size > 1) {
+    const first = [...selectedPeriods].sort()[0].split('-');
+    return {
+      year: first[0],
+      month: first[1],
+      mixedMonths: true,
+      periods: [...selectedPeriods].sort(),
+    };
+  }
+  if (selectedPeriods.size === 1) {
+    const [year, month] = [...selectedPeriods][0].split('-');
+    return { year, month, mixedMonths: false, periods: [`${year}-${month}`] };
+  }
+
+  for (const t of allTickets || []) {
+    if (t.billing_status && t.billing_status !== 'pending') continue;
+    const ym = extractTicketYearMonth(t);
+    if (ym) {
+      return { year: ym.year, month: ym.month, mixedMonths: false, periods: [`${ym.year}-${ym.month}`] };
+    }
+  }
+
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'America/Monterrey',
+    year: 'numeric',
+    month: '2-digit',
+  }).formatToParts(now);
+  const year = parts.find((p) => p.type === 'year')?.value || String(now.getUTCFullYear());
+  const month = parts.find((p) => p.type === 'month')?.value || String(now.getUTCMonth() + 1).padStart(2, '0');
+  return { year, month, mixedMonths: false, periods: [`${year}-${month}`] };
+}
+
+/**
+ * Independent invoice request workflow status for Distributor Orders (Pedidos):
+ * Strictly separated from payment_status (Cobranza) and billing_status (Saldo facturable).
+ * Paying an order NEVER auto-triggers individual invoicing or assigns Público en General.
+ */
+export const DISTRIBUTOR_INVOICE_REQUEST_STATUS_META = {
+  not_classified: {
+    code: 'not_classified',
+    label: 'Sin clasificar',
+    badge: 'bg-slate-100 text-slate-600 border-slate-200',
+  },
+  individual_requested: {
+    code: 'individual_requested',
+    label: 'Solicitud individual',
+    badge: 'bg-sky-100 text-sky-900 border-sky-300',
+  },
+  no_individual_request: {
+    code: 'no_individual_request',
+    label: 'Sin solicitud individual',
+    badge: 'bg-slate-100 text-slate-800 border-slate-300',
+  },
+  clarification_pending: {
+    code: 'clarification_pending',
+    label: 'Pendiente de aclaración',
+    badge: 'bg-amber-100 text-amber-950 border-amber-300',
+  },
+};
+
+/**
+ * Produces non-blocking reference advisories for Distributor Orders (never locks payment method/form
+ * and never invents payment data or auto-substitutes fiscal receptors).
+ */
+export function detectOrderPaymentBillingAlerts(rem = {}, requestInfo = null) {
+  const alerts = [];
+  const reqStatus = requestInfo?.status || rem.invoice_request_status || 'not_classified';
+
+  if (rem.payment_status === 'paid' && reqStatus === 'no_individual_request' && ['pending', 'partial'].includes(rem.billing_status)) {
+    alerts.push('Venta cobrada sin solicitud individual: revisa su tratamiento fiscal al cierre mensual (no se asigna Público en General en automático).');
+  }
+  if (reqStatus === 'clarification_pending') {
+    const reason = String(requestInfo?.reason || rem.clarification_reason || '').trim();
+    const owner = String(requestInfo?.owner || rem.clarification_owner || '').trim();
+    alerts.push(
+      `Aclaración pendiente${owner ? ` (${owner})` : ''}${reason ? `: ${reason}` : ': confirma receptor o evidencia de cobro antes de emitir.'}`
+    );
+  }
+  if (rem.payment_status === 'unpaid' && reqStatus === 'individual_requested') {
+    alerts.push('Solicitud individual en pedido sin cobro registrado: verifica si corresponde emitir como PPD (99) o esperar comprobante.');
+  }
+  return alerts;
 }

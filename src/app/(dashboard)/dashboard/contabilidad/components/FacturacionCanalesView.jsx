@@ -1,5 +1,5 @@
 'use client';
-import React, { useState } from 'react';
+import React, { useState, useMemo, useEffect } from 'react';
 import {
   AlertTriangle,
   ChevronLeft,
@@ -14,6 +14,7 @@ import {
 } from 'lucide-react';
 import {
   BILLING_INVOICE_STATUS_META,
+  deriveGlobalPeriodFromTickets,
   validateGlobalBillingInfo,
 } from '@/lib/accounting-cfdi.mjs';
 
@@ -55,9 +56,31 @@ export default function FacturacionCanalesView({
   onStartCreditNote,
 }) {
   const [selectedPosIds, setSelectedPosIds] = useState(() => new Set());
-  const [globalMonth, setGlobalMonth] = useState('12');
-  const [globalYear, setGlobalYear] = useState('2026');
+  const initialPeriod = useMemo(() => deriveGlobalPeriodFromTickets([], posTickets), []);
+  const [globalMonth, setGlobalMonth] = useState(initialPeriod.month);
+  const [globalYear, setGlobalYear] = useState(initialPeriod.year);
+  const [periodTouched, setPeriodTouched] = useState(false);
   const [globalError, setGlobalError] = useState(null);
+
+  const selectedTicketsList = useMemo(
+    () => (posTickets || []).filter((t) => selectedPosIds.has(t.id || t.source_id)),
+    [posTickets, selectedPosIds]
+  );
+
+  const derivedPeriod = useMemo(
+    () => deriveGlobalPeriodFromTickets(selectedTicketsList, posTickets),
+    [selectedTicketsList, posTickets]
+  );
+
+  useEffect(() => {
+    if (selectedTicketsList.length > 0 && !derivedPeriod.mixedMonths) {
+      setGlobalMonth(derivedPeriod.month);
+      setGlobalYear(derivedPeriod.year);
+    } else if (!periodTouched && posTickets.length > 0) {
+      setGlobalMonth(derivedPeriod.month);
+      setGlobalYear(derivedPeriod.year);
+    }
+  }, [selectedTicketsList.length, derivedPeriod.month, derivedPeriod.year, derivedPeriod.mixedMonths, periodTouched, posTickets.length]);
 
   const togglePos = (id) => {
     setGlobalError(null);
@@ -70,9 +93,19 @@ export default function FacturacionCanalesView({
   };
 
   if (mode === 'mostrador') {
-    const selectedTickets = posTickets.filter((t) => selectedPosIds.has(t.id || t.source_id));
+    const selectedTickets = selectedTicketsList;
     const handleGlobalConvert = () => {
       setGlobalError(null);
+      if (derivedPeriod.mixedMonths) {
+        setGlobalError(
+          `Los tickets seleccionados pertenecen a meses distintos (${derivedPeriod.periods.join(', ')}). La Factura Global mensual SAT admite únicamente tickets de un mismo mes.`
+        );
+        return;
+      }
+      if (selectedTicketsList.length && (globalMonth !== derivedPeriod.month || String(globalYear) !== derivedPeriod.year)) {
+        setGlobalError('El periodo debe coincidir con los tickets seleccionados.');
+        return;
+      }
       const check = validateGlobalBillingInfo({ periodicity: '04', months: globalMonth, year: globalYear });
       if (!check.valid) {
         setGlobalError(check.error);
@@ -131,7 +164,10 @@ export default function FacturacionCanalesView({
             <select
               aria-label="Mes Factura Global"
               value={globalMonth}
-              onChange={(e) => setGlobalMonth(e.target.value)}
+              onChange={(e) => {
+                setPeriodTouched(true);
+                setGlobalMonth(e.target.value);
+              }}
               className="px-2 py-1.5 rounded-xl border border-slate-200 bg-white font-mono text-xs font-bold"
             >
               {Array.from({ length: 12 }, (_, i) => String(i + 1).padStart(2, '0')).map((m) => (
@@ -144,7 +180,10 @@ export default function FacturacionCanalesView({
               type="number"
               aria-label="Año Factura Global"
               value={globalYear}
-              onChange={(e) => setGlobalYear(e.target.value)}
+              onChange={(e) => {
+                setPeriodTouched(true);
+                setGlobalYear(e.target.value);
+              }}
               className="w-20 px-2 py-1.5 rounded-xl border border-slate-200 font-mono text-xs font-bold"
             />
             <button

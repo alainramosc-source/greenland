@@ -36,6 +36,8 @@ import {
   attachCustomsToBillingPrepareSources,
   validateTestIssueEligibility,
   buildTestIssueBody,
+  deriveGlobalPeriodFromTickets,
+  detectOrderPaymentBillingAlerts,
 } from './accounting-cfdi.mjs';
 
 describe('accounting-cfdi pure logic', () => {
@@ -506,4 +508,69 @@ describe('accounting-cfdi pure logic', () => {
       use: 'G01',
     });
   });
+
+  test('Entrega 06 UX: computes tax-exclusive unit_price_net, strips trailing description commas, derives dynamic Global period, and flags distributor request advisories', () => {
+    // 100 units at $116 IVA-inclusive => net unit price = $100.00, tax_base = $10,000.00
+    const calc = calculateCfdiLine({
+      quantity: 100,
+      unit_price: 116,
+      tax_included: true,
+      tax_object: '02',
+      iva_rate: 0.16,
+    });
+    expect(calc.unit_price_net).toBe(100);
+    expect(calc.tax_base).toBe(10000);
+    expect(calc.iva_amount).toBe(1600);
+    expect(calc.total).toBe(11600);
+
+    // Trailing comma stripped cleanly from product description in draft payload
+    const seed = createSyntheticCfdiPreviewData();
+    const draft = buildFacturapiDraftPayload({
+      client: seed.clients[1],
+      series: seed.series[0],
+      lines: [
+        {
+          ...seed.products[2],
+          description: 'Servicio nacional ejemplo, ',
+          quantity: 1,
+          unit_price: 116,
+          tax_included: true,
+          sourceRemisionFolio: 'ORD-REF-1',
+        },
+      ],
+      availablePoolsBySku: seed.availablePoolsBySku,
+    });
+    expect(draft.payload.items[0].product.description).toBe('Servicio nacional ejemplo');
+    expect(draft.payload.items[0].product.price_net).toBe(100);
+    expect(draft.payload.items[0].source_remision_folio).toBe('ORD-REF-1');
+
+    // Dynamic Global period derives 2027-01 from Jan 2027 tickets and flags cross-month selection
+    const janTicket = { id: 't1', day: '2027-01-01', billing_status: 'pending' };
+    const decTicket = { id: 't2', day: '2026-12-30', billing_status: 'pending' };
+    expect(deriveGlobalPeriodFromTickets([], [janTicket])).toEqual({
+      year: '2027',
+      month: '01',
+      mixedMonths: false,
+      periods: ['2027-01'],
+    });
+    expect(deriveGlobalPeriodFromTickets([janTicket, decTicket], [janTicket, decTicket]).mixedMonths).toBe(true);
+
+    // Distributor invoice request advisories remain non-blocking and flag month-end review / clarification
+    const noReqAlerts = detectOrderPaymentBillingAlerts(
+      { payment_status: 'paid', billing_status: 'pending' },
+      { status: 'no_individual_request' }
+    );
+    expect(noReqAlerts[0]).toMatch(/cierre mensual/i);
+
+    const clarifAlerts = detectOrderPaymentBillingAlerts(
+      { payment_status: 'paid', billing_status: 'pending' },
+      { status: 'clarification_pending', reason: 'Depósito de tercero', owner: 'Contabilidad' }
+    );
+    expect(clarifAlerts[0]).toMatch(/Depósito de tercero/);
+    expect(clarifAlerts[0]).toMatch(/Contabilidad/);
+  });
+});
+
+test('POS assigns the Monterrey month even if the listing supplies a UTC date', () => {
+  expect(deriveGlobalPeriodFromTickets([{date:'2027-02-01',created_at:'2027-02-01T03:00:00Z'}])).toMatchObject({year:'2027',month:'01'});
 });

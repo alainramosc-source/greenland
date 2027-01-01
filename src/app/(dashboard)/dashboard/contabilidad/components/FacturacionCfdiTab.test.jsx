@@ -775,4 +775,98 @@ describe('FacturacionCfdiTab (CFDI 4.0 TEST local design)', () => {
       expect(screen.getByText(/SAT 56121403 · H87/i)).toBeTruthy();
     });
   });
+  test('Entrega 06 UX: Mostrador derives Jan 2027 Global period & locks individual POS payment, while Remisiones exposes independent distributor request workflow', async () => {
+    const posId = '00000000-0000-4000-8000-0000000000p2';
+    const onLoadBillingOrders = jest.fn(async ({ filters }) => {
+      if (filters?.source_type === 'pos') {
+        return {
+          ok: true,
+          rpcMissing: false,
+          data: {
+            snapshot: 'snap-pos-jan',
+            next_cursor: null,
+            summary: { total_count: 1, currency: 'MXN', pending_total: 232, pending_units: 2, historical_count: 0, review_count: 0 },
+            items: [
+              {
+                source_type: 'pos',
+                source_id: posId,
+                order_folio: 'POS-002',
+                day: '2027-01-01',
+                commercial_name: 'Mostrador',
+                operational_status: 'completed',
+                payment_status: 'paid',
+                billing_status: 'pending',
+                gross: 232,
+                currency: 'MXN',
+                version: 'vp2',
+                pending_units: 2,
+                pending_total: 232,
+              },
+            ],
+          },
+        };
+      }
+      return { ok: true, rpcMissing: false, data: { snapshot: 's', next_cursor: null, summary: { total_count: 0 }, items: [] } };
+    });
+
+    const onLoadBillingOrderDetail = jest.fn(async () => ({
+      ok: true,
+      rpcMissing: false,
+      data: {
+        source_type: 'pos',
+        source_id: posId,
+        order_folio: 'POS-002',
+        day: '2027-01-01',
+        pos_form: '03',
+        commercial_name: 'Mostrador',
+        operational_status: 'completed',
+        payment_status: 'paid',
+        billing_status: 'pending',
+        gross: 232,
+        currency: 'MXN',
+        version: 'vp2',
+        pending_units: 2,
+        pending_total: 232,
+        items: [
+          {
+            line_id: '1',
+            product_id: '00000000-0000-4000-8000-000000000099',
+            sku: 'SKU-POS-1',
+            description: 'Producto POS',
+            original_qty: 2,
+            invoiced_qty: 0,
+            reserved_qty: 0,
+            pending_qty: 2,
+            unit_price: 116,
+            tax_included: true,
+          },
+        ],
+      },
+    }));
+
+    render(
+      <FacturacionCfdiTab
+        canCapture={true}
+        onLoadBillingOrders={onLoadBillingOrders}
+        onLoadBillingOrderDetail={onLoadBillingOrderDetail}
+      />
+    );
+
+    // Mostrador derives 2027 / Mes 01 dynamically from POS-002 (never hardcoded 2026-12!)
+    fireEvent.click(screen.getByText(/Mostrador \(/i));
+    await waitFor(() => expect(screen.getByText('POS-002')).toBeTruthy());
+    await waitFor(() => {
+      expect(screen.getByLabelText('Mes Factura Global').value).toBe('01');
+      expect(screen.getByLabelText('Año Factura Global').value).toBe('2027');
+    });
+
+    // Individual POS ticket inherits PUE / 03 from pos_form and locks both dropdowns
+    fireEvent.click(screen.getByText('Facturar ticket'));
+    await waitFor(() => {
+      expect(screen.getByLabelText('Método de pago').value).toBe('PUE');
+      expect(screen.getByLabelText('Método de pago').disabled).toBe(true);
+      expect(screen.getByLabelText('Forma de pago').value).toBe('03');
+      expect(screen.getByLabelText('Forma de pago').disabled).toBe(true);
+    });
+  });
 });

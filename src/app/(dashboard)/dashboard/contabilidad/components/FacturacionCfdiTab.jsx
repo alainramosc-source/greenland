@@ -1706,7 +1706,7 @@ export default function FacturacionCfdiTab({
           onSetBoundary={onSetBillingBoundary ? handleSetBoundaryAndReload : null}
           onConvertToInvoice={handleConvertRemisiones}
           onOpenHistoryFilter={(folio) => {
-            setHistSearch(folio);
+            setHistStatus('ALL'); setHistType('ALL'); setHistSearch(folio);
             setSubView('historial');
           }}
         />
@@ -1996,6 +1996,11 @@ export default function FacturacionCfdiTab({
                               <span className="font-mono text-[10px] text-slate-500">
                                 SAT {line.product_key} · {line.unit_key}
                               </span>
+                              {line.sourceRemisionFolio && (
+                                <span className="px-1.5 py-0.5 rounded bg-sky-100 text-sky-900 font-mono text-[9px] font-extrabold">
+                                  Origen: {line.sourceRemisionFolio}
+                                </span>
+                              )}
                             </div>
                             <input
                               type="text"
@@ -3224,6 +3229,25 @@ export default function FacturacionCfdiTab({
                 </div>
               </div>
 
+              {/* Referencias de Remisiones / Tickets de Origen (control interno, no se timbra al SAT) */}
+              {draftOriginMeta?.folios?.length > 0 && (
+                <div className="p-3 rounded-2xl bg-sky-50 border border-sky-200 text-sky-950 flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <p className="text-[10px] font-extrabold uppercase text-sky-700">
+                      Referencias de origen (control interno · no altera el XML SAT)
+                    </p>
+                    <p className="font-mono font-black text-xs text-sky-950">
+                      {draftOriginMeta.channel}: {draftOriginMeta.folios.join(', ')}
+                    </p>
+                  </div>
+                  {draftOriginMeta.commercialClients?.length > 0 && (
+                    <span className="text-[11px] text-sky-800 font-semibold">
+                      Comercial: {draftOriginMeta.commercialClients.join(' / ')}
+                    </span>
+                  )}
+                </div>
+              )}
+
               {/* Conceptos + Información Aduanera */}
               <div className="overflow-x-auto border border-slate-200 rounded-2xl">
                 <table className="w-full text-xs text-left border-collapse">
@@ -3232,7 +3256,7 @@ export default function FacturacionCfdiTab({
                       <th className="py-2 px-3">Cant.</th>
                       <th className="py-2 px-3">Clave / Unidad</th>
                       <th className="py-2 px-3">Descripción e Información Aduanera</th>
-                      <th className="py-2 px-3 text-right">P. Unitario</th>
+                      <th className="py-2 px-3 text-right">P. Unitario (sin IVA)</th>
                       <th className="py-2 px-3 text-right">Importe</th>
                     </tr>
                   </thead>
@@ -3244,7 +3268,14 @@ export default function FacturacionCfdiTab({
                           {item.product.product_key} / {item.product.unit_key}
                         </td>
                         <td className="py-2.5 px-3 space-y-1">
-                          <p className="font-bold text-slate-900">{item.product.description}</p>
+                          <div className="flex items-center gap-1.5 flex-wrap">
+                            <p className="font-bold text-slate-900">{item.product.description}</p>
+                            {item.source_remision_folio && (
+                              <span className="px-1.5 py-0.5 rounded bg-sky-100 text-sky-900 font-mono text-[9px] font-extrabold">
+                                Ref: {item.source_remision_folio}
+                              </span>
+                            )}
+                          </div>
                           {item.customs_allocations.length > 0 && (
                             <div className="space-y-0.5 pt-0.5">
                               {item.customs_allocations.map((c, ci) => (
@@ -3257,7 +3288,14 @@ export default function FacturacionCfdiTab({
                           )}
                         </td>
                         <td className="py-2.5 px-3 text-right font-mono">
-                          {fmtMoney(item.product.price, currency)}
+                          <span className="font-bold text-slate-900">
+                            {fmtMoney(item.product.price_net ?? item.product.price, currency)}
+                          </span>
+                          {item.product.tax_included && (
+                            <span className="block text-[9px] text-slate-400">
+                              IVA inc. origen: {fmtMoney(item.product.price, currency)}
+                            </span>
+                          )}
                         </td>
                         <td className="py-2.5 px-3 text-right font-mono font-black">
                           {fmtMoney(draftEvaluation.totals.lines[idx]?.calc.tax_base || 0, currency)}
