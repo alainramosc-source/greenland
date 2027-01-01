@@ -921,14 +921,14 @@ export default function FacturacionCfdiTab({
     async (rawOrigins = [], sourceType = 'order') => {
       const detailedList = [];
       for (const orig of rawOrigins || []) {
-        if (!orig.synthetic && (!Array.isArray(orig.items) || orig.items.length === 0) && onLoadBillingOrderDetail) {
+        if (!orig.synthetic && (sourceType === 'pos' || !Array.isArray(orig.items) || orig.items.length === 0) && onLoadBillingOrderDetail) {
           const detailed = await handleLoadServerOrderDetail(orig.source_type || sourceType, orig.source_id || orig.order_id || orig.id);
           if (detailed) {
             detailedList.push(detailed);
             continue;
           }
         }
-        detailedList.push(orig);
+        detailedList.push(sourceType === 'pos' && !orig.synthetic ? { ...orig, pos_form: null } : orig);
       }
 
       if (!onLoadBillingCatalog) return detailedList;
@@ -1057,6 +1057,11 @@ export default function FacturacionCfdiTab({
 
   const handleConvertPosTickets = async (tickets, asGlobal = false, globalInfo = null) => {
     const hydrated = await hydrateOriginsWithFiscalProducts(tickets, 'pos');
+    const ticketPayment = !asGlobal && hydrated.length === 1 && !hydrated[0].synthetic;
+    if (ticketPayment) {
+      setPaymentMethod('PUE');
+      setPaymentForm(['01','03'].includes(hydrated[0].pos_form) ? hydrated[0].pos_form : '');
+    }
     const pseudoRemisiones = hydrated.map((t) => ({
       synthetic: t.synthetic,
       source_type: 'pos',
@@ -1079,7 +1084,7 @@ export default function FacturacionCfdiTab({
     setConfirmTestIssue(false);
     setDraftOriginMeta({
       channel: asGlobal ? 'Factura Global Mostrador (POS)' : 'Venta Mostrador (POS)',
-      mode: asGlobal ? 'global' : 'ticket',
+      mode: asGlobal ? 'global' : 'ticket', ticketPayment,
       folios: pseudoRemisiones.map((t) => t.order_folio),
       commercialClients: Array.from(new Set(pseudoRemisiones.map((t) => t.commercial_client))),
       sources: built.sources,
@@ -1852,7 +1857,7 @@ export default function FacturacionCfdiTab({
                 </label>
                 <select
                   aria-label="Método de pago"
-                  disabled={issueState?.status === 'uncertain' || issueState?.status === 'issued'}
+                  disabled={draftOriginMeta?.ticketPayment || issueState?.status === 'uncertain' || issueState?.status === 'issued'}
                   value={paymentMethod}
                   onChange={(e) => handlePaymentMethodChange(e.target.value)}
                   className="w-full px-3 py-2 rounded-xl border border-slate-200 bg-white font-bold text-slate-900 disabled:bg-slate-100"
@@ -1867,15 +1872,16 @@ export default function FacturacionCfdiTab({
 
               <div>
                 <label className="block text-[10px] font-extrabold uppercase text-slate-500 mb-1">
-                  Forma de Pago
+                  Forma de Pago {draftOriginMeta?.ticketPayment && (paymentForm ? "· Del ticket" : "· Revisar cobro en Mostrador")}
                 </label>
                 <select
                   aria-label="Forma de pago"
                   value={paymentForm}
-                  disabled={paymentMethod === 'PPD' || issueState?.status === 'uncertain' || issueState?.status === 'issued'}
+                  disabled={draftOriginMeta?.ticketPayment || paymentMethod === 'PPD' || issueState?.status === 'uncertain' || issueState?.status === 'issued'}
                   onChange={(e) => setPaymentForm(e.target.value)}
                   className="w-full px-3 py-2 rounded-xl border border-slate-200 bg-white font-bold text-slate-900 disabled:bg-slate-100"
                 >
+                  {draftOriginMeta?.ticketPayment && !paymentForm && <option value="">Pago sin identificar</option>}
                   {CFDI_PAYMENT_FORMS.map((f) => (
                     <option key={f.code} value={f.code}>
                       {f.label}
@@ -2202,7 +2208,7 @@ export default function FacturacionCfdiTab({
                       ) : (
                         <button
                           type="button"
-                          disabled={prepareBusy || Boolean(pendingPrepare?.result)}
+                          disabled={prepareBusy || (draftOriginMeta?.ticketPayment && !paymentForm) || Boolean(pendingPrepare?.result)}
                           onClick={() => handlePrepareTestReservation(false)}
                           className="px-3 py-1.5 rounded-xl bg-indigo-900 hover:bg-indigo-800 text-white font-extrabold border-none cursor-pointer disabled:opacity-45"
                         >

@@ -896,7 +896,7 @@ export function normalizeServerBillingOrigin(row = {}, warehousesById = {}) {
 
   return {
     synthetic: false,
-    source_type: row.source_type || 'order',
+    source_type: row.source_type || 'order', pos_form: row.pos_form ?? null,
     channel: row.source_type === 'pos' ? 'pos' : 'orders',
     order_id: row.source_id,
     source_id: row.source_id,
