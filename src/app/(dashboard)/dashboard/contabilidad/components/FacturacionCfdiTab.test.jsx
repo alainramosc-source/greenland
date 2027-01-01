@@ -463,6 +463,9 @@ describe('FacturacionCfdiTab (CFDI 4.0 TEST local design)', () => {
     });
     fireEvent.click(screen.getByText(/Confirmar asignación/i));
 
+    expect(screen.getByText(/2 pedimento\(s\).*10\/10/i)).toBeTruthy();
+    expect(screen.queryByText(/Asignar pedimentos \(0\/10\)/i)).toBeNull();
+
     // Prepare TEST reservation -> first call returns uncertain -> retry reuses exact same requestId & customs
     fireEvent.click(screen.getByText(/Preparar reserva TEST/i));
     await waitFor(() => expect(screen.getByText(/Reintentar reserva TEST \(mismo UUID\)/i)).toBeTruthy());

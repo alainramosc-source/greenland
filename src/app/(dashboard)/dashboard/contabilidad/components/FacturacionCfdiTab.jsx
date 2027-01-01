@@ -1973,7 +1973,7 @@ export default function FacturacionCfdiTab({
                   </thead>
                   <tbody className="divide-y divide-slate-100">
                     {draftEvaluation.totals.lines.map((line) => {
-                      const pools = availablePoolsBySku[String(line.sku || '').toUpperCase()] || [];
+                      const pools = computeRemainingPoolsForLine(effectiveAvailablePoolsBySku, line.sku, lines, line.id);
                       const pedCheck = line.requires_pedimento
                         ? validatePedimentoAllocations(pools, line.allocationsById || {}, Number(line.quantity), {
                             inheritedAllocations: line.inheritedAllocations,
