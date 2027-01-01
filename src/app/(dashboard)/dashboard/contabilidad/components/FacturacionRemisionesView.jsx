@@ -52,7 +52,7 @@ const fmtInt = (val) => {
  * - Never renders live links to synthetic demo order IDs.
  */
 export default function FacturacionRemisionesView({
-  remisiones = [],
+  portalLab = false, remisiones = [],
   clients = [],
   serverMode = false,
   serverSummary = null,
@@ -706,7 +706,7 @@ export default function FacturacionRemisionesView({
                               </p>
                             </div>
                             <div className="p-3 rounded-xl bg-white border border-slate-200 space-y-1">
-                              <p className="text-[10px] font-extrabold uppercase text-slate-400">
+                              {portalLab && !rem.synthetic ? <OrderReceipts key={rem.order_id} orderId={rem.order_id} currency={rem.currency} /> : <><p className="text-[10px] font-extrabold uppercase text-slate-400">
                                 CFDI Relacionados ({rem.related_cfdis?.length || 0})
                               </p>
                               {!rem.related_cfdis?.length ? (
@@ -724,7 +724,7 @@ export default function FacturacionRemisionesView({
                                   ))}
                                 </div>
                               )}
-                            </div>
+                            </>}</div>
                           </div>
 
                           {/* Partidas: Original / Surtida / Entregada / Elegible / Fact. previa / Reservada / Pendiente / Facturar ahora */}
@@ -864,4 +864,38 @@ export default function FacturacionRemisionesView({
       </div>
     </div>
   );
+}
+
+function OrderReceipts({ orderId, currency }) {
+  const [pages, setPages] = useState([null]);
+  const [result, setResult] = useState(null);
+  const [error, setError] = useState(false);
+  React.useEffect(() => {
+    let active = true;
+    setError(false);
+    setResult(null);
+    async function fetchPage() {
+      const { createClient } = await import('@/utils/supabase/client');
+      const { data, error } = await createClient().rpc('lab_order_receipts', {
+        p_order: orderId, p_after: pages[pages.length - 1],
+      });
+      if (error || !Array.isArray(data?.items)) throw new Error();
+      if (active) setResult(data);
+    }
+    fetchPage().catch(() => { if (active) setError(true); });
+    return () => { active = false; };
+  }, [orderId, pages]);
+  if (error) return <button type="button" onClick={() => setPages([...pages])}>No se pudieron consultar los CFDI. Reintentar</button>;
+  if (!result) return <p>Consultando CFDI…</p>;
+  return <div className="text-xs space-y-2">
+    <strong>CFDI relacionados ({result.total_count})</strong>
+    {!result.total_count && <p>Sin CFDI TEST visibles para tu usuario.</p>}
+    {result.items.map(c => <div key={c.uuid}>
+      <b>{c.series}-{c.folio} · {fmtMoney(c.applied, currency)} de este pedido</b>
+      {Number(c.total) !== Number(c.applied) && <p>Total del CFDI {fmtMoney(c.total, currency)}</p>}
+      <p className="font-mono break-all">{c.uuid}</p>
+    </div>)}
+    {pages.length > 1 && <button type="button" onClick={() => setPages(pages.slice(0,-1))}>Anterior</button>}
+    {result.next_cursor && <button type="button" onClick={() => setPages([...pages,result.next_cursor])}>Siguiente</button>}
+  </div>;
 }

@@ -1629,7 +1629,7 @@ export default function FacturacionCfdiTab({
         <div className="flex flex-wrap items-center gap-1.5">
           {[
             { id: 'remisiones', label: `Remisiones (${serverRemSummary?.total_count ?? (portalLab?0:billingCenter.remisiones.length)})`, icon: ClipboardList },
-            { id: 'mostrador', label: `Mostrador (${serverPosSummary?.total_count ?? (portalLab?0:billingCenter.posTickets.length)})`, icon: Store },
+            { id: 'mostrador', label: `Mostrador (${serverPosSummary?.total_count ?? (portalLab?'…':billingCenter.posTickets.length)})`, icon: Store },
             { id: 'pro', label: `Consignación PRO (${billingCenter.proConsignment.length})`, icon: Warehouse },
             { id: 'nueva', label: 'Nueva Factura CFDI 4.0', icon: FilePlus2 },
             { id: 'historial', label: `Historial (${history.length})`, icon: History },
@@ -1671,7 +1671,7 @@ export default function FacturacionCfdiTab({
 
       {/* SUBVIEW 0: REMISIONES AUTOMÁTICAS DESDE PEDIDOS */}
       {subView === 'remisiones' && (
-        <FacturacionRemisionesView
+        <FacturacionRemisionesView portalLab={portalLab}
           remisiones={serverRemisiones && !billingRpcPending ? serverRemisiones : portalLab ? [] : billingCenter.remisiones}
           clients={clients}
           serverMode={Boolean(serverRemisiones && !billingRpcPending)}
