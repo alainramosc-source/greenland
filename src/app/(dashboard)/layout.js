@@ -1,12 +1,12 @@
-import SiteDocument from '@/components/layout/SiteDocument';
+import '@/app/globals.css';
 import DashboardShell from './DashboardShell';
 
-export { metadata } from '@/components/layout/SiteDocument';
+export const metadata={title:'GreenLand · Contabilidad TEST',robots:{index:false,follow:false}};
 
 export default function Layout({ children }) {
   return (
-    <SiteDocument>
+    <html lang="es"><body>
       <DashboardShell>{children}</DashboardShell>
-    </SiteDocument>
+    </body></html>
   );
 }

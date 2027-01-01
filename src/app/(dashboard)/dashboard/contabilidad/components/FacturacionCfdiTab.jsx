@@ -1,5 +1,5 @@
 'use client';
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect, useCallback } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
@@ -30,6 +30,7 @@ import {
 import PedimentoAllocationPicker from '@/components/customs/PedimentoAllocationPicker';
 import FacturacionRemisionesView from './FacturacionRemisionesView';
 import FacturacionCanalesView from './FacturacionCanalesView';
+import FacturacionProductosView from './FacturacionProductosView';
 import { formatSatPedimento } from '@/lib/accounting-customs.mjs';
 import {
   CFDI_PAGE_SIZE,
@@ -42,6 +43,19 @@ import {
   CFDI_STATUS_META,
   validateCfdiClient,
   validateCfdiSeries,
+  normalizeBillingProductRow,
+  normalizeBillingClientRow,
+  normalizeBillingSeriesRow,
+  normalizeServerCustomsPool,
+  buildBillingClientSaveRow,
+  buildBillingSeriesSaveRow,
+  attachCustomsToBillingPrepareSources,
+  generateBillingRequestId,
+  validateTestIssueEligibility,
+  buildTestIssueBody,
+  savePendingTestIssue,
+  loadPendingTestIssue,
+  clearPendingTestIssue,
   autoDistributePedimentosFifo,
   resolveSinglePedimentoAutoAssign,
   validatePedimentoAllocations,
@@ -49,6 +63,7 @@ import {
   buildDraftLinesFromRemisiones,
   buildFacturapiDraftPayload,
   summarizeCfdiHistory,
+  normalizeServerBillingOrigin,
   createSyntheticCfdiPreviewData,
   createSyntheticBillingCenterData,
 } from '@/lib/accounting-cfdi.mjs';
@@ -108,20 +123,183 @@ function buildInitialLineFromProduct(product, availablePoolsBySku, quantity = 10
   };
 }
 
+const EMPTY_OBJECT = {};
+const EMPTY_ARRAY = [];
+
 export default function FacturacionCfdiTab({
   organization = null,
+  actorId,
+  portalLab=false,
   canCapture = false,
+  canApprove = false,
+  warehousesById = EMPTY_OBJECT,
+  activeDistributors = EMPTY_ARRAY,
+  onSetBillingBoundary = null,
+  onLoadBillingOrders = null,
+  onLoadBillingOrderDetail = null,
+  onPrepareBillingRequest = null,
+  onLoadBillingCatalog = null,
+  onLoadAllBillingCatalogProducts = null,
+  onSaveBillingCatalog = null,
+  onLoadBillingProfileHint = null,
+  onLoadBillingCustomsOptions = null,
+  onIssueTestCfdi = null,
+  onDownloadTestCfdiFile = null,
 }) {
   const seed = useMemo(() => createSyntheticCfdiPreviewData(), []);
   const billingCenter = useMemo(() => createSyntheticBillingCenterData(), []);
 
-  const [subView, setSubView] = useState('nueva'); // 'remisiones' | 'mostrador' | 'pro' | 'nueva' | 'historial' | 'complementos' | 'notas_credito' | 'clientes' | 'series'
+  const [subView, setSubView] = useState('nueva'); // 'remisiones' | 'mostrador' | 'pro' | 'nueva' | 'historial' | 'complementos' | 'notas_credito' | 'productos' | 'clientes' | 'series'
   const [clients, setClients] = useState(() => seed.clients);
   const [seriesList, setSeriesList] = useState(() => seed.series);
-  const [history] = useState(() => seed.history);
+  const [history, setHistory] = useState(()=>portalLab?[]:seed.history);
+  useEffect(()=>{
+    if(!portalLab)return;
+    let active=true;
+    (async()=>{
+      const {createClient}=await import('@/utils/supabase/client');
+      let cursor=null; const rows=[];
+      do{
+        const {data,error}=await createClient().rpc('lab_history',{p_after:cursor});
+        if(error||!active)return;
+        rows.push(...data.items);cursor=data.next_cursor;
+      }while(cursor);
+      setHistory(prev=>[...prev,...rows.filter(row=>!prev.some(p=>p.request_id===row.request_id))]);
+    })();
+    return ()=>{active=false};
+  },[]);
   const [products] = useState(() => seed.products);
   const [availablePoolsBySku] = useState(() => seed.availablePoolsBySku);
-  const [draftOriginMeta, setDraftOriginMeta] = useState(null); // { channel, folios, commercialClients, mode }
+  const [draftOriginMeta, setDraftOriginMeta] = useState(null); // { channel, folios, commercialClients, mode, sources, globalInfo }
+
+  // Live Contract 02 billing_orders / billing_order state (gracefully falls back to synthetic when RPC is local-only)
+  const [billingRpcPending, setBillingRpcPending] = useState(false);
+  const [serverRemisiones, setServerRemisiones] = useState(null);
+  const [serverRemSummary, setServerRemSummary] = useState(null);
+  const [serverRemCursors, setServerRemCursors] = useState([null]);
+  const [serverRemNextCursor, setServerRemNextCursor] = useState(null);
+  const [serverRemSnapshot, setServerRemSnapshot] = useState(null);
+  const [serverRemFilters, setServerRemFilters] = useState({});
+  const [serverRemLoading, setServerRemLoading] = useState(false);
+  const [serverRemNotice, setServerRemNotice] = useState(null);
+
+  const [serverPosTickets, setServerPosTickets] = useState(null);
+  const [serverPosSummary, setServerPosSummary] = useState(null);
+  const [serverPosCursors, setServerPosCursors] = useState([null]);
+  const [serverPosNextCursor, setServerPosNextCursor] = useState(null);
+  const [serverPosSnapshot, setServerPosSnapshot] = useState(null);
+  const [serverPosLoading, setServerPosLoading] = useState(false);
+  const [serverPosNotice, setServerPosNotice] = useState(null);
+
+  const fetchServerChannelPage = useCallback(
+    async (sourceType, after = null, expectedSnapshot = null, extraFilters = null) => {
+      if (!onLoadBillingOrders) return;
+      const isPos = sourceType === 'pos';
+      const activeExtra = extraFilters !== null ? extraFilters : isPos ? {} : serverRemFilters;
+      if (isPos) {
+        setServerPosLoading(true);
+        setServerPosNotice(null);
+      } else {
+        setServerRemLoading(true);
+        setServerRemNotice(null);
+      }
+      try {
+        const res = await onLoadBillingOrders({
+          filters: { ...activeExtra, source_type: sourceType },
+          after,
+          limit: CFDI_PAGE_SIZE,
+        });
+        if (res.rpcMissing) {
+          setBillingRpcPending(true);
+          return;
+        }
+        if (!res.ok) {
+          const msg = res.error || 'No se pudo consultar la bandeja de facturación.';
+          if (isPos) setServerPosNotice(msg);
+          else setServerRemNotice(msg);
+          return;
+        }
+        setBillingRpcPending(false);
+        const data = res.data || {};
+        // Contract 02: if snapshot changed mid-pagination, restart cleanly from page 1
+        if (after && expectedSnapshot && data.snapshot && data.snapshot !== expectedSnapshot) {
+          const notice = 'El corte cambió durante la paginación; se reinició a la página 1 para mantener consistencia.';
+          if (isPos) {
+            setServerPosCursors([null]);
+            setServerPosNotice(notice);
+          } else {
+            setServerRemCursors([null]);
+            setServerRemNotice(notice);
+          }
+          await fetchServerChannelPage(sourceType, null, null, activeExtra);
+          return;
+        }
+        const normalized = (Array.isArray(data.items) ? data.items : []).map((row) =>
+          normalizeServerBillingOrigin(row, warehousesById)
+        );
+        if (isPos) {
+          setServerPosTickets(normalized);
+          setServerPosSummary(data.summary || null);
+          setServerPosNextCursor(data.next_cursor || null);
+          setServerPosSnapshot(data.snapshot || null);
+        } else {
+          setServerRemisiones(normalized);
+          setServerRemSummary(data.summary || null);
+          setServerRemNextCursor(data.next_cursor || null);
+          setServerRemSnapshot(data.snapshot || null);
+        }
+      } finally {
+        if (isPos) setServerPosLoading(false);
+        else setServerRemLoading(false);
+      }
+    },
+    [onLoadBillingOrders, warehousesById, serverRemFilters]
+  );
+
+  useEffect(() => {
+    if (!onLoadBillingOrders || billingRpcPending) return;
+    if (subView === 'remisiones' && serverRemisiones === null && !serverRemLoading) {
+      fetchServerChannelPage('order', null, null);
+    } else if (subView === 'mostrador' && serverPosTickets === null && !serverPosLoading) {
+      fetchServerChannelPage('pos', null, null);
+    }
+  }, [subView, onLoadBillingOrders, billingRpcPending, serverRemisiones, serverRemLoading, serverPosTickets, serverPosLoading, fetchServerChannelPage]);
+
+  const handleLoadServerOrderDetail = useCallback(
+    async (sourceType, sourceId) => {
+      if (!onLoadBillingOrderDetail) return null;
+      const res = await onLoadBillingOrderDetail(sourceType, sourceId);
+      if (!res.ok || !res.data) return null;
+      const detailed = normalizeServerBillingOrigin(res.data, warehousesById);
+      if (sourceType === 'pos') {
+        setServerPosTickets((prev) =>
+          Array.isArray(prev) ? prev.map((t) => (t.source_id === sourceId ? detailed : t)) : prev
+        );
+      } else {
+        setServerRemisiones((prev) =>
+          Array.isArray(prev) ? prev.map((r) => (r.source_id === sourceId ? detailed : r)) : prev
+        );
+      }
+      return detailed;
+    },
+    [onLoadBillingOrderDetail, warehousesById]
+  );
+
+  const handleSetBoundaryAndReload = useCallback(
+    async (day) => {
+      if (!onSetBillingBoundary) return { ok: false, error: 'RPC no conectada.' };
+      const res = await onSetBillingBoundary(day);
+      if (res.ok) {
+        setServerRemCursors([null]);
+        setServerPosCursors([null]);
+        setServerRemisiones(null);
+        setServerPosTickets(null);
+        await fetchServerChannelPage('order', null, null);
+      }
+      return res;
+    },
+    [onSetBillingBoundary, fetchServerChannelPage]
+  );
 
   // Invoice draft state
   const [selectedClientId, setSelectedClientId] = useState(() => seed.clients[1]?.id || seed.clients[0]?.id || '');
@@ -131,14 +309,30 @@ export default function FacturacionCfdiTab({
   const [cfdiUse, setCfdiUse] = useState(() => seed.clients[1]?.default_use || 'G01');
   const [currency, setCurrency] = useState('MXN');
   const [exchangeRate, setExchangeRate] = useState('1');
-  const [lines, setLines] = useState(() => [
-    buildInitialLineFromProduct(seed.products[0], seed.availablePoolsBySku, 100),
-    buildInitialLineFromProduct(seed.products[1], seed.availablePoolsBySku, 25),
-  ]);
+  const [lines, setLines] = useState(()=>portalLab?[]:[buildInitialLineFromProduct(seed.products[0],seed.availablePoolsBySku,100),buildInitialLineFromProduct(seed.products[1],seed.availablePoolsBySku,25)]);
 
   // Modal states
   const [pickerLineId, setPickerLineId] = useState(null);
+  const [serverCustomsByProductId, setServerCustomsByProductId] = useState({});
+  const [prepareBusy, setPrepareBusy] = useState(false);
+  const [pendingPrepare, setPendingPrepare] = useState(null); // { requestId, payload, uncertain, error, result }
+  // Entrega 05: Facturapi TEST issuance state (zero auto-send; persists exact body before dispatch)
+  const [confirmTestIssue, setConfirmTestIssue] = useState(false);
+  const [issueBusy, setIssueBusy] = useState(false);
+  const [issueState, setIssueState] = useState(null); // { status: 'uncertain'|'issued'|'error'|'disabled'|'conflict', body, receipt, error }
+  const issueScope = actorId ? ':' + actorId + ':' + (organization?.company || '') : '';
+  const [recoveredIssue, setRecoveredIssue] = useState(null); // persisted uncertain attempt recovered from storage
+  const [downloadBusyKey, setDownloadBusyKey] = useState('');
+  const [downloadError, setDownloadError] = useState('');
   const [showPreview, setShowPreview] = useState(false);
+
+  useEffect(() => {
+    if (!canCapture || !onIssueTestCfdi) return;
+    const saved = loadPendingTestIssue(issueScope);
+    if (saved?.body?.request_id) {
+      setRecoveredIssue(saved);
+    }
+  }, [canCapture, onIssueTestCfdi, issueScope]);
   const [pdfBusy, setPdfBusy] = useState(false);
   const [pdfError, setPdfError] = useState('');
   async function downloadTestPdf() {
@@ -180,8 +374,22 @@ export default function FacturacionCfdiTab({
     finally {setPdfBusy(false);}
   }
 
-  // Client form state
+  // Client form state (supports both persistent billing_catalog and local demo fallback)
+  const [catalogRpcPending, setCatalogRpcPending] = useState(false);
+  const [serverClientsMode, setServerClientsMode] = useState(false);
+  const [serverClientsAttempted, setServerClientsAttempted] = useState(false);
+  const [serverClientsLoading, setServerClientsLoading] = useState(false);
+  const [serverClientsTotal, setServerClientsTotal] = useState(null);
+  const [serverClientsCursors, setServerClientsCursors] = useState([null]);
+  const [serverClientsNextCursor, setServerClientsNextCursor] = useState(null);
+  const [editingClient, setEditingClient] = useState(null);
+  const [clientSaving, setClientSaving] = useState(false);
+  const [clientNotice, setClientNotice] = useState(null);
+  const [hintLoadingId, setHintLoadingId] = useState(null);
   const [clientForm, setClientForm] = useState({
+    id: '',
+    profile_id: '',
+    revision: 0,
     tax_id: '',
     legal_name: '',
     tax_system: '601',
@@ -192,15 +400,128 @@ export default function FacturacionCfdiTab({
   const [clientError, setClientError] = useState(null);
   const [clientSearch, setClientSearch] = useState('');
 
-  // Series form state
+  // Series form state (supports persistent billing_catalog + immutable series/kind on edit)
+  const [serverSeriesMode, setServerSeriesMode] = useState(false);
+  const [serverSeriesAttempted, setServerSeriesAttempted] = useState(false);
+  const [serverSeriesLoading, setServerSeriesLoading] = useState(false);
+  const [serverSeriesTotal, setServerSeriesTotal] = useState(null);
+  const [serverSeriesCursors, setServerSeriesCursors] = useState([null]);
+  const [serverSeriesNextCursor, setServerSeriesNextCursor] = useState(null);
+  const [editingSeries, setEditingSeries] = useState(null);
+  const [seriesSaving, setSeriesSaving] = useState(false);
+  const [seriesNotice, setSeriesNotice] = useState(null);
   const [seriesForm, setSeriesForm] = useState({
+    id: '',
+    revision: 0,
     series: '',
     type: 'I',
     next_folio: '1',
     expedition_zip: '',
     label: '',
+    active: true,
   });
   const [seriesError, setSeriesError] = useState(null);
+
+  const fetchServerClientsPage = useCallback(
+    async ({ after = null, search = '' } = {}) => {
+      if (!onLoadBillingCatalog) return;
+      setServerClientsLoading(true);
+      setClientError(null);
+      try {
+        const res = await onLoadBillingCatalog({
+          kind: 'clients',
+          filters: { search },
+          after,
+          limit: CFDI_PAGE_SIZE,
+        });
+        if (res.rpcMissing) {
+          setCatalogRpcPending(true);
+          setServerClientsMode(false);
+          return;
+        }
+        if (!res.ok) {
+          setClientError(res.error || 'No se pudo cargar el catálogo de clientes fiscales.');
+          return;
+        }
+        setCatalogRpcPending(false);
+        setServerClientsMode(true);
+        const data = res.data || {};
+        const items = Array.isArray(data.items) ? data.items.map(normalizeBillingClientRow) : [];
+        setClients(items);
+        setSelectedClientId((prev) => {
+          if (items.some((c) => c.id === prev)) return prev;
+          return prev && prev.startsWith('cli-demo-') ? '' : prev;
+        });
+        setServerClientsTotal(Number(data.total_count ?? items.length));
+        setServerClientsNextCursor(data.next_cursor || null);
+      } finally {
+        setServerClientsLoading(false);
+      }
+    },
+    [onLoadBillingCatalog]
+  );
+
+  const fetchServerSeriesPage = useCallback(
+    async ({ after = null } = {}) => {
+      if (!onLoadBillingCatalog) return;
+      setServerSeriesLoading(true);
+      setSeriesError(null);
+      try {
+        const res = await onLoadBillingCatalog({
+          kind: 'series',
+          filters: {},
+          after,
+          limit: CFDI_PAGE_SIZE,
+        });
+        if (res.rpcMissing) {
+          setCatalogRpcPending(true);
+          setServerSeriesMode(false);
+          return;
+        }
+        if (!res.ok) {
+          setSeriesError(res.error || 'No se pudo cargar el catálogo de series y folios.');
+          return;
+        }
+        setCatalogRpcPending(false);
+        setServerSeriesMode(true);
+        const data = res.data || {};
+        const items = Array.isArray(data.items) ? data.items.map(normalizeBillingSeriesRow) : [];
+        setSeriesList(items);
+        setSelectedSeriesId((prev) => {
+          if (items.some((s) => s.id === prev)) return prev;
+          const activeI = items.find((s) => s.active !== false && s.type === 'I');
+          return activeI?.id || items[0]?.id || '';
+        });
+        setServerSeriesTotal(Number(data.total_count ?? items.length));
+        setServerSeriesNextCursor(data.next_cursor || null);
+      } finally {
+        setServerSeriesLoading(false);
+      }
+    },
+    [onLoadBillingCatalog]
+  );
+
+  // Entrega 06: preload persistent clients & series once so Nueva Factura dropdowns always show real DB records
+  useEffect(() => {
+    if (!onLoadBillingCatalog || catalogRpcPending) return;
+    if (!serverClientsAttempted && !serverClientsLoading) {
+      setServerClientsAttempted(true);
+      fetchServerClientsPage({ after: null, search: '' });
+    }
+    if (!serverSeriesAttempted && !serverSeriesLoading) {
+      setServerSeriesAttempted(true);
+      fetchServerSeriesPage({ after: null });
+    }
+  }, [
+    onLoadBillingCatalog,
+    catalogRpcPending,
+    serverClientsAttempted,
+    serverClientsLoading,
+    serverSeriesAttempted,
+    serverSeriesLoading,
+    fetchServerClientsPage,
+    fetchServerSeriesPage,
+  ]);
 
   // History filters & pagination (50/page)
   const [histSearch, setHistSearch] = useState('');
@@ -219,6 +540,19 @@ export default function FacturacionCfdiTab({
     [seriesList, activeSeries, selectedSeriesId]
   );
 
+  // Merge server-fetched pools with synthetic demo pools for cross-line shared availability checks
+  const effectiveAvailablePoolsBySku = useMemo(() => {
+    const merged = { ...availablePoolsBySku };
+    for (const line of lines) {
+      if (!line.product_id) continue;
+      const st = serverCustomsByProductId[line.product_id];
+      if (st && st.loaded && !st.rpcMissing && !st.error) {
+        merged[String(line.sku || '').toUpperCase()] = st.items;
+      }
+    }
+    return merged;
+  }, [availablePoolsBySku, lines, serverCustomsByProductId]);
+
   const draftEvaluation = useMemo(
     () =>
       buildFacturapiDraftPayload({
@@ -230,12 +564,343 @@ export default function FacturacionCfdiTab({
         currency,
         exchange_rate: Number(exchangeRate || 1),
         lines,
-        availablePoolsBySku,
+        availablePoolsBySku: effectiveAvailablePoolsBySku,
       }),
-    [selectedClient, selectedSeries, paymentMethod, paymentForm, cfdiUse, currency, exchangeRate, lines, availablePoolsBySku]
+    [selectedClient, selectedSeries, paymentMethod, paymentForm, cfdiUse, currency, exchangeRate, lines, effectiveAvailablePoolsBySku]
   );
 
   const pickerLine = useMemo(() => lines.find((l) => l.id === pickerLineId) || null, [lines, pickerLineId]);
+
+  // Entrega 04: lazy paginated billing_customs_options loader per product_id
+  const fetchCustomsOptionsPage = useCallback(
+    async (productId, after = '0', append = false) => {
+      if (!onLoadBillingCustomsOptions || !productId) return;
+      setServerCustomsByProductId((prev) => ({
+        ...prev,
+        [productId]: {
+          items: append ? prev[productId]?.items || [] : [],
+          available: prev[productId]?.available ?? 0,
+          nextCursor: prev[productId]?.nextCursor ?? null,
+          loading: true,
+          error: null,
+          rpcMissing: false,
+        },
+      }));
+      const res = await onLoadBillingCustomsOptions({
+        productId,
+        after: after || '0',
+        limit: CFDI_PAGE_SIZE,
+      });
+      setServerCustomsByProductId((prev) => {
+        const existing = append ? prev[productId]?.items || [] : [];
+        const incoming = (res.items || []).map(normalizeServerCustomsPool);
+        const byId = new Map(existing.map((p) => [String(p.id), p]));
+        for (const p of incoming) byId.set(String(p.id), p);
+        return {
+          ...prev,
+          [productId]: {
+            items: Array.from(byId.values()),
+            available: res.ok ? Number(res.available ?? 0) : prev[productId]?.available ?? 0,
+            nextCursor: res.ok ? res.nextCursor ?? null : null,
+            loading: false,
+            error: res.ok ? null : res.error || 'No se pudieron consultar los pedimentos habilitados.',
+            rpcMissing: Boolean(res.rpcMissing),
+            loaded: true,
+          },
+        };
+      });
+    },
+    [onLoadBillingCustomsOptions]
+  );
+
+  useEffect(() => {
+    if (!pickerLine?.product_id || !onLoadBillingCustomsOptions) return;
+    const state = serverCustomsByProductId[pickerLine.product_id];
+    if (!state) {
+      fetchCustomsOptionsPage(pickerLine.product_id, '0', false);
+    }
+  }, [pickerLine?.product_id, onLoadBillingCustomsOptions, serverCustomsByProductId, fetchCustomsOptionsPage]);
+
+  const knownPoolsById = useMemo(() => {
+    const out = {};
+    for (const list of Object.values(effectiveAvailablePoolsBySku)) {
+      for (const p of list || []) {
+        out[String(p.id)] = p;
+      }
+    }
+    return out;
+  }, [effectiveAvailablePoolsBySku]);
+
+  // Entrega 04: Idempotent TEST reservation preview via billing_prepare (NO PAC / NO stamping)
+  const handlePrepareTestReservation = async (retryExisting = false) => {
+    if (!onPrepareBillingRequest || !canCapture || prepareBusy) return;
+    if (retryExisting && pendingPrepare?.payload) {
+      setPrepareBusy(true);
+      try {
+        const res = await onPrepareBillingRequest({
+          requestId: pendingPrepare.requestId,
+          ...pendingPrepare.payload,
+        });
+        setPendingPrepare((prev) =>
+          prev
+            ? {
+                ...prev,
+                uncertain: Boolean(res.uncertain),
+                error: res.ok ? null : res.error || 'No se pudo completar la reserva TEST.',
+                result: res.ok ? res.data : null,
+              }
+            : null
+        );
+      } finally {
+        setPrepareBusy(false);
+      }
+      return;
+    }
+
+    if (!draftOriginMeta?.sources?.length) return;
+    if (!selectedClientId || !selectedSeriesId) {
+      setPendingPrepare({
+        requestId: null,
+        payload: null,
+        uncertain: false,
+        error: 'Selecciona un receptor fiscal guardado y una serie de ingreso activa antes de preparar.',
+        result: null,
+      });
+      return;
+    }
+
+    const attached = attachCustomsToBillingPrepareSources(draftOriginMeta.sources, lines, knownPoolsById);
+    if (!attached.valid) {
+      setPendingPrepare({
+        requestId: null,
+        payload: null,
+        uncertain: false,
+        error: attached.errors[0] || 'Revisa el desglose documental de pedimentos.',
+        result: null,
+      });
+      return;
+    }
+
+    const channel = draftOriginMeta.mode === 'global' ? 'global' : 'individual';
+    const requestId = generateBillingRequestId();
+    const payload = {
+      channel,
+      receiverId: selectedClientId,
+      seriesId: selectedSeriesId,
+      sources: attached.sources.map(({ order_id: _omit, ...rest }) => rest),
+      globalInfo: channel === 'global' ? draftOriginMeta.globalInfo || null : null,
+    };
+
+    setPrepareBusy(true);
+    try {
+      const res = await onPrepareBillingRequest({ requestId, ...payload });
+      setPendingPrepare({
+        requestId,
+        payload,
+        uncertain: Boolean(res.uncertain),
+        error: res.ok ? null : res.error || 'No se pudo reservar el origen facturable.',
+        result: res.ok ? res.data : null,
+      });
+      if (res.ok) {
+        setIssueState(null);
+        setConfirmTestIssue(false);
+        setDownloadError('');
+      }
+    } finally {
+      setPrepareBusy(false);
+    }
+  };
+
+  // Entrega 05: Eligibility check for Facturapi TEST individual issuance
+  const testIssueEligibility = useMemo(() => {
+    const reqId = pendingPrepare?.result?.request_id || pendingPrepare?.requestId || '';
+    const ch = pendingPrepare?.payload?.channel || (draftOriginMeta?.mode === 'global' ? 'global' : 'individual');
+    return validateTestIssueEligibility({
+      requestId: reqId,
+      channel: ch,
+      client: selectedClient,
+      series: selectedSeries,
+      currency,
+      payment_method: paymentMethod,
+      payment_form: paymentMethod === 'PPD' ? '99' : paymentForm,
+      use: cfdiUse,
+      lines,
+    });
+  }, [pendingPrepare, draftOriginMeta, selectedClient, selectedSeries, currency, paymentMethod, paymentForm, cfdiUse, lines]);
+
+  const draftLockedByReservation = Boolean(
+    pendingPrepare?.result || issueState?.status === 'uncertain' || issueState?.status === 'issued'
+  );
+
+  const finalizeIssuedReceipt = useCallback(
+    async (requestId, data, meta = {}) => {
+      if (loadPendingTestIssue(issueScope)?.body?.request_id === requestId) clearPendingTestIssue(issueScope);
+      setRecoveredIssue(null);
+      const receipt = {
+        request_id: requestId,
+        uuid: data.uuid,
+        series: data.series,
+        folio: data.folio,
+        test: true,
+      };
+      setIssueState({
+        status: 'issued',
+        body: meta.body || null,
+        receipt,
+        error: null,
+      });
+      // Append to local visible history with original request_id so XML/PDF buttons work from Historial too
+      setHistory((prev) => {
+        if (prev.some((h) => h.request_id === requestId || h.uuid === data.uuid)) return prev;
+        return [
+          {
+            id: `cfdi-test-${requestId}`,
+            request_id: requestId,
+            series: data.series,
+            folio: data.folio,
+            type: 'I',
+            uuid: data.uuid,
+            issued_at: data.confirmed_at || new Date().toISOString(),
+            customer_rfc: data.customer_rfc || '—',
+            customer_name: data.customer_name || 'RECEPTOR TEST',
+            currency: 'MXN',
+            subtotal: null,
+            iva: null,
+            total: data.gross ?? null,
+            status: 'valid',
+            pedimento_count: data.pedimento_count ?? null,
+            environment: 'test',
+          },
+          ...prev,
+        ];
+      });
+      // Refresh series counter, customs availability cache, and live queues after issuance
+      setServerCustomsByProductId({});
+      if (serverSeriesMode && onLoadBillingCatalog) {
+        fetchServerSeriesPage({ after: null });
+      }
+      if (serverRemisiones !== null) {
+        fetchServerChannelPage('order', null, null);
+      }
+      if (serverPosTickets !== null) {
+        fetchServerChannelPage('pos', null, null);
+      }
+    },
+    [
+      selectedClient,
+      draftEvaluation.totals,
+      pendingPrepare?.result?.gross,
+      lines,
+      issueScope,
+      serverSeriesMode,
+      onLoadBillingCatalog,
+      fetchServerSeriesPage,
+      serverRemisiones,
+      serverPosTickets,
+      fetchServerChannelPage,
+    ]
+  );
+
+  const handleIssueOrConsultTestCfdi = async (overrideBody = null) => {
+    if (!onIssueTestCfdi || !canCapture || issueBusy) return;
+    setDownloadError('');
+
+    let bodyToSend = overrideBody || (issueState?.status === 'uncertain' ? issueState.body : null);
+    const consulting = Boolean(bodyToSend);
+    if (!bodyToSend) {
+      if (!confirmTestIssue) {
+        setIssueState({
+          status: 'error',
+          body: null,
+          receipt: null,
+          error: 'Marca la casilla de confirmación de emisión TEST antes de continuar.',
+        });
+        return;
+      }
+      if (!testIssueEligibility.valid) {
+        setIssueState({
+          status: 'error',
+          body: null,
+          receipt: null,
+          error: testIssueEligibility.errors[0],
+        });
+        return;
+      }
+      const reqId = pendingPrepare?.result?.request_id || pendingPrepare?.requestId;
+      bodyToSend = buildTestIssueBody({
+        requestId: reqId,
+        payment_method: paymentMethod,
+        payment_form: paymentMethod === 'PPD' ? '99' : paymentForm,
+        use: cfdiUse,
+      });
+    }
+
+    // Contract Entrega 05: persist exact body BEFORE sending so uncertain / lost response never loses request_id
+    const existing = loadPendingTestIssue(issueScope);
+    if (!consulting && existing?.body?.request_id && existing.body.request_id !== bodyToSend.request_id) {
+      setRecoveredIssue(existing);
+      return;
+    }
+    if (!consulting && !savePendingTestIssue({body: bodyToSend, savedAt: new Date().toISOString()}, issueScope)) {
+      setIssueState({status:'error', body:null, receipt:null, error:'No se pudo guardar la solicitud. No se envió al PAC.'});
+      return;
+    }
+
+    setIssueBusy(true);
+    try {
+      const res = await onIssueTestCfdi(consulting ? { action: 'status', request_id: bodyToSend.request_id } : bodyToSend);
+      if (res.ok && res.data?.uuid) {
+        await finalizeIssuedReceipt(bodyToSend.request_id, res.data, {
+          body: bodyToSend,
+          customerRfc: consulting ? '' : selectedClient?.tax_id,
+          customerName: consulting ? '' : selectedClient?.legal_name,
+        });
+        return;
+      }
+      if (res.uncertain) {
+        setIssueState({
+          status: 'uncertain',
+          body: bodyToSend,
+          receipt: null,
+          error: res.error,
+        });
+        setRecoveredIssue((prev) =>
+          prev?.body?.request_id === bodyToSend.request_id
+            ? { ...prev, body: bodyToSend }
+            : { body: bodyToSend, savedAt: new Date().toISOString() }
+        );
+        return;
+      }
+      // Definite rejection (409 / 503 / 422): clear uncertain pending flag ONLY if 503/422 before dispatch;
+      // on 409 keep request_id visible so user can inspect without rotating UUID
+      if (!consulting && (res.status === 503 || res.status === 422)) {
+        clearPendingTestIssue(issueScope);
+      }
+      setIssueState({
+        status: res.disabled ? 'disabled' : res.status === 409 ? 'conflict' : 'error',
+        body: bodyToSend,
+        receipt: null,
+        error: res.error || 'No se pudo emitir el CFDI TEST.',
+      });
+    } finally {
+      setIssueBusy(false);
+    }
+  };
+
+  const handleDownloadTestFile = async (requestId, format, uuidLabel = '') => {
+    if (!onDownloadTestCfdiFile || !canCapture || downloadBusyKey) return;
+    setDownloadError('');
+    const key = `${requestId}:${format}`;
+    setDownloadBusyKey(key);
+    try {
+      const res = await onDownloadTestCfdiFile(requestId, format, uuidLabel);
+      if (!res.ok) {
+        setDownloadError(res.error || `No se pudo descargar el archivo ${format.toUpperCase()} TEST.`);
+      }
+    } finally {
+      setDownloadBusyKey('');
+    }
+  };
 
   const handleSelectClient = (clientId) => {
     setSelectedClientId(clientId);
@@ -251,44 +916,175 @@ export default function FacturacionCfdiTab({
     }
   };
 
-  const handleConvertRemisiones = ({ remisiones: chosen, qtyOverrides = {}, asPublicGeneral = false, mode = 'full' }) => {
-    const built = buildDraftLinesFromRemisiones(chosen, qtyOverrides, availablePoolsBySku);
-    if (!built.length) return;
+  // Entrega 06: Hydrate server origin rows (billing_order) + persisted SAT product sheets (billing_catalog)
+  const hydrateOriginsWithFiscalProducts = useCallback(
+    async (rawOrigins = [], sourceType = 'order') => {
+      const detailedList = [];
+      for (const orig of rawOrigins || []) {
+        if (!orig.synthetic && (!Array.isArray(orig.items) || orig.items.length === 0) && onLoadBillingOrderDetail) {
+          const detailed = await handleLoadServerOrderDetail(orig.source_type || sourceType, orig.source_id || orig.order_id || orig.id);
+          if (detailed) {
+            detailedList.push(detailed);
+            continue;
+          }
+        }
+        detailedList.push(orig);
+      }
+
+      if (!onLoadBillingCatalog) return detailedList;
+
+      // Collect unique real product UUIDs that need persisted SAT metadata
+      const productIds = Array.from(
+        new Set(
+          detailedList
+            .filter((o) => !o.synthetic)
+            .flatMap((o) => (o.items || []).map((it) => it.product_id))
+            .filter(Boolean)
+        )
+      );
+      if (productIds.length === 0) return detailedList;
+
+      const fiscalById = new Map();
+      await Promise.all(
+        productIds.map(async (pid) => {
+          const res = await onLoadBillingCatalog({ kind: 'products', filters: { id: pid }, limit: 1 });
+          if (res?.ok && Array.isArray(res.data?.items) && res.data.items[0]) {
+            fiscalById.set(pid, normalizeBillingProductRow(res.data.items[0]));
+          }
+        })
+      );
+      if (fiscalById.size === 0) return detailedList;
+
+      return detailedList.map((orig) => {
+        if (orig.synthetic) return orig;
+        return {
+          ...orig,
+          items: (orig.items || []).map((it) => {
+            const fp = it.product_id ? fiscalById.get(it.product_id) : null;
+            if (!fp) return it;
+            const procedencia = fp.procedencia || it.procedencia || null;
+            const requiresPedimento =
+              procedencia === 'imported' || procedencia === 'mixed'
+                ? true
+                : procedencia === 'national'
+                ? false
+                : it.requires_pedimento;
+            return {
+              ...it,
+              product_key: fp.product_key ?? it.product_key ?? '',
+              unit_key: fp.unit_key ?? it.unit_key ?? '',
+              tax_object: fp.tax_object ?? it.tax_object ?? '',
+              iva_rate: fp.tax_object === '02' ? fp.iva_rate ?? it.iva_rate : null,
+              procedencia,
+              requires_pedimento: requiresPedimento,
+              fiscal_ready: Boolean(fp.ready),
+            };
+          }),
+        };
+      });
+    },
+    [onLoadBillingOrderDetail, handleLoadServerOrderDetail, onLoadBillingCatalog]
+  );
+
+  const finishConvertRemisiones = ({
+    hydrated,
+    qtyOverrides = {},
+    explicitOnly = false,
+    resolvedReceiverId = null,
+    asPublicGeneral = false,
+    mode = 'full',
+  }) => {
+    const built = buildDraftLinesFromRemisiones(hydrated, qtyOverrides, effectiveAvailablePoolsBySku, { explicitOnly });
+    if (!built.valid) {
+      return { ok: false, error: built.errors[0] || 'No se pudieron preparar las partidas seleccionadas.' };
+    }
     const ingSeries = seriesList.find((s) => s.active !== false && s.type === 'I');
     if (ingSeries) setSelectedSeriesId(ingSeries.id);
     if (asPublicGeneral) {
       handleSetPublicGeneral();
-    } else if (chosen[0]?.fiscal_client_id && clients.some((c) => c.id === chosen[0].fiscal_client_id)) {
-      handleSelectClient(chosen[0].fiscal_client_id);
+    } else if (resolvedReceiverId && clients.some((c) => c.id === resolvedReceiverId)) {
+      handleSelectClient(resolvedReceiverId);
+    } else {
+      // Never assume or silently assign a default fiscal receptor when unassigned!
+      setSelectedClientId('');
     }
-    setLines(built);
+    setLines(built.lines);
+    setPendingPrepare(null);
+    setIssueState(null);
+    setConfirmTestIssue(false);
     setDraftOriginMeta({
       channel: 'Remisiones (Pedidos)',
       mode,
-      folios: chosen.map((r) => r.order_folio),
-      commercialClients: Array.from(new Set(chosen.map((r) => r.commercial_client))),
+      folios: hydrated.map((r) => r.order_folio),
+      commercialClients: Array.from(new Set(hydrated.map((r) => r.commercial_client))),
+      sources: built.sources,
+      requiresExplicitReceiver: !asPublicGeneral && !resolvedReceiverId,
     });
     setSubView('nueva');
+    return { ok: true, error: null };
   };
 
-  const handleConvertPosTickets = (tickets, asGlobal = false) => {
-    const pseudoRemisiones = (tickets || []).map((t) => ({
-      order_id: t.id,
-      order_folio: t.folio,
-      commercial_client: t.customer_label,
+  const handleConvertRemisiones = ({
+    remisiones: chosen,
+    qtyOverrides = {},
+    explicitOnly = false,
+    resolvedReceiverId = null,
+    asPublicGeneral = false,
+    mode = 'full',
+  }) => {
+    const needsServerHydration = (chosen || []).some((r) => !r.synthetic);
+    if (!needsServerHydration) {
+      return finishConvertRemisiones({
+        hydrated: chosen,
+        qtyOverrides,
+        explicitOnly,
+        resolvedReceiverId,
+        asPublicGeneral,
+        mode,
+      });
+    }
+    return hydrateOriginsWithFiscalProducts(chosen, 'order').then((hydrated) =>
+      finishConvertRemisiones({
+        hydrated,
+        qtyOverrides,
+        explicitOnly,
+        resolvedReceiverId,
+        asPublicGeneral,
+        mode,
+      })
+    );
+  };
+
+  const handleConvertPosTickets = async (tickets, asGlobal = false, globalInfo = null) => {
+    const hydrated = await hydrateOriginsWithFiscalProducts(tickets, 'pos');
+    const pseudoRemisiones = hydrated.map((t) => ({
+      synthetic: t.synthetic,
+      source_type: 'pos',
+      source_id: t.source_id || t.id,
+      order_id: t.id || t.source_id,
+      order_folio: t.folio || t.order_folio,
+      version: t.version ?? 1,
+      commercial_client: t.customer_label || t.commercial_client,
       items: t.items || [],
     }));
-    const built = buildDraftLinesFromRemisiones(pseudoRemisiones, {}, availablePoolsBySku);
-    if (!built.length) return;
+    const built = buildDraftLinesFromRemisiones(pseudoRemisiones, {}, effectiveAvailablePoolsBySku);
+    if (!built.valid) return;
     const ingSeries = seriesList.find((s) => s.active !== false && s.type === 'I');
     if (ingSeries) setSelectedSeriesId(ingSeries.id);
     if (asGlobal) handleSetPublicGeneral();
-    setLines(built);
+    else setSelectedClientId('');
+    setLines(built.lines);
+    setPendingPrepare(null);
+    setIssueState(null);
+    setConfirmTestIssue(false);
     setDraftOriginMeta({
       channel: asGlobal ? 'Factura Global Mostrador (POS)' : 'Venta Mostrador (POS)',
       mode: asGlobal ? 'global' : 'ticket',
-      folios: (tickets || []).map((t) => t.folio),
-      commercialClients: Array.from(new Set((tickets || []).map((t) => t.customer_label))),
+      folios: pseudoRemisiones.map((t) => t.order_folio),
+      commercialClients: Array.from(new Set(pseudoRemisiones.map((t) => t.commercial_client))),
+      sources: built.sources,
+      globalInfo: asGlobal ? globalInfo : null,
+      requiresExplicitReceiver: !asGlobal,
     });
     setSubView('nueva');
   };
@@ -297,22 +1093,28 @@ export default function FacturacionCfdiTab({
     const pseudoRem = {
       order_id: pro.id,
       order_folio: `${pro.warehouse} (${pro.period})`,
+      version: pro.version ?? 1,
       commercial_client: pro.distributor_name,
       items: pro.items || [],
     };
     const built = buildDraftLinesFromRemisiones([pseudoRem], {}, availablePoolsBySku);
-    if (!built.length) return;
+    if (!built.valid) return;
     const ingSeries = seriesList.find((s) => s.active !== false && s.type === 'I');
     if (ingSeries) setSelectedSeriesId(ingSeries.id);
     if (pro.fiscal_client_id && clients.some((c) => c.id === pro.fiscal_client_id)) {
       handleSelectClient(pro.fiscal_client_id);
+    } else {
+      setSelectedClientId('');
     }
-    setLines(built);
+    setLines(built.lines);
+    setPendingPrepare(null);
     setDraftOriginMeta({
       channel: 'Consignación PRO · Ventas a Público',
       mode: 'pro',
       folios: [pseudoRem.order_folio],
       commercialClients: [pro.distributor_name],
+      sources: built.sources,
+      requiresExplicitReceiver: !pro.fiscal_client_id,
     });
     setSubView('nueva');
   };
@@ -409,24 +1211,307 @@ export default function FacturacionCfdiTab({
     if (pickerLineId === lineId) setPickerLineId(null);
   };
 
-  // Client creation
-  const handleAddClient = (e) => {
+  const resetClientForm = () => {
+    setEditingClient(null);
+    setClientForm({
+      id: '',
+      profile_id: '',
+      revision: 0,
+      tax_id: '',
+      legal_name: '',
+      tax_system: '601',
+      zip: '',
+      default_use: 'G01',
+      email: '',
+    });
+  };
+
+  // Prefill from portal distributor using billing_profile_hint + duplicate check by profile_id / RFC
+  const handlePrefillDistributor = async (dist) => {
+    setClientError(null);
+    setClientNotice(null);
+    if (!dist?.id) return;
+
+    // 1. Check if a fiscal client already exists linked to this profile_id
+    if (serverClientsMode && onLoadBillingCatalog) {
+      setHintLoadingId(dist.id);
+      try {
+        const existingRes = await onLoadBillingCatalog({
+          kind: 'clients',
+          filters: { profile_id: dist.id },
+          limit: 5,
+        });
+        const existingItems = Array.isArray(existingRes?.data?.items)
+          ? existingRes.data.items.map(normalizeBillingClientRow)
+          : [];
+        if (existingItems.length > 0) {
+          const found = existingItems[0];
+          setEditingClient(found);
+          setClientForm({
+            id: found.id,
+            profile_id: found.profile_id || dist.id,
+            revision: found.revision,
+            tax_id: found.tax_id,
+            legal_name: found.legal_name,
+            tax_system: found.tax_system || '601',
+            zip: found.zip,
+            default_use: found.default_use || 'G01',
+            email: found.email || '',
+          });
+          setClientNotice(
+            `El distribuidor ${dist.full_name} ya tiene cliente fiscal registrado (${found.tax_id}). Se cargó para edición sin duplicar.`
+          );
+          return;
+        }
+
+        // 2. Call billing_profile_hint to prefill RFC, legal_name, regime, zip_code, email
+        if (onLoadBillingProfileHint) {
+          const hintRes = await onLoadBillingProfileHint(dist.id);
+          if (hintRes.ok && hintRes.data) {
+            const h = hintRes.data;
+            const hintRfc = String(h.rfc || '').trim().toUpperCase();
+            // Check by RFC in server catalog to prevent duplicate RFC
+            if (hintRfc) {
+              const rfcRes = await onLoadBillingCatalog({
+                kind: 'clients',
+                filters: { search: hintRfc },
+                limit: 10,
+              });
+              const rfcMatch = (Array.isArray(rfcRes?.data?.items) ? rfcRes.data.items : [])
+                .map(normalizeBillingClientRow)
+                .find((c) => c.tax_id === hintRfc);
+              if (rfcMatch) {
+                setEditingClient(rfcMatch);
+                setClientForm({
+                  id: rfcMatch.id,
+                  profile_id: rfcMatch.profile_id || dist.id,
+                  revision: rfcMatch.revision,
+                  tax_id: rfcMatch.tax_id,
+                  legal_name: rfcMatch.legal_name,
+                  tax_system: rfcMatch.tax_system || '601',
+                  zip: rfcMatch.zip,
+                  default_use: rfcMatch.default_use || 'G01',
+                  email: rfcMatch.email || '',
+                });
+                setClientNotice(
+                  `El RFC ${hintRfc} ya existe en el catálogo fiscal. Se cargó para vincular/editar sin duplicar.`
+                );
+                return;
+              }
+            }
+            setEditingClient(null);
+            setClientForm({
+              id: '',
+              profile_id: h.profile_id || dist.id,
+              revision: 0,
+              tax_id: hintRfc,
+              legal_name: String(h.legal_name || dist.full_name || '').trim().toUpperCase(),
+              tax_system: String(h.tax_regime || '601').trim(),
+              zip: String(h.zip_code || '').trim(),
+              default_use: 'G01',
+              email: String(h.email || dist.email || '').trim(),
+            });
+            setClientNotice(`Datos fiscales precargados desde distribuidor ${dist.full_name}. Verifica y guarda.`);
+            return;
+          }
+        }
+      } finally {
+        setHintLoadingId(null);
+      }
+    }
+
+    // Local fallback
+    const localFound = clients.find((c) => c.profile_id === dist.id);
+    if (localFound) {
+      setEditingClient(localFound);
+      setClientForm({
+        id: localFound.id,
+        profile_id: localFound.profile_id || dist.id,
+        revision: localFound.revision || 0,
+        tax_id: localFound.tax_id,
+        legal_name: localFound.legal_name,
+        tax_system: localFound.tax_system || '601',
+        zip: localFound.zip,
+        default_use: localFound.default_use || 'G01',
+        email: localFound.email || '',
+      });
+      return;
+    }
+    setEditingClient(null);
+    setClientForm((f) => ({
+      ...f,
+      id: '',
+      profile_id: dist.id,
+      revision: 0,
+      legal_name: String(dist.full_name || '').trim().toUpperCase(),
+      email: dist.email || f.email,
+    }));
+  };
+
+  const handleEditClient = (client) => {
+    setClientError(null);
+    setClientNotice(null);
+    setEditingClient(client);
+    setClientForm({
+      id: client.id,
+      profile_id: client.profile_id || '',
+      revision: Number(client.revision ?? 0),
+      tax_id: client.tax_id || client.rfc || '',
+      legal_name: client.legal_name || '',
+      tax_system: client.tax_system || client.tax_regime || '601',
+      zip: client.zip || client.zip_code || '',
+      default_use: client.default_use || 'G01',
+      email: client.email || '',
+    });
+  };
+
+  // Client creation / update (persistent via billing_catalog_save or local demo fallback)
+  const handleAddClient = async (e) => {
     e.preventDefault();
     setClientError(null);
+    setClientNotice(null);
+
+    if (serverClientsMode && onSaveBillingCatalog) {
+      const built = buildBillingClientSaveRow({
+        id: editingClient ? editingClient.id : undefined,
+        profile_id: clientForm.profile_id || null,
+        rfc: clientForm.tax_id,
+        legal_name: clientForm.legal_name,
+        tax_regime: clientForm.tax_system,
+        zip_code: clientForm.zip,
+        default_use: clientForm.default_use,
+        email: clientForm.email,
+        revision: editingClient ? editingClient.revision : 0,
+      });
+      if (!built.valid) {
+        setClientError(built.errors[0]);
+        return;
+      }
+      setClientSaving(true);
+      try {
+        const res = await onSaveBillingCatalog('clients', [built.row]);
+        if (!res.ok) {
+          setClientError(
+            res.uncertain
+              ? `Respuesta incierta al guardar cliente. Recarga el catálogo antes de reintentar: ${res.error}`
+              : res.error || 'No se pudo guardar el cliente fiscal.'
+          );
+          return;
+        }
+        setClientNotice(
+          editingClient
+            ? `Cliente ${built.row.rfc} actualizado correctamente.`
+            : `Cliente ${built.row.rfc} registrado en el catálogo fiscal.`
+        );
+        resetClientForm();
+        setServerClientsCursors([null]);
+        await fetchServerClientsPage({ after: null, search: clientSearch });
+      } finally {
+        setClientSaving(false);
+      }
+      return;
+    }
+
     const check = validateCfdiClient(clientForm);
     if (!check.valid) {
       setClientError(check.errors[0]);
       return;
     }
-    const created = { ...check.cleaned, id: `cli-${Date.now()}` };
+    if (editingClient) {
+      setClients((prev) =>
+        prev.map((c) =>
+          c.id === editingClient.id
+            ? { ...c, ...check.cleaned, id: editingClient.id, profile_id: clientForm.profile_id || null }
+            : c
+        )
+      );
+      resetClientForm();
+      return;
+    }
+    const created = { ...check.cleaned, id: `cli-${Date.now()}`, profile_id: clientForm.profile_id || null };
     setClients((prev) => [created, ...prev]);
-    setClientForm({ tax_id: '', legal_name: '', tax_system: '601', zip: '', default_use: 'G01', email: '' });
+    resetClientForm();
   };
 
-  // Series creation
-  const handleAddSeries = (e) => {
+  const resetSeriesForm = () => {
+    setEditingSeries(null);
+    setSeriesForm({
+      id: '',
+      revision: 0,
+      series: '',
+      type: 'I',
+      next_folio: '1',
+      expedition_zip: '',
+      label: '',
+      active: true,
+    });
+  };
+
+  const handleEditSeries = (ser) => {
+    setSeriesError(null);
+    setSeriesNotice(null);
+    setEditingSeries(ser);
+    setSeriesForm({
+      id: ser.id,
+      revision: Number(ser.revision ?? 0),
+      series: ser.series || '',
+      type: ser.kind || ser.type || 'I',
+      next_folio: String(ser.next_folio ?? 1),
+      expedition_zip: ser.zip_code || ser.expedition_zip || '',
+      label: ser.label || '',
+      active: ser.active !== false,
+    });
+  };
+
+  // Series creation / update (persistent via billing_catalog_save or local demo fallback)
+  const handleAddSeries = async (e) => {
     e.preventDefault();
     setSeriesError(null);
+    setSeriesNotice(null);
+
+    if (serverSeriesMode && onSaveBillingCatalog) {
+      const built = buildBillingSeriesSaveRow(
+        {
+          id: editingSeries ? editingSeries.id : undefined,
+          series: seriesForm.series,
+          kind: seriesForm.type,
+          next_folio: seriesForm.next_folio,
+          zip_code: seriesForm.expedition_zip,
+          label: seriesForm.label,
+          active: seriesForm.active,
+          revision: editingSeries ? editingSeries.revision : 0,
+        },
+        editingSeries
+      );
+      if (!built.valid) {
+        setSeriesError(built.errors[0]);
+        return;
+      }
+      setSeriesSaving(true);
+      try {
+        const res = await onSaveBillingCatalog('series', [built.row]);
+        if (!res.ok) {
+          setSeriesError(
+            res.uncertain
+              ? `Respuesta incierta al guardar serie. Recarga antes de reintentar: ${res.error}`
+              : res.error || 'No se pudo guardar la serie fiscal.'
+          );
+          return;
+        }
+        setSeriesNotice(
+          editingSeries
+            ? `Serie ${built.row.series} actualizada correctamente.`
+            : `Serie ${built.row.series} (${built.row.kind}) registrada en el catálogo fiscal.`
+        );
+        resetSeriesForm();
+        setServerSeriesCursors([null]);
+        await fetchServerSeriesPage({ after: null });
+      } finally {
+        setSeriesSaving(false);
+      }
+      return;
+    }
+
     const check = validateCfdiSeries({
       ...seriesForm,
       next_folio: Number.parseInt(seriesForm.next_folio, 10),
@@ -435,13 +1520,22 @@ export default function FacturacionCfdiTab({
       setSeriesError(check.errors[0]);
       return;
     }
-    if (seriesList.some((s) => s.series === check.cleaned.series)) {
+    if (!editingSeries && seriesList.some((s) => s.series === check.cleaned.series)) {
       setSeriesError(`La serie ${check.cleaned.series} ya existe.`);
       return;
     }
-    const created = { ...check.cleaned, id: `ser-${Date.now()}` };
+    if (editingSeries) {
+      setSeriesList((prev) =>
+        prev.map((s) =>
+          s.id === editingSeries.id ? { ...s, ...check.cleaned, id: editingSeries.id, active: seriesForm.active } : s
+        )
+      );
+      resetSeriesForm();
+      return;
+    }
+    const created = { ...check.cleaned, id: `ser-${Date.now()}`, active: seriesForm.active };
     setSeriesList((prev) => [...prev, created]);
-    setSeriesForm({ series: '', type: 'I', next_folio: '1', expedition_zip: '', label: '' });
+    resetSeriesForm();
   };
 
   // Filtered clients
@@ -487,31 +1581,59 @@ export default function FacturacionCfdiTab({
           <div className="space-y-0.5">
             <div className="flex items-center gap-2 flex-wrap">
               <span className="px-2 py-0.5 rounded-full bg-indigo-900 text-white text-[10px] font-black uppercase tracking-wider">
-                Facturación CFDI 4.0 · Ambiente TEST (Diseño Local)
+                Facturación CFDI 4.0 · Ambiente TEST · Sin validez fiscal
               </span>
-              <span className="text-[11px] font-bold text-indigo-800">Sin timbrado real ni consumo de saldos</span>
+              <span className="text-[11px] font-bold text-indigo-800">Sin timbrado LIVE ni afectación a producción</span>
             </div>
             <p className="text-[11px] text-indigo-900 leading-relaxed">
-              Esta pantalla opera en modo diseño local con datos sintéticos mientras se conecta el backend de Facturapi TEST, las reservas documentales de pedimentos y los catálogos en servidor. Ningún CFDI se timbra ni modifica inventarios.
+              Esta pantalla opera en ambiente aislado TEST. La emisión LIVE, factura global y autofactura permanecen deshabilitadas; producción e inventarios físicos no se modifican.
             </p>
           </div>
         </div>
       </div>
 
+      {/* Entrega 05: Recovered Uncertain TEST Issue Banner (ZERO auto-send; manual Consultar resultado) */}
+      {canCapture && onIssueTestCfdi && recoveredIssue?.body?.request_id && issueState?.status !== 'issued' && (
+        <div
+          role="alert"
+          className="p-3.5 rounded-2xl bg-amber-50 border border-amber-300 text-xs text-amber-950 flex flex-wrap items-center justify-between gap-3"
+        >
+          <div className="space-y-0.5">
+            <p className="font-black flex items-center gap-1.5">
+              <AlertTriangle className="w-4 h-4 text-amber-700 shrink-0" />
+              <span>Emisión TEST pendiente de confirmación (resultado incierto)</span>
+            </p>
+            <p className="text-[11px] text-amber-900">
+              Conserva la reserva sin rotar el identificador. Pulsa <strong>Consultar resultado</strong> para verificar con el mismo UUID:{' '}
+              <code className="font-mono font-bold">{recoveredIssue.body.request_id}</code>
+            </p>
+          </div>
+          <button
+            type="button"
+            disabled={issueBusy}
+            onClick={() => handleIssueOrConsultTestCfdi(recoveredIssue.body)}
+            className="px-3.5 py-2 rounded-xl bg-amber-700 hover:bg-amber-800 text-white font-extrabold text-xs border-none cursor-pointer disabled:opacity-50"
+          >
+            {issueBusy ? 'Consultando...' : 'Consultar resultado'}
+          </button>
+        </div>
+      )}
+
       {/* Sub-view Navigation (Unified Billing Center inside Contabilidad) */}
       <div className="bg-white/90 border border-slate-200 rounded-2xl p-3 shadow-xs flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap items-center gap-1.5">
           {[
-            { id: 'remisiones', label: `Remisiones (${billingCenter.remisiones.length})`, icon: ClipboardList },
-            { id: 'mostrador', label: `Mostrador (${billingCenter.posTickets.length})`, icon: Store },
+            { id: 'remisiones', label: `Remisiones (${serverRemSummary?.total_count ?? (portalLab?0:billingCenter.remisiones.length)})`, icon: ClipboardList },
+            { id: 'mostrador', label: `Mostrador (${serverPosSummary?.total_count ?? (portalLab?0:billingCenter.posTickets.length)})`, icon: Store },
             { id: 'pro', label: `Consignación PRO (${billingCenter.proConsignment.length})`, icon: Warehouse },
             { id: 'nueva', label: 'Nueva Factura CFDI 4.0', icon: FilePlus2 },
             { id: 'historial', label: `Historial (${history.length})`, icon: History },
             { id: 'complementos', label: `Complementos PPD (${billingCenter.ppdPendingRep.length})`, icon: Receipt },
             { id: 'notas_credito', label: 'Notas de Crédito', icon: FileMinus2 },
-            { id: 'clientes', label: `Clientes Fiscales (${clients.length})`, icon: Users },
-            { id: 'series', label: `Series y Folios (${seriesList.length})`, icon: Hash },
-          ].map((tab) => {
+            { id: 'productos', label: 'Productos Fiscales', icon: Package },
+            { id: 'clientes', label: `Clientes Fiscales (${serverClientsTotal ?? clients.length})`, icon: Users },
+            { id: 'series', label: `Series y Folios (${serverSeriesTotal ?? seriesList.length})`, icon: Hash },
+          ].filter(t=>!portalLab||!['pro','complementos','notas_credito'].includes(t.id)).map((tab) => {
             const Icon = tab.icon;
             const active = subView === tab.id;
             return (
@@ -545,7 +1667,38 @@ export default function FacturacionCfdiTab({
       {/* SUBVIEW 0: REMISIONES AUTOMÁTICAS DESDE PEDIDOS */}
       {subView === 'remisiones' && (
         <FacturacionRemisionesView
-          remisiones={billingCenter.remisiones}
+          remisiones={serverRemisiones && !billingRpcPending ? serverRemisiones : portalLab ? [] : billingCenter.remisiones}
+          clients={clients}
+          serverMode={Boolean(serverRemisiones && !billingRpcPending)}
+          serverSummary={serverRemSummary}
+          serverLoading={serverRemLoading}
+          serverNotice={
+            billingRpcPending
+              ? 'Modo demostración local: las RPC billing_orders / billing_order (20261231055616) aún no están aplicadas en este entorno.'
+              : serverRemNotice
+          }
+          serverPageNumber={serverRemCursors.length}
+          serverCanPrev={serverRemCursors.length > 1}
+          serverCanNext={Boolean(serverRemNextCursor)}
+          onServerPrevPage={() => {
+            if (serverRemCursors.length <= 1) return;
+            const prevStack = serverRemCursors.slice(0, -1);
+            setServerRemCursors(prevStack);
+            fetchServerChannelPage('order', prevStack[prevStack.length - 1] ?? null, serverRemSnapshot);
+          }}
+          onServerNextPage={() => {
+            if (!serverRemNextCursor) return;
+            setServerRemCursors((prev) => [...prev, serverRemNextCursor]);
+            fetchServerChannelPage('order', serverRemNextCursor, serverRemSnapshot);
+          }}
+          onServerFilterChange={(nextFilters) => {
+            setServerRemFilters(nextFilters || {});
+            setServerRemCursors([null]);
+            fetchServerChannelPage('order', null, null, nextFilters || {});
+          }}
+          onExpandRow={handleLoadServerOrderDetail}
+          canApprove={canApprove}
+          onSetBoundary={onSetBillingBoundary ? handleSetBoundaryAndReload : null}
           onConvertToInvoice={handleConvertRemisiones}
           onOpenHistoryFilter={(folio) => {
             setHistSearch(folio);
@@ -558,7 +1711,29 @@ export default function FacturacionCfdiTab({
       {['mostrador', 'pro', 'complementos', 'notas_credito'].includes(subView) && (
         <FacturacionCanalesView
           mode={subView}
-          posTickets={billingCenter.posTickets}
+          posTickets={serverPosTickets && !billingRpcPending ? serverPosTickets : portalLab ? [] : billingCenter.posTickets}
+          posServerMode={Boolean(serverPosTickets && !billingRpcPending)}
+          posLoading={serverPosLoading}
+          posSummary={serverPosSummary}
+          posPageNumber={serverPosCursors.length}
+          posCanPrev={serverPosCursors.length > 1}
+          posCanNext={Boolean(serverPosNextCursor)}
+          posNotice={
+            billingRpcPending
+              ? 'Modo demostración local: las RPC de mostrador (20261231055616) aún no están aplicadas en este entorno.'
+              : serverPosNotice
+          }
+          onPosPrevPage={() => {
+            if (serverPosCursors.length <= 1) return;
+            const prevStack = serverPosCursors.slice(0, -1);
+            setServerPosCursors(prevStack);
+            fetchServerChannelPage('pos', prevStack[prevStack.length - 1] ?? null, serverPosSnapshot);
+          }}
+          onPosNextPage={() => {
+            if (!serverPosNextCursor) return;
+            setServerPosCursors((prev) => [...prev, serverPosNextCursor]);
+            fetchServerChannelPage('pos', serverPosNextCursor, serverPosSnapshot);
+          }}
           proConsignment={billingCenter.proConsignment}
           ppdPendingRep={billingCenter.ppdPendingRep}
           onConvertPosTickets={handleConvertPosTickets}
@@ -586,8 +1761,9 @@ export default function FacturacionCfdiTab({
               </div>
               <button
                 type="button"
+                disabled={draftLockedByReservation}
                 onClick={() => setDraftOriginMeta(null)}
-                className="px-2.5 py-1 rounded-lg bg-white hover:bg-sky-100 text-sky-900 font-bold border border-sky-200 cursor-pointer"
+                className="px-2.5 py-1 rounded-lg bg-white hover:bg-sky-100 text-sky-900 font-bold border border-sky-200 cursor-pointer disabled:opacity-45"
               >
                 Limpiar origen
               </button>
@@ -603,8 +1779,9 @@ export default function FacturacionCfdiTab({
               </h3>
               <button
                 type="button"
+                disabled={draftLockedByReservation}
                 onClick={handleSetPublicGeneral}
-                className="px-2.5 py-1 rounded-xl bg-amber-50 hover:bg-amber-100 text-amber-950 border border-amber-200 text-[11px] font-extrabold cursor-pointer"
+                className="px-2.5 py-1 rounded-xl bg-amber-50 hover:bg-amber-100 text-amber-950 border border-amber-200 text-[11px] font-extrabold cursor-pointer disabled:opacity-45"
               >
                 Facturar a Público en General (XAXX010101000)
               </button>
@@ -617,10 +1794,12 @@ export default function FacturacionCfdiTab({
                 </label>
                 <select
                   aria-label="Cliente receptor"
+                  disabled={draftLockedByReservation}
                   value={selectedClientId}
                   onChange={(e) => handleSelectClient(e.target.value)}
-                  className="w-full px-3 py-2 rounded-xl border border-slate-200 bg-white font-bold text-slate-900"
+                  className="w-full px-3 py-2 rounded-xl border border-slate-200 bg-white font-bold text-slate-900 disabled:bg-slate-100"
                 >
+                  <option value="">— Seleccionar receptor fiscal (obligatorio) —</option>
                   {clients.map((c) => (
                     <option key={c.id} value={c.id}>
                       {c.tax_id} · {c.legal_name} (CP {c.zip} · Reg. {c.tax_system})
@@ -635,9 +1814,10 @@ export default function FacturacionCfdiTab({
                 </label>
                 <select
                   aria-label="Serie y folio"
+                  disabled={draftLockedByReservation}
                   value={selectedSeries?.id || ''}
                   onChange={(e) => setSelectedSeriesId(e.target.value)}
-                  className="w-full px-3 py-2 rounded-xl border border-slate-200 bg-white font-mono font-bold text-slate-900"
+                  className="w-full px-3 py-2 rounded-xl border border-slate-200 bg-white font-mono font-bold text-slate-900 disabled:bg-slate-100"
                 >
                   {activeSeries.map((s) => (
                     <option key={s.id} value={s.id}>
@@ -653,9 +1833,10 @@ export default function FacturacionCfdiTab({
                 </label>
                 <select
                   aria-label="Uso CFDI"
+                  disabled={issueState?.status === 'uncertain' || issueState?.status === 'issued'}
                   value={cfdiUse}
                   onChange={(e) => setCfdiUse(e.target.value)}
-                  className="w-full px-3 py-2 rounded-xl border border-slate-200 bg-white font-bold text-slate-900"
+                  className="w-full px-3 py-2 rounded-xl border border-slate-200 bg-white font-bold text-slate-900 disabled:bg-slate-100"
                 >
                   {CFDI_USES.map((u) => (
                     <option key={u.code} value={u.code}>
@@ -671,9 +1852,10 @@ export default function FacturacionCfdiTab({
                 </label>
                 <select
                   aria-label="Método de pago"
+                  disabled={issueState?.status === 'uncertain' || issueState?.status === 'issued'}
                   value={paymentMethod}
                   onChange={(e) => handlePaymentMethodChange(e.target.value)}
-                  className="w-full px-3 py-2 rounded-xl border border-slate-200 bg-white font-bold text-slate-900"
+                  className="w-full px-3 py-2 rounded-xl border border-slate-200 bg-white font-bold text-slate-900 disabled:bg-slate-100"
                 >
                   {CFDI_PAYMENT_METHODS.map((m) => (
                     <option key={m.code} value={m.code}>
@@ -690,7 +1872,7 @@ export default function FacturacionCfdiTab({
                 <select
                   aria-label="Forma de pago"
                   value={paymentForm}
-                  disabled={paymentMethod === 'PPD'}
+                  disabled={paymentMethod === 'PPD' || issueState?.status === 'uncertain' || issueState?.status === 'issued'}
                   onChange={(e) => setPaymentForm(e.target.value)}
                   className="w-full px-3 py-2 rounded-xl border border-slate-200 bg-white font-bold text-slate-900 disabled:bg-slate-100"
                 >
@@ -750,7 +1932,7 @@ export default function FacturacionCfdiTab({
               </div>
 
               <div className="flex flex-wrap items-center gap-1.5">
-                {products.map((prod) => (
+                {portalLab ? <span className="text-xs">Selecciona las partidas desde Remisiones o Mostrador.</span> : <>{products.map((prod) => (
                   <button
                     key={prod.sku}
                     type="button"
@@ -766,7 +1948,7 @@ export default function FacturacionCfdiTab({
                   className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-indigo-50 hover:bg-indigo-100 text-indigo-800 text-[11px] font-extrabold border border-indigo-200 cursor-pointer"
                 >
                   <Link2 className="w-3 h-3" /> Simular desde Remisión
-                </button>
+                </button></>}
               </div>
             </div>
 
@@ -1001,6 +2183,171 @@ export default function FacturacionCfdiTab({
                   </div>
                 </div>
               )}
+              {canCapture && draftOriginMeta?.sources?.length > 0 && onPrepareBillingRequest && (
+                <div className="p-3.5 rounded-2xl bg-indigo-50/70 border border-indigo-200 text-xs text-indigo-950 space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="font-black">
+                      Reserva documental TEST (<code>billing_prepare</code> · sin PAC ni timbrado)
+                    </span>
+                    <div className="flex items-center gap-2">
+                      {pendingPrepare?.uncertain && pendingPrepare?.payload ? (
+                        <button
+                          type="button"
+                          disabled={prepareBusy}
+                          onClick={() => handlePrepareTestReservation(true)}
+                          className="px-3 py-1.5 rounded-xl bg-amber-600 hover:bg-amber-700 text-white font-extrabold border-none cursor-pointer disabled:opacity-45"
+                        >
+                          {prepareBusy ? 'Reintentando...' : 'Reintentar reserva TEST (mismo UUID)'}
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          disabled={prepareBusy || Boolean(pendingPrepare?.result)}
+                          onClick={() => handlePrepareTestReservation(false)}
+                          className="px-3 py-1.5 rounded-xl bg-indigo-900 hover:bg-indigo-800 text-white font-extrabold border-none cursor-pointer disabled:opacity-45"
+                        >
+                          {prepareBusy
+                            ? 'Reservando...'
+                            : pendingPrepare?.result
+                            ? 'Reserva TEST registrada'
+                            : 'Preparar reserva TEST'}
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                  {pendingPrepare?.error && (
+                    <div role="alert" className="p-2 rounded-xl bg-rose-50 border border-rose-200 text-rose-800 font-semibold">
+                      {pendingPrepare.error}
+                      {pendingPrepare.uncertain && pendingPrepare.requestId && (
+                        <span className="block font-mono text-[10px] mt-0.5">
+                          UUID conservado para reintento idempotente: {pendingPrepare.requestId}
+                        </span>
+                      )}
+                    </div>
+                  )}
+                  {pendingPrepare?.result && (
+                    <div className="p-2 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-900 font-semibold">
+                      Reserva TEST creada · Estado: <strong>{pendingPrepare.result.state}</strong> · Total:{' '}
+                      <span className="font-mono">{fmtMoney(pendingPrepare.result.gross, pendingPrepare.result.currency || currency)}</span>{' '}
+                      · Folio solicitud: <span className="font-mono">{pendingPrepare.result.request_id}</span>
+                    </div>
+                  )}
+
+                  {/* Entrega 05: Emisión Facturapi TEST (solo laboratorio, botón y confirmación separados de Vista Previa) */}
+                  {pendingPrepare?.result && onIssueTestCfdi && (
+                    <div className="pt-2 border-t border-indigo-200 space-y-2">
+                      {issueState?.status === 'issued' && issueState.receipt ? (
+                        <div className="p-3 rounded-xl bg-emerald-50 border border-emerald-300 text-emerald-950 space-y-2">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="flex items-center gap-2 flex-wrap">
+                              <span className="px-2 py-0.5 rounded-full bg-indigo-900 text-white text-[10px] font-black uppercase">
+                                TEST · SIN VALIDEZ FISCAL
+                              </span>
+                              <span className="font-mono font-black text-sm">
+                                {issueState.receipt.series}-{issueState.receipt.folio}
+                              </span>
+                            </div>
+                            <span className="font-mono text-[11px] text-emerald-900">
+                              UUID: <strong>{issueState.receipt.uuid}</strong>
+                            </span>
+                          </div>
+                          {onDownloadTestCfdiFile && (
+                            <div className="flex flex-wrap items-center gap-2">
+                              <button
+                                type="button"
+                                disabled={Boolean(downloadBusyKey)}
+                                onClick={() =>
+                                  handleDownloadTestFile(issueState.receipt.request_id, 'xml', issueState.receipt.uuid)
+                                }
+                                className="px-3 py-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-white font-extrabold border-none cursor-pointer disabled:opacity-45"
+                              >
+                                {downloadBusyKey === `${issueState.receipt.request_id}:xml`
+                                  ? 'Descargando XML...'
+                                  : 'Descargar XML'}
+                              </button>
+                              <button
+                                type="button"
+                                disabled={Boolean(downloadBusyKey)}
+                                onClick={() =>
+                                  handleDownloadTestFile(issueState.receipt.request_id, 'pdf', issueState.receipt.uuid)
+                                }
+                                className="px-3 py-1.5 rounded-xl bg-[#6a9a04] hover:bg-[#598203] text-white font-extrabold border-none cursor-pointer disabled:opacity-45"
+                              >
+                                {downloadBusyKey === `${issueState.receipt.request_id}:pdf`
+                                  ? 'Descargando PDF...'
+                                  : 'Descargar PDF'}
+                              </button>
+                              <span className="text-[10px] text-emerald-800">
+                                Si Chrome solicita confirmación al bajar el <code>.xml</code>, elige <strong>Conservar</strong>.
+                              </span>
+                            </div>
+                          )}
+                        </div>
+                      ) : (
+                        <>
+                          {!testIssueEligibility.valid && (
+                            <div className="p-2 rounded-xl bg-amber-50 border border-amber-200 text-amber-950 text-[11px] font-semibold">
+                              {testIssueEligibility.errors[0]}
+                            </div>
+                          )}
+
+                          {issueState?.status === 'uncertain' ? (
+                            <div role="alert" className="p-2.5 rounded-xl bg-amber-50 border border-amber-300 text-amber-950 space-y-2">
+                              <p className="font-bold">{issueState.error}</p>
+                              <p className="font-mono text-[10px]">
+                                Solicitud bloqueada (sin editar ni rotar UUID): {issueState.body?.request_id}
+                              </p>
+                              <button
+                                type="button"
+                                disabled={issueBusy}
+                                onClick={() => handleIssueOrConsultTestCfdi(issueState.body)}
+                                className="px-3 py-1.5 rounded-xl bg-amber-700 hover:bg-amber-800 text-white font-extrabold border-none cursor-pointer disabled:opacity-45"
+                              >
+                                {issueBusy ? 'Consultando...' : 'Consultar resultado'}
+                              </button>
+                            </div>
+                          ) : (
+                            <div className="space-y-2">
+                              <label className="flex items-start gap-2 text-[11px] font-semibold text-indigo-950 cursor-pointer">
+                                <input
+                                  type="checkbox"
+                                  checked={confirmTestIssue}
+                                  disabled={issueBusy || !testIssueEligibility.valid}
+                                  onChange={(e) => setConfirmTestIssue(e.target.checked)}
+                                  className="mt-0.5 accent-indigo-900"
+                                />
+                                <span>
+                                  Confirmo emitir CFDI 4.0 en ambiente <strong>Facturapi TEST</strong> (el servidor asignará folio, reconstruirá conceptos/pedimentos y consumirá la reserva; sin validez fiscal).
+                                </span>
+                              </label>
+                              <button
+                                type="button"
+                                disabled={issueBusy || !confirmTestIssue || !testIssueEligibility.valid}
+                                onClick={() => handleIssueOrConsultTestCfdi(null)}
+                                className="px-3.5 py-2 rounded-xl bg-emerald-700 hover:bg-emerald-800 text-white font-extrabold border-none cursor-pointer disabled:opacity-45"
+                              >
+                                {issueBusy ? 'Emitiendo CFDI TEST...' : 'Emitir CFDI TEST'}
+                              </button>
+                            </div>
+                          )}
+
+                          {issueState?.error && issueState.status !== 'uncertain' && (
+                            <div role="alert" className="p-2 rounded-xl bg-rose-50 border border-rose-200 text-rose-800 font-semibold">
+                              {issueState.error}
+                            </div>
+                          )}
+                        </>
+                      )}
+
+                      {downloadError && (
+                        <div role="alert" className="p-2 rounded-xl bg-rose-50 border border-rose-200 text-rose-800 font-semibold">
+                          {downloadError}
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
 
             <div className="lg:col-span-5 bg-white/95 border border-slate-200 rounded-2xl p-4 shadow-xs space-y-2 text-xs">
@@ -1183,6 +2530,7 @@ export default function FacturacionCfdiTab({
                     <th className="py-2.5 px-3 text-right">Total</th>
                     <th className="py-2.5 px-3">Pedimentos</th>
                     <th className="py-2.5 px-3">Estatus</th>
+                    <th className="py-2.5 px-3 text-right">Archivos TEST</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
@@ -1193,6 +2541,11 @@ export default function FacturacionCfdiTab({
                         <td className="py-2.5 px-3 font-mono font-black text-slate-900 whitespace-nowrap">
                           {r.series}-{r.folio}{' '}
                           <span className="px-1.5 py-0.5 rounded bg-slate-100 text-slate-600 text-[10px]">{r.type}</span>
+                          {r.environment === 'test' && (
+                            <span className="ml-1 px-1.5 py-0.5 rounded bg-indigo-100 text-indigo-900 text-[9px] font-black">
+                              TEST
+                            </span>
+                          )}
                         </td>
                         <td className="py-2.5 px-3 font-mono text-[11px] text-slate-600">{r.uuid || 'Sin timbrar'}</td>
                         <td className="py-2.5 px-3">
@@ -1208,6 +2561,30 @@ export default function FacturacionCfdiTab({
                             {meta.label}
                           </span>
                         </td>
+                        <td className="py-2.5 px-3 text-right whitespace-nowrap">
+                          {r.request_id && canCapture && onDownloadTestCfdiFile ? (
+                            <div className="inline-flex items-center gap-1">
+                              <button
+                                type="button"
+                                disabled={Boolean(downloadBusyKey)}
+                                onClick={() => handleDownloadTestFile(r.request_id, 'xml', r.uuid)}
+                                className="px-2 py-1 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-[10px] font-bold border-none cursor-pointer disabled:opacity-45"
+                              >
+                                XML
+                              </button>
+                              <button
+                                type="button"
+                                disabled={Boolean(downloadBusyKey)}
+                                onClick={() => handleDownloadTestFile(r.request_id, 'pdf', r.uuid)}
+                                className="px-2 py-1 rounded-lg bg-[#6a9a04] hover:bg-[#598203] text-white text-[10px] font-bold border-none cursor-pointer disabled:opacity-45"
+                              >
+                                PDF
+                              </button>
+                            </div>
+                          ) : (
+                            <span className="text-[10px] text-slate-400">—</span>
+                          )}
+                        </td>
                       </tr>
                     );
                   })}
@@ -1218,6 +2595,17 @@ export default function FacturacionCfdiTab({
         </div>
       )}
 
+      {/* SUBVIEW 2B: PRODUCTOS FISCALES (FUENTE ÚNICA + IMPORTADOR SAT) */}
+      {subView === 'productos' && (
+        <FacturacionProductosView
+          canCapture={canCapture}
+          fallbackProducts={products}
+          onLoadBillingCatalog={onLoadBillingCatalog}
+          onLoadAllBillingCatalogProducts={onLoadAllBillingCatalogProducts}
+          onSaveBillingCatalog={onSaveBillingCatalog}
+        />
+      )}
+
       {/* SUBVIEW 3: CLIENTES FISCALES CONFIGURABLES */}
       {subView === 'clientes' && (
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
@@ -1225,15 +2613,71 @@ export default function FacturacionCfdiTab({
             onSubmit={handleAddClient}
             className="lg:col-span-5 bg-white/90 border border-slate-200 rounded-2xl p-4 shadow-xs space-y-3 text-xs"
           >
-            <h3 className="font-extrabold uppercase tracking-wider text-slate-700">
-              Alta de Cliente Fiscal (CFDI 4.0)
-            </h3>
-            <p className="text-[11px] text-amber-800 bg-amber-50 border border-amber-200 rounded-xl px-2.5 py-1.5 font-semibold">
-              Catálogo temporal de demostración (solo en memoria del navegador; no se guarda en base de datos ni se envía al PDF TEST externo).
-            </p>
+            <div className="flex items-center justify-between gap-2">
+              <h3 className="font-extrabold uppercase tracking-wider text-slate-700">
+                {editingClient ? `Editar Cliente Fiscal (${editingClient.tax_id})` : 'Alta de Cliente Fiscal (CFDI 4.0)'}
+              </h3>
+              {editingClient && (
+                <button
+                  type="button"
+                  onClick={resetClientForm}
+                  className="px-2 py-0.5 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold border-none cursor-pointer text-[10px]"
+                >
+                  Cancelar edición
+                </button>
+              )}
+            </div>
+            {serverClientsMode ? (
+              <p className="text-[11px] text-emerald-900 bg-emerald-50 border border-emerald-200 rounded-xl px-2.5 py-1.5 font-semibold">
+                Catálogo fiscal persistente conectado a PostgreSQL (<code>billing_clients</code>). Soporta distribuidores vinculados y clientes independientes (<code>profile_id: null</code>).
+              </p>
+            ) : (
+              <p className="text-[11px] text-amber-800 bg-amber-50 border border-amber-200 rounded-xl px-2.5 py-1.5 font-semibold">
+                {catalogRpcPending
+                  ? 'Modo demostración local: aplica la migración 20261231062000 para persistir clientes fiscales en servidor.'
+                  : 'Catálogo temporal de demostración (solo en memoria del navegador; no se guarda en base de datos ni se envía al PDF TEST externo).'}
+              </p>
+            )}
+            {Array.isArray(activeDistributors) && activeDistributors.length > 0 && (
+              <div className="p-2.5 rounded-xl bg-slate-50 border border-slate-200 space-y-1.5">
+                <p className="text-[10px] font-extrabold uppercase text-slate-500">
+                  Precargar datos fiscales de distribuidor existente ({activeDistributors.length})
+                </p>
+                <div className="flex flex-wrap gap-1.5 max-h-24 overflow-y-auto">
+                  {activeDistributors.slice(0, 20).map((d) => (
+                    <button
+                      key={d.id}
+                      type="button"
+                      disabled={hintLoadingId === d.id}
+                      onClick={() => handlePrefillDistributor(d)}
+                      className="px-2 py-1 rounded-lg bg-white hover:bg-slate-100 border border-slate-200 text-[10px] font-bold text-slate-700 cursor-pointer disabled:opacity-50"
+                    >
+                      {hintLoadingId === d.id ? 'Consultando...' : `+ ${d.full_name}`}
+                    </button>
+                  ))}
+                </div>
+                {clientForm.profile_id && (
+                  <div className="flex items-center justify-between text-[10px] text-indigo-800 bg-indigo-50 border border-indigo-200 rounded-lg px-2 py-1">
+                    <span className="font-bold">Vinculado a distribuidor del portal</span>
+                    <button
+                      type="button"
+                      onClick={() => setClientForm((f) => ({ ...f, profile_id: '' }))}
+                      className="underline font-bold bg-transparent border-none text-indigo-900 cursor-pointer"
+                    >
+                      Desvincular (cliente independiente)
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
             {clientError && (
               <div role="alert" className="p-2.5 rounded-xl bg-rose-50 border border-rose-200 text-rose-800 font-semibold">
                 {clientError}
+              </div>
+            )}
+            {clientNotice && (
+              <div className="p-2.5 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-900 font-semibold">
+                {clientNotice}
               </div>
             )}
             <div className="grid grid-cols-2 gap-2.5">
@@ -1319,40 +2763,122 @@ export default function FacturacionCfdiTab({
             </div>
             <button
               type="submit"
-              disabled={!canCapture}
+              disabled={!canCapture || clientSaving}
               className="w-full py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white font-extrabold border-none cursor-pointer disabled:opacity-45"
             >
-              Agregar cliente (borrador local)
+              {clientSaving
+                ? 'Guardando...'
+                : serverClientsMode
+                ? editingClient
+                  ? 'Actualizar cliente fiscal'
+                  : 'Guardar cliente fiscal'
+                : editingClient
+                ? 'Actualizar cliente (borrador local)'
+                : 'Agregar cliente (borrador local)'}
             </button>
           </form>
 
           <div className="lg:col-span-7 bg-white/90 border border-slate-200 rounded-2xl p-4 shadow-xs space-y-3 text-xs">
-            <div className="flex items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <h3 className="font-extrabold uppercase tracking-wider text-slate-700">
-                Catálogo de Clientes Fiscales ({filteredClients.length})
+                Catálogo de Clientes Fiscales ({serverClientsMode ? serverClientsTotal ?? clients.length : filteredClients.length})
               </h3>
-              <input
-                type="text"
-                aria-label="Buscar cliente fiscal"
-                value={clientSearch}
-                onChange={(e) => setClientSearch(e.target.value)}
-                placeholder="Buscar RFC o razón social..."
-                className="px-2.5 py-1 rounded-xl border border-slate-200 font-mono text-xs"
-              />
+              <div className="flex items-center gap-1.5">
+                <input
+                  type="text"
+                  aria-label="Buscar cliente fiscal"
+                  value={clientSearch}
+                  onChange={(e) => setClientSearch(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' && serverClientsMode) {
+                      e.preventDefault();
+                      setServerClientsCursors([null]);
+                      fetchServerClientsPage({ after: null, search: clientSearch });
+                    }
+                  }}
+                  placeholder="Buscar RFC o razón social..."
+                  className="px-2.5 py-1 rounded-xl border border-slate-200 font-mono text-xs"
+                />
+                {serverClientsMode && (
+                  <button
+                    type="button"
+                    disabled={serverClientsLoading}
+                    onClick={() => {
+                      setServerClientsCursors([null]);
+                      fetchServerClientsPage({ after: null, search: clientSearch });
+                    }}
+                    className="px-2.5 py-1 rounded-xl bg-slate-900 text-white font-bold border-none cursor-pointer disabled:opacity-45"
+                  >
+                    Buscar
+                  </button>
+                )}
+              </div>
             </div>
+            {serverClientsMode && (
+              <div className="flex items-center justify-end gap-2 text-[11px]">
+                <button
+                  type="button"
+                  disabled={serverClientsCursors.length <= 1 || serverClientsLoading}
+                  onClick={() => {
+                    const prevStack = serverClientsCursors.slice(0, -1);
+                    setServerClientsCursors(prevStack);
+                    fetchServerClientsPage({ after: prevStack[prevStack.length - 1] ?? null, search: clientSearch });
+                  }}
+                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-slate-100 text-slate-700 font-bold border-none cursor-pointer disabled:opacity-40"
+                >
+                  <ChevronLeft className="w-3 h-3" /> Anterior
+                </button>
+                <span className="font-bold text-slate-500">Pág. {serverClientsCursors.length}</span>
+                <button
+                  type="button"
+                  disabled={!serverClientsNextCursor || serverClientsLoading}
+                  onClick={() => {
+                    if (!serverClientsNextCursor) return;
+                    setServerClientsCursors((prev) => [...prev, serverClientsNextCursor]);
+                    fetchServerClientsPage({ after: serverClientsNextCursor, search: clientSearch });
+                  }}
+                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-slate-900 text-white font-bold border-none cursor-pointer disabled:opacity-40"
+                >
+                  Siguiente <ChevronRight className="w-3 h-3" />
+                </button>
+              </div>
+            )}
             <div className="space-y-2">
-              {filteredClients.map((c) => (
+              {(serverClientsMode ? clients : filteredClients).map((c) => (
                 <div
                   key={c.id}
                   className="p-3 rounded-xl bg-slate-50 border border-slate-200 flex flex-wrap items-center justify-between gap-2"
                 >
                   <div>
-                    <p className="font-black text-slate-900">{c.legal_name}</p>
+                    <div className="flex items-center gap-1.5 flex-wrap">
+                      <p className="font-black text-slate-900">{c.legal_name}</p>
+                      {c.profile_id ? (
+                        <span className="px-1.5 py-0.5 rounded-full bg-indigo-50 text-indigo-800 border border-indigo-200 text-[9px] font-extrabold">
+                          Distribuidor
+                        </span>
+                      ) : (
+                        <span className="px-1.5 py-0.5 rounded-full bg-slate-100 text-slate-600 border border-slate-200 text-[9px] font-bold">
+                          Independiente
+                        </span>
+                      )}
+                    </div>
                     <p className="font-mono text-[11px] text-slate-600">
-                      RFC: {c.tax_id} · Régimen {c.tax_system} · CP {c.zip} · Uso {c.default_use}
+                      RFC: {c.tax_id} · Régimen {c.tax_system} · CP {c.zip}
+                      {c.default_use ? ` · Uso ${c.default_use}` : ''}
                     </p>
                   </div>
-                  <span className="text-[11px] text-slate-500">{c.email || 'Sin correo'}</span>
+                  <div className="flex items-center gap-2">
+                    <span className="text-[11px] text-slate-500">{c.email || 'Sin correo'}</span>
+                    {canCapture && (
+                      <button
+                        type="button"
+                        onClick={() => handleEditClient(c)}
+                        className="px-2 py-1 rounded-lg bg-white hover:bg-slate-100 border border-slate-200 text-[10px] font-bold text-slate-700 cursor-pointer"
+                      >
+                        Editar
+                      </button>
+                    )}
+                  </div>
                 </div>
               ))}
             </div>
@@ -1367,13 +2893,39 @@ export default function FacturacionCfdiTab({
             onSubmit={handleAddSeries}
             className="lg:col-span-5 bg-white/90 border border-slate-200 rounded-2xl p-4 shadow-xs space-y-3 text-xs"
           >
-            <h3 className="font-extrabold uppercase tracking-wider text-slate-700">Nueva Serie y Folio</h3>
-            <p className="text-[11px] text-amber-800 bg-amber-50 border border-amber-200 rounded-xl px-2.5 py-1.5 font-semibold">
-              Catálogo temporal de demostración (solo local; no consume folios ni persiste en servidor).
-            </p>
+            <div className="flex items-center justify-between gap-2">
+              <h3 className="font-extrabold uppercase tracking-wider text-slate-700">
+                {editingSeries ? `Editar Serie ${editingSeries.series}` : 'Nueva Serie y Folio'}
+              </h3>
+              {editingSeries && (
+                <button
+                  type="button"
+                  onClick={resetSeriesForm}
+                  className="px-2 py-0.5 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold border-none cursor-pointer text-[10px]"
+                >
+                  Cancelar edición
+                </button>
+              )}
+            </div>
+            {serverSeriesMode ? (
+              <p className="text-[11px] text-emerald-900 bg-emerald-50 border border-emerald-200 rounded-xl px-2.5 py-1.5 font-semibold">
+                Series fiscales persistentes (<code>billing_series</code>). Código y tipo son inmutables tras crearse; el folio siguiente nunca retrocede.
+              </p>
+            ) : (
+              <p className="text-[11px] text-amber-800 bg-amber-50 border border-amber-200 rounded-xl px-2.5 py-1.5 font-semibold">
+                {catalogRpcPending
+                  ? 'Modo demostración local: aplica la migración 20261231062000 para persistir series y folios.'
+                  : 'Catálogo temporal de demostración (solo local; no consume folios ni persiste en servidor).'}
+              </p>
+            )}
             {seriesError && (
               <div role="alert" className="p-2.5 rounded-xl bg-rose-50 border border-rose-200 text-rose-800 font-semibold">
                 {seriesError}
+              </div>
+            )}
+            {seriesNotice && (
+              <div className="p-2.5 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-900 font-semibold">
+                {seriesNotice}
               </div>
             )}
             <div className="grid grid-cols-2 gap-2.5">
@@ -1382,17 +2934,18 @@ export default function FacturacionCfdiTab({
                 <input
                   type="text"
                   aria-label="Código serie"
+                  disabled={Boolean(editingSeries && editingSeries.revision > 0)}
                   value={seriesForm.series}
                   onChange={(e) => setSeriesForm((f) => ({ ...f, series: e.target.value.toUpperCase() }))}
                   placeholder="FA"
-                  className="w-full px-2.5 py-1.5 rounded-xl border border-slate-200 font-mono"
+                  className="w-full px-2.5 py-1.5 rounded-xl border border-slate-200 font-mono disabled:bg-slate-100"
                 />
               </div>
               <div>
                 <label className="block text-[10px] font-extrabold uppercase text-slate-500 mb-1">Folio Siguiente</label>
                 <input
                   type="number"
-                  min="1"
+                  min={editingSeries ? Number(editingSeries.next_folio || 1) : 1}
                   aria-label="Folio siguiente"
                   value={seriesForm.next_folio}
                   onChange={(e) => setSeriesForm((f) => ({ ...f, next_folio: e.target.value }))}
@@ -1403,9 +2956,10 @@ export default function FacturacionCfdiTab({
                 <label className="block text-[10px] font-extrabold uppercase text-slate-500 mb-1">Tipo CFDI</label>
                 <select
                   aria-label="Tipo serie"
+                  disabled={Boolean(editingSeries && editingSeries.revision > 0)}
                   value={seriesForm.type}
                   onChange={(e) => setSeriesForm((f) => ({ ...f, type: e.target.value }))}
-                  className="w-full px-2.5 py-1.5 rounded-xl border border-slate-200 bg-white"
+                  className="w-full px-2.5 py-1.5 rounded-xl border border-slate-200 bg-white disabled:bg-slate-100"
                 >
                   {CFDI_TYPES.map((t) => (
                     <option key={t.code} value={t.code}>
@@ -1437,20 +2991,68 @@ export default function FacturacionCfdiTab({
                   className="w-full px-2.5 py-1.5 rounded-xl border border-slate-200"
                 />
               </div>
+              <label className="col-span-2 inline-flex items-center gap-2 font-bold text-slate-700 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={seriesForm.active !== false}
+                  onChange={(e) => setSeriesForm((f) => ({ ...f, active: e.target.checked }))}
+                  className="accent-[#6a9a04]"
+                />
+                <span>Serie activa para preparación CFDI</span>
+              </label>
             </div>
             <button
               type="submit"
-              disabled={!canCapture}
+              disabled={!canCapture || seriesSaving}
               className="w-full py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white font-extrabold border-none cursor-pointer disabled:opacity-45"
             >
-              Registrar serie (borrador local)
+              {seriesSaving
+                ? 'Guardando...'
+                : serverSeriesMode
+                ? editingSeries
+                  ? 'Actualizar serie fiscal'
+                  : 'Guardar serie fiscal'
+                : editingSeries
+                ? 'Actualizar serie (borrador local)'
+                : 'Registrar serie (borrador local)'}
             </button>
           </form>
 
           <div className="lg:col-span-7 bg-white/90 border border-slate-200 rounded-2xl p-4 shadow-xs space-y-2.5 text-xs">
-            <h3 className="font-extrabold uppercase tracking-wider text-slate-700">
-              Series Configuradas ({seriesList.length})
-            </h3>
+            <div className="flex items-center justify-between gap-2">
+              <h3 className="font-extrabold uppercase tracking-wider text-slate-700">
+                Series Configuradas ({serverSeriesMode ? serverSeriesTotal ?? seriesList.length : seriesList.length})
+              </h3>
+              {serverSeriesMode && (
+                <div className="flex items-center gap-1.5 text-[11px]">
+                  <button
+                    type="button"
+                    disabled={serverSeriesCursors.length <= 1 || serverSeriesLoading}
+                    onClick={() => {
+                      const prevStack = serverSeriesCursors.slice(0, -1);
+                      setServerSeriesCursors(prevStack);
+                      fetchServerSeriesPage({ after: prevStack[prevStack.length - 1] ?? null });
+                    }}
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-slate-100 text-slate-700 font-bold border-none cursor-pointer disabled:opacity-40"
+                  >
+                    <ChevronLeft className="w-3 h-3" /> Anterior
+                  </button>
+                  <span className="font-bold text-slate-500">Pág. {serverSeriesCursors.length}</span>
+                  <button
+                    type="button"
+                    disabled={!serverSeriesNextCursor || serverSeriesLoading}
+                    onClick={() => {
+                      if (!serverSeriesNextCursor) return;
+                      setServerSeriesCursors((prev) => [...prev, serverSeriesNextCursor]);
+                      fetchServerSeriesPage({ after: serverSeriesNextCursor });
+                    }}
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-slate-900 text-white font-bold border-none cursor-pointer disabled:opacity-40"
+                  >
+                    Siguiente <ChevronRight className="w-3 h-3" />
+                  </button>
+                </div>
+              )}
+            </div>
             {seriesList.map((s) => (
               <div
                 key={s.id}
@@ -1464,9 +3066,24 @@ export default function FacturacionCfdiTab({
                     {s.label} · Lugar de expedición CP {s.expedition_zip}
                   </p>
                 </div>
-                <span className="px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 text-[10px] font-extrabold">
-                  {s.active !== false ? 'Activa' : 'Inactiva'}
-                </span>
+                <div className="flex items-center gap-2">
+                  <span
+                    className={`px-2 py-0.5 rounded-full text-[10px] font-extrabold ${
+                      s.active !== false ? 'bg-emerald-100 text-emerald-800' : 'bg-slate-200 text-slate-600'
+                    }`}
+                  >
+                    {s.active !== false ? 'Activa' : 'Inactiva'}
+                  </span>
+                  {canCapture && (
+                    <button
+                      type="button"
+                      onClick={() => handleEditSeries(s)}
+                      className="px-2 py-1 rounded-lg bg-white hover:bg-slate-100 border border-slate-200 text-[10px] font-bold text-slate-700 cursor-pointer"
+                    >
+                      Editar
+                    </button>
+                  )}
+                </div>
               </div>
             ))}
           </div>
@@ -1474,38 +3091,62 @@ export default function FacturacionCfdiTab({
       )}
 
       {/* PEDIMENTO ALLOCATION PICKER MODAL */}
-      {pickerLine && (
-        <div
-          role="dialog"
-          aria-modal="true"
-          aria-label="Selector de Pedimentos"
-          className="fixed inset-0 z-50 bg-slate-950/50 backdrop-blur-xs flex items-center justify-center p-4 overflow-y-auto"
-        >
-          <div className="w-full max-w-3xl">
-            <PedimentoAllocationPicker
-              sku={pickerLine.sku}
-              description={pickerLine.description}
-              unitLabel={pickerLine.unit_label || 'PZA'}
-              requestedQty={Number(pickerLine.quantity)}
-              pools={computeRemainingPoolsForLine(availablePoolsBySku, pickerLine.sku, lines, pickerLine.id)}
-              allocationsById={pickerLine.allocationsById || {}}
-              mode={pickerLine.allocationMode || 'mixed'}
-              documentType="facturacion"
-              inheritedAllocations={pickerLine.inheritedAllocations}
-              sourceRemisionFolio={pickerLine.sourceRemisionFolio}
-              onChange={(nextMap) =>
-                handleUpdateLine(pickerLine.id, { allocationsById: nextMap, autoAssignedSingle: false })
-              }
-              onModeChange={(nextMode) => handleUpdateLine(pickerLine.id, { allocationMode: nextMode })}
-              onConfirm={(nextMap) => {
-                handleUpdateLine(pickerLine.id, { allocationsById: nextMap, autoAssignedSingle: false });
-                setPickerLineId(null);
-              }}
-              onCancel={() => setPickerLineId(null)}
-            />
+      {pickerLine && (() => {
+        const serverSt = pickerLine.product_id ? serverCustomsByProductId[pickerLine.product_id] : null;
+        const usingServerPools = Boolean(serverSt && serverSt.loaded && !serverSt.rpcMissing && !serverSt.error);
+        const pickerPools = computeRemainingPoolsForLine(
+          effectiveAvailablePoolsBySku,
+          pickerLine.sku,
+          lines,
+          pickerLine.id
+        );
+        return (
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label="Selector de Pedimentos"
+            className="fixed inset-0 z-50 bg-slate-950/50 backdrop-blur-xs flex items-center justify-center p-4 overflow-y-auto"
+          >
+            <div className="w-full max-w-3xl">
+              <PedimentoAllocationPicker
+                sku={pickerLine.sku}
+                description={pickerLine.description}
+                unitLabel={pickerLine.unit_label || 'PZA'}
+                unitKey={pickerLine.unit_key || 'H87'}
+                procedencia={
+                  pickerLine.procedencia || (pickerLine.requires_pedimento ? 'imported' : 'national')
+                }
+                requestedQty={Number(pickerLine.quantity)}
+                pools={pickerPools}
+                allocationsById={pickerLine.allocationsById || {}}
+                mode={usingServerPools ? 'manual' : pickerLine.allocationMode || 'mixed'}
+                documentType="facturacion"
+                inheritedAllocations={pickerLine.inheritedAllocations}
+                sourceRemisionFolio={pickerLine.sourceRemisionFolio}
+                lockedReservation={Boolean(pendingPrepare?.result)}
+                hasConfirmedDates={usingServerPools ? false : null}
+                serverAvailableTotal={usingServerPools ? serverSt.available : null}
+                loading={Boolean(serverSt?.loading)}
+                canLoadMore={Boolean(usingServerPools && serverSt.nextCursor)}
+                onLoadMore={
+                  usingServerPools && serverSt.nextCursor && pickerLine.product_id
+                    ? () => fetchCustomsOptionsPage(pickerLine.product_id, serverSt.nextCursor, true)
+                    : null
+                }
+                onChange={(nextMap) =>
+                  handleUpdateLine(pickerLine.id, { allocationsById: nextMap, autoAssignedSingle: false })
+                }
+                onModeChange={(nextMode) => handleUpdateLine(pickerLine.id, { allocationMode: nextMode })}
+                onConfirm={(nextMap) => {
+                  handleUpdateLine(pickerLine.id, { allocationsById: nextMap, autoAssignedSingle: false });
+                  setPickerLineId(null);
+                }}
+                onCancel={() => setPickerLineId(null)}
+              />
+            </div>
           </div>
-        </div>
-      )}
+        );
+      })()}
 
       {/* CFDI 4.0 PRINT PREVIEW MODAL */}
       {showPreview && (

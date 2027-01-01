@@ -48,7 +48,23 @@ export const CFDI_TAX_OBJECTS = [
   { code: '02', label: '02 · Sí objeto de impuesto' },
   { code: '01', label: '01 · No objeto de impuesto' },
   { code: '03', label: '03 · Sí objeto y no obligado al desglose' },
+  { code: '04', label: '04 · Sí objeto y no causa impuesto' },
 ];
+
+export const BILLING_IVA_RATE_OPTIONS = [
+  { code: '0.16', label: 'IVA 16%' },
+  { code: '0.08', label: 'IVA 8% (Frontera)' },
+  { code: '0', label: 'Tasa 0%' },
+  { code: 'exempt', label: 'Exento' },
+];
+
+export const BILLING_PROCEDENCIA_OPTIONS = [
+  { code: 'imported', label: 'Importado (requiere pedimento)' },
+  { code: 'national', label: 'Nacional (sin pedimento)' },
+  { code: 'mixed', label: 'Mixto (por existencia/lote)' },
+];
+
+export const BILLING_CATALOG_BATCH_MAX = 500;
 
 export const CFDI_STATUS_META = {
   draft: {
@@ -134,8 +150,8 @@ export function validateCfdiClient(client = {}) {
 export function validateCfdiSeries(series = {}) {
   const errors = [];
   const code = String(series.series || '').trim().toUpperCase();
-  if (!/^[A-Z0-9-]{1,10}$/.test(code)) {
-    errors.push('La serie debe contener entre 1 y 10 caracteres alfanuméricos (ej. A, F, NC).');
+  if (!/^[A-Z0-9_-]{1,25}$/.test(code)) {
+    errors.push('La serie debe contener entre 1 y 25 caracteres alfanuméricos, guion o guion bajo (ej. A, F, NC).');
   }
   const type = String(series.type || 'I').trim().toUpperCase();
   if (!CFDI_TYPES.some((t) => t.code === type)) {
@@ -331,18 +347,32 @@ export function validatePedimentoAllocations(pools = [], allocationsById = {}, r
 
 /**
  * Calculates CFDI 4.0 line amounts and taxes cleanly (2 decimals per SAT Anexo 20).
+ * Supports both tax-exclusive prices (default) and IVA-inclusive gross prices (`tax_included: true`,
+ * as stored in portal orders & POS counter_sales — never double-charges IVA!).
  */
 export function calculateCfdiLine(line = {}) {
   const quantity = Math.max(0, Number(line.quantity || 0));
   const unitPrice = Math.max(0, Number(line.unit_price || 0));
-  const gross = roundMoney(quantity * unitPrice);
-  const discount = Math.min(gross, Math.max(0, roundMoney(line.discount || 0)));
-  const taxBase = roundMoney(gross - discount);
+  const rawGross = roundMoney(quantity * unitPrice);
+  const discount = Math.min(rawGross, Math.max(0, roundMoney(line.discount || 0)));
   const taxObject = String(line.tax_object || '02');
   const ivaRate = taxObject === '02' && line.iva_rate !== 'exempt' ? Number(line.iva_rate ?? 0.16) : 0;
-  const ivaAmount = taxObject === '02' && line.iva_rate !== 'exempt' ? roundMoney(taxBase * ivaRate) : 0;
   const retIvaRate = taxObject === '02' ? Math.max(0, Number(line.ret_iva_rate || 0)) : 0;
   const retIsrRate = taxObject === '02' ? Math.max(0, Number(line.ret_isr_rate || 0)) : 0;
+
+  let gross = rawGross;
+  let taxBase = roundMoney(rawGross - discount);
+  let ivaAmount = 0;
+
+  if (line.tax_included === true && taxObject === '02' && line.iva_rate !== 'exempt' && ivaRate > 0) {
+    const netInclusive = roundMoney(rawGross - discount);
+    taxBase = roundMoney(netInclusive / (1 + ivaRate));
+    ivaAmount = roundMoney(netInclusive - taxBase);
+    gross = roundMoney(taxBase + discount);
+  } else if (taxObject === '02' && line.iva_rate !== 'exempt') {
+    ivaAmount = roundMoney(taxBase * ivaRate);
+  }
+
   const retIvaAmount = roundMoney(taxBase * retIvaRate);
   const retIsrAmount = roundMoney(taxBase * retIsrRate);
   const total = roundMoney(taxBase + ivaAmount - retIvaAmount - retIsrAmount);
@@ -350,6 +380,7 @@ export function calculateCfdiLine(line = {}) {
   return {
     quantity,
     unit_price: unitPrice,
+    tax_included: Boolean(line.tax_included),
     gross,
     discount,
     tax_base: taxBase,
@@ -454,6 +485,15 @@ export function buildFacturapiDraftPayload({
     if (!Number.isFinite(Number(line.unit_price)) || Number(line.unit_price) < 0) {
       errors.push(`Concepto #${idx}: el precio unitario no puede ser negativo.`);
     }
+    if (!['01', '02', '03'].includes(String(line.tax_object || ''))) {
+      errors.push(`Concepto #${idx}: el objeto de impuesto SAT es obligatorio (no se infiere automáticamente).`);
+    }
+    if (String(line.tax_object || '') === '02' && line.iva_rate !== 'exempt' && !Number.isFinite(Number(line.iva_rate))) {
+      errors.push(`Concepto #${idx}: la tasa de IVA es obligatoria.`);
+    }
+    if (line.pedimento_origin_missing) {
+      errors.push(`Concepto #${idx}: falta confirmar la procedencia documental del producto (importado vs. nacional).`);
+    }
 
     let formattedCustoms = [];
     if (line.requires_pedimento) {
@@ -509,7 +549,7 @@ export function buildFacturapiDraftPayload({
         product_key: String(line.product_key || '').trim(),
         unit_key: String(line.unit_key || '').trim(),
         price: line.calc.unit_price,
-        tax_included: false,
+        tax_included: Boolean(line.tax_included),
         taxability: line.calc.tax_object,
         taxes,
       },
@@ -734,8 +774,13 @@ export function createSyntheticCfdiPreviewData() {
 export const BILLING_OPERATIONAL_STATUS_META = {
   preparing: { code: 'preparing', label: 'En preparación', badge: 'bg-slate-100 text-slate-700 border-slate-200' },
   picking: { code: 'picking', label: 'En surtido', badge: 'bg-sky-100 text-sky-900 border-sky-200' },
+  fulfilled: { code: 'fulfilled', label: 'Surtido (sin entrega)', badge: 'bg-cyan-100 text-cyan-900 border-cyan-200' },
+  closed: {code:'closed',label:'Cerrado',badge:'bg-emerald-100 text-emerald-800'},
+  shipped: {code:'shipped',label:'Enviado',badge:'bg-sky-100 text-sky-800'},
+  completed: {code:'completed',label:'Completado',badge:'bg-emerald-100 text-emerald-800'},
   delivered: { code: 'delivered', label: 'Entregado', badge: 'bg-emerald-100 text-emerald-800 border-emerald-200' },
   canceled: { code: 'canceled', label: 'Cancelado', badge: 'bg-rose-100 text-rose-800 border-rose-200' },
+  rejected: { code: 'rejected', label: 'Rechazado', badge: 'bg-rose-100 text-rose-800 border-rose-200' },
 };
 
 export const BILLING_PAYMENT_STATUS_META = {
@@ -745,11 +790,170 @@ export const BILLING_PAYMENT_STATUS_META = {
 };
 
 export const BILLING_INVOICE_STATUS_META = {
+  historical: { code: 'historical', label: 'Histórico (antes de corte)', badge: 'bg-purple-100 text-purple-900 border-purple-300' },
+  preparing: { code: 'preparing', label: 'En preparación', badge: 'bg-slate-100 text-slate-700 border-slate-200' },
+  review: { code: 'review', label: 'En revisión', badge: 'bg-rose-100 text-rose-900 border-rose-300' },
   pending: { code: 'pending', label: 'Pendiente', badge: 'bg-amber-100 text-amber-900 border-amber-300' },
   partial: { code: 'partial', label: 'Parcial', badge: 'bg-orange-100 text-orange-950 border-orange-300' },
+  reserved: { code: 'reserved', label: 'Reservada', badge: 'bg-indigo-100 text-indigo-900 border-indigo-300' },
   invoiced: { code: 'invoiced', label: 'Facturada', badge: 'bg-emerald-100 text-emerald-800 border-emerald-200' },
+  unreconciled: { code: 'unreconciled', label: 'Sin cotejar', badge: 'bg-purple-100 text-purple-900 border-purple-300' },
+  inconsistent: { code: 'inconsistent', label: 'Inconsistente', badge: 'bg-rose-100 text-rose-900 border-rose-300' },
   canceled: { code: 'canceled', label: 'Cancelada', badge: 'bg-rose-100 text-rose-800 border-rose-200' },
 };
+
+export function isBillingRpcMissingError(error) {
+  const msg = String(error?.message || error || '').toLowerCase();
+  return (
+    msg.includes('could not find the function') &&
+    (msg.includes('billing_orders') ||
+      msg.includes('billing_order') ||
+      msg.includes('billing_prepare') ||
+      msg.includes('billing_set_boundary'))
+  );
+}
+
+export function generateBillingRequestId() {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID();
+  }
+  return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, (c) => {
+    const r = (Math.random() * 16) | 0;
+    const v = c === 'x' ? r : (r & 0x3) | 0x8;
+    return v.toString(16);
+  });
+}
+
+/**
+ * Builds clean p_filters JSONB for public.billing_orders, strictly omitting empty/ALL values
+ * so PostgreSQL date/uuid casts never fail on empty strings.
+ */
+export function buildBillingOrdersFilters(filters = {}) {
+  const out = {};
+  if (filters.source_type && filters.source_type !== 'ALL') out.source_type = filters.source_type;
+  if (filters.from && /^\d{4}-\d{2}-\d{2}$/.test(filters.from)) out.from = filters.from;
+  if (filters.to && /^\d{4}-\d{2}-\d{2}$/.test(filters.to)) out.to = filters.to;
+  if (filters.billing_status && filters.billing_status !== 'ALL') out.billing_status = filters.billing_status;
+  if (filters.operational_status && filters.operational_status !== 'ALL') out.operational_status = filters.operational_status;
+  if (filters.payment_status && filters.payment_status !== 'ALL') out.payment_status = filters.payment_status;
+  if (filters.warehouse_id && filters.warehouse_id !== 'ALL') out.warehouse_id = filters.warehouse_id;
+  if (filters.search && String(filters.search).trim()) out.search = String(filters.search).trim();
+  return out;
+}
+
+/**
+ * Validates SAT monthly global invoice parameters for billing_prepare(p_channel='global').
+ */
+export function validateGlobalBillingInfo(info = {}) {
+  const periodicity = String(info?.periodicity || '04').trim();
+  const months = String(info?.months || '').trim().padStart(2, '0');
+  const yearNum = Number.parseInt(String(info?.year || ''), 10);
+  if (periodicity !== '04') {
+    return { valid: false, error: 'Solo se admite periodicidad mensual SAT (04) en esta fase.' };
+  }
+  if (!/^(0[1-9]|1[0-2])$/.test(months)) {
+    return { valid: false, error: 'Selecciona un mes válido (01 a 12) para la Factura Global.' };
+  }
+  if (!Number.isSafeInteger(yearNum) || yearNum < 2020 || yearNum > 2099) {
+    return { valid: false, error: 'Captura un año válido de 4 dígitos para la Factura Global.' };
+  }
+  return { valid: true, info: { periodicity: '04', months, year: yearNum }, error: null };
+}
+
+/**
+ * Adapts a server row returned by billing_orders / billing_order (20261231055616) into the
+ * normalized UI shape used by FacturacionRemisionesView and FacturacionCanalesView.
+ */
+export function normalizeServerBillingOrigin(row = {}, warehousesById = {}) {
+  const status = row.billing_status || 'historical';
+  const items = Array.isArray(row.items)
+    ? row.items.map((it) => ({
+        line_id: String(it.line_id),
+        product_id: it.product_id || null,
+        warehouse_id: it.warehouse_id || null,
+        sku: it.sku || '',
+        description: it.description || '',
+        product_key: it.product_key || '',
+        unit_key: it.unit_key || '',
+        unit_label: it.unit_label || 'PZA',
+        tax_object: it.tax_object || '02',
+        iva_rate: it.iva_rate !== undefined ? it.iva_rate : 0.16,
+        tax_included: it.tax_included !== false,
+        original_qty: it.original_qty ?? it.quantity ?? null,
+        fulfilled_qty: it.fulfilled_qty ?? null,
+        delivered_qty: it.delivered_qty ?? null,
+        eligible_qty: Object.hasOwn(it, 'pending_qty') ? it.original_qty : null,
+        invoiced_qty: it.invoiced_qty ?? 0,
+        reserved_qty: it.reserved_qty ?? 0,
+        pending_qty: Object.hasOwn(it, 'pending_qty') ? it.pending_qty : null,
+        unit_price: Number(it.unit_price ?? 0),
+        requires_pedimento: it.requires_pedimento ?? false,
+      }))
+    : [];
+
+  const firstWhId = items.find((i) => i.warehouse_id)?.warehouse_id || null;
+  const warehouseName = firstWhId && warehousesById[firstWhId] ? warehousesById[firstWhId].name || firstWhId : '—';
+
+  return {
+    synthetic: false,
+    source_type: row.source_type || 'order',
+    channel: row.source_type === 'pos' ? 'pos' : 'orders',
+    order_id: row.source_id,
+    source_id: row.source_id,
+    order_folio: row.order_folio || String(row.source_id || '').slice(0, 8),
+    date: row.day || (row.created_at ? String(row.created_at).slice(0, 10) : ''),
+    created_at: row.created_at || null,
+    warehouse: warehouseName,
+    commercial_customer_id: row.commercial_customer_id || null,
+    commercial_client: row.commercial_name || (row.source_type === 'pos' ? 'Venta Mostrador' : 'Cliente sin nombre'),
+    fiscal_client_id: null,
+    fiscal_receptor_label: 'Confirmar receptor fiscal al facturar',
+    currency: row.currency || 'MXN',
+    version: row.version || null,
+    operational_status: row.operational_status || 'preparing',
+    payment_status: row.payment_status || 'unpaid',
+    billing_status: status === 'issued' ? 'invoiced' : status,
+    total_amount: Number(row.gross ?? 0),
+    pending_total: row.pending_total === undefined ? null : row.pending_total === null ? null : Number(row.pending_total),
+    pending_units: row.pending_units === undefined ? null : row.pending_units === null ? null : Number(row.pending_units),
+    paid_amount: row.payment_status === 'paid' ? Number(row.gross ?? 0) : 0,
+    related_cfdis: [],
+    items,
+  };
+}
+
+/**
+ * Computes line pending quantity strictly without truncating fractions or silently clamping negatives:
+ * pending_qty = eligible_qty - invoiced_qty - reserved_qty.
+ * Returns { pendingQty: null | number, inconsistent: boolean, unknown: boolean }.
+ */
+export function computeBillingLinePending(item = {}) {
+  if (item.eligible_qty === null || item.eligible_qty === undefined || item.pending_qty === null) {
+    return { pendingQty: null, inconsistent: false, unknown: true };
+  }
+  const eligible = Number(item.eligible_qty);
+  const invoiced = Number(item.invoiced_qty ?? 0);
+  const reserved = Number(item.reserved_qty ?? 0);
+  if (!Number.isFinite(eligible) || !Number.isFinite(invoiced) || !Number.isFinite(reserved)) {
+    return { pendingQty: null, inconsistent: false, unknown: true };
+  }
+  const diff = Math.round((eligible - invoiced - reserved) * 1e6) / 1e6;
+  if (diff < 0) {
+    return { pendingQty: diff, inconsistent: true, unknown: false };
+  }
+  return { pendingQty: diff, inconsistent: false, unknown: false };
+}
+
+/**
+ * Formats a billing pending quantity preserving unknown (null) and inconsistency (< 0) strictly.
+ */
+export function formatBillingPendingQty(val) {
+  if (val === null || val === undefined) return 'Sin cotejar';
+  const n = Number(val);
+  if (!Number.isFinite(n)) return 'Sin cotejar';
+  if (n < 0) return `Inconsistente (${n})`;
+  return n.toLocaleString('es-MX', { maximumFractionDigits: 6 });
+}
 
 /**
  * Computes effective documentary availability per pool for a single line being edited,
@@ -779,25 +983,48 @@ export function computeRemainingPoolsForLine(availablePoolsBySku = {}, sku = '',
 
 /**
  * Summarizes the Remisiones queue over the full filtered dataset (mirrors PostgreSQL server KPIs).
+ * Strictly excludes unreconciled / unknown rows from confirmed pending totals and tracks them separately,
+ * and separates confirmed amounts by currency.
  */
 export function summarizeRemisionesQueue(remisiones = []) {
   let totalCount = 0;
   let pendingCount = 0;
   let partialCount = 0;
   let invoicedCount = 0;
+  let unreconciledCount = 0;
+  let inconsistentCount = 0;
   let pendingUnits = 0;
   let pendingAmount = 0;
+  const pendingByCurrency = new Map();
 
   for (const r of remisiones || []) {
     totalCount += 1;
+    const hasUnknownItem = (r.items || []).some((it) => computeBillingLinePending(it).unknown);
+    const hasInconsistentItem = (r.items || []).some((it) => computeBillingLinePending(it).inconsistent);
+
+    if (r.billing_status === 'inconsistent' || hasInconsistentItem) {
+      inconsistentCount += 1;
+      continue;
+    }
+    if (r.billing_status === 'unreconciled' || hasUnknownItem || r.pending_total === null) {
+      unreconciledCount += 1;
+      continue;
+    }
+
     if (r.billing_status === 'pending') pendingCount += 1;
     else if (r.billing_status === 'partial') partialCount += 1;
     else if (r.billing_status === 'invoiced') invoicedCount += 1;
 
     if (r.billing_status === 'pending' || r.billing_status === 'partial') {
-      const linePendingUnits = (r.items || []).reduce((s, it) => s + Math.max(0, Number(it.pending_qty || 0)), 0);
+      const linePendingUnits = (r.items || []).reduce((s, it) => {
+        const p = computeBillingLinePending(it);
+        return s + (p.pendingQty && p.pendingQty > 0 ? p.pendingQty : 0);
+      }, 0);
       pendingUnits += linePendingUnits;
-      pendingAmount = roundMoney(pendingAmount + Number(r.pending_total || 0));
+      const amt = Number(r.pending_total || 0);
+      pendingAmount = roundMoney(pendingAmount + amt);
+      const cur = String(r.currency || 'MXN').toUpperCase();
+      pendingByCurrency.set(cur, roundMoney((pendingByCurrency.get(cur) || 0) + amt));
     }
   }
 
@@ -806,54 +1033,193 @@ export function summarizeRemisionesQueue(remisiones = []) {
     pendingCount,
     partialCount,
     invoicedCount,
+    unreconciledCount,
+    inconsistentCount,
     pendingUnits,
     pendingAmount,
+    pendingByCurrency: Array.from(pendingByCurrency.entries())
+      .map(([currency, amount]) => ({ currency, amount }))
+      .sort((a, b) => a.currency.localeCompare(b.currency)),
   };
 }
 
 /**
- * Validates whether a set of selected remisiones can be consolidated into a single CFDI (N -> 1).
+ * Validates whether a set of selected remisiones can be prepared/consolidated into a single CFDI.
+ * Enforces:
+ * - No canceled, rejected, unreconciled (unknown qty), or inconsistent (< 0) orders
+ * - Same channel/origin (never mix orders, POS, PRO)
+ * - Same currency and tax treatment
+ * - Compatible final fiscal receptor: NEVER silently substitutes different confirmed receptors!
+ *   If receptors differ or are missing, requires explicit confirmed targetReceiverId.
  */
-export function validateRemisionesConsolidation(selected = []) {
+export function validateRemisionesConsolidation(selected = [], options = {}) {
   if (!Array.isArray(selected) || selected.length === 0) {
     return { valid: false, error: 'Selecciona al menos una remisión con partidas pendientes.' };
   }
   const currencies = new Set();
+  const channels = new Set();
+  const treatments = new Set();
+  const suggestedReceivers = new Set();
+  let hasUnassignedReceiver = false;
+
   for (const r of selected) {
-    if (r.operational_status === 'canceled' || r.billing_status === 'canceled') {
-      return { valid: false, error: `La remisión ${r.order_folio} está cancelada.` };
+    if (
+      r.operational_status === 'canceled' ||
+      r.operational_status === 'rejected' ||
+      r.billing_status === 'canceled'
+    ) {
+      return { valid: false, error: `La remisión ${r.order_folio} está cancelada o rechazada.` };
     }
-    const pendingTotal = (r.items || []).reduce((s, it) => s + Math.max(0, Number(it.pending_qty || 0)), 0);
-    if (pendingTotal <= 0) {
+    if (r.billing_status === 'unreconciled' || r.pending_total === null) {
+      return {
+        valid: false,
+        error: `La remisión ${r.order_folio} está sin cotejar (histórico o saldo desconocido). No se puede asumir pendiente.`,
+      };
+    }
+
+    let orderPendingTotal = 0;
+    const hasLoadedItems = Array.isArray(r.items) && r.items.length > 0;
+    if (hasLoadedItems) {
+      for (const it of r.items) {
+        const p = computeBillingLinePending(it);
+        if (p.unknown) {
+          return {
+            valid: false,
+            error: `La remisión ${r.order_folio} (${it.sku}) tiene cantidad pendiente desconocida / sin cotejar.`,
+          };
+        }
+        if (p.inconsistent) {
+          return {
+            valid: false,
+            error: `La remisión ${r.order_folio} (${it.sku}) presenta inconsistencia negativa (${p.pendingQty}).`,
+          };
+        }
+        orderPendingTotal += p.pendingQty;
+      }
+    } else if (!r.synthetic && Number.isFinite(Number(r.pending_units))) {
+      // Server summary rows from billing_orders omit `items` until hydrated by billing_order()
+      orderPendingTotal = Number(r.pending_units);
+    }
+
+    if (orderPendingTotal <= 0) {
       return { valid: false, error: `La remisión ${r.order_folio} no tiene unidades pendientes por facturar.` };
     }
+
     currencies.add(String(r.currency || 'MXN').toUpperCase());
+    channels.add(String(r.channel || 'orders'));
+    treatments.add(String(r.tax_treatment || 'standard'));
+
+    if (r.fiscal_client_id) {
+      suggestedReceivers.add(String(r.fiscal_client_id));
+    } else {
+      hasUnassignedReceiver = true;
+    }
+  }
+
+  if (channels.size > 1) {
+    return { valid: false, error: 'No se pueden consolidar documentos de canales u orígenes distintos en un mismo CFDI.' };
   }
   if (currencies.size > 1) {
     return { valid: false, error: 'No se pueden consolidar remisiones de distintas monedas en un mismo CFDI.' };
   }
-  return { valid: true, currency: [...currencies][0] || 'MXN', error: null };
+  if (treatments.size > 1) {
+    return { valid: false, error: 'No se pueden consolidar remisiones con tratamientos fiscales incompatibles.' };
+  }
+
+  const explicitReceiver = options?.targetReceiverId ? String(options.targetReceiverId) : null;
+  if (!explicitReceiver && suggestedReceivers.size > 1) {
+    return {
+      valid: false,
+      requiresReceiverConfirmation: true,
+      error: 'Las remisiones seleccionadas tienen receptores fiscales distintos. No se sustituyen en silencio; elige un receptor final compatible o factúralas por separado.',
+    };
+  }
+  if (!explicitReceiver && hasUnassignedReceiver && suggestedReceivers.size > 0 && selected.length > 1) {
+    return {
+      valid: false,
+      requiresReceiverConfirmation: true,
+      error: 'Una o más remisiones seleccionadas no tienen receptor fiscal asignado. Confirma explícitamente el receptor final antes de consolidar.',
+    };
+  }
+
+  const resolvedReceiverId =
+    explicitReceiver || (suggestedReceivers.size === 1 && !hasUnassignedReceiver ? [...suggestedReceivers][0] : null);
+
+  return {
+    valid: true,
+    currency: [...currencies][0] || 'MXN',
+    channel: [...channels][0] || 'orders',
+    resolvedReceiverId,
+    requiresExplicitReceiverSelection: !resolvedReceiverId,
+    error: null,
+  };
 }
 
 /**
- * Converts 1 remisión (full or partial) or N remisiones (consolidated) into CFDI draft lines,
- * preserving exact source traceability and respecting cumulative documentary pool availability.
+ * DEMO / PREVIEW ONLY helper (keep outside real stamping until server billing_prepare RPC is connected).
+ * Converts 1 or N remisiones into draft lines AND an explicit billing_prepare p_sources payload:
+ * - Strictly preserves original quantities WITHOUT silent Math.floor / Math.min truncation.
+ * - Rejects fractions when integer required, rejects qty > pending_qty, rejects unknown/negative pending_qty.
+ * - NEVER invents fallback SAT product_key, unit_key, tax_object, iva_rate, or requires_pedimento!
+ * - In explicit partial mode (`explicitOnly: true`), omitted lines contribute 0.
  */
-export function buildDraftLinesFromRemisiones(selected = [], qtyOverridesByLineKey = {}, availablePoolsBySku = {}) {
+export function buildDraftLinesFromRemisiones(
+  selected = [],
+  qtyOverridesByLineKey = {},
+  availablePoolsBySku = {},
+  options = {}
+) {
   const built = [];
+  const sources = [];
+  const errors = [];
   const consumedByPool = new Map();
+  const explicitOnly = Boolean(options?.explicitOnly);
 
   for (const rem of selected || []) {
     for (const item of rem.items || []) {
-      const pendingQty = Math.max(0, Math.floor(Number(item.pending_qty || 0)));
+      const pendingCheck = computeBillingLinePending(item);
+      if (pendingCheck.unknown) {
+        errors.push(`${rem.order_folio} (${item.sku}): cantidad pendiente sin cotejar (desconocida).`);
+        continue;
+      }
+      if (pendingCheck.inconsistent) {
+        errors.push(`${rem.order_folio} (${item.sku}): saldo pendiente inconsistente (${pendingCheck.pendingQty}).`);
+        continue;
+      }
+      const pendingQty = pendingCheck.pendingQty;
       if (pendingQty <= 0) continue;
+
       const lineKey = `${rem.order_id}::${item.line_id}`;
-      const overrideRaw = qtyOverridesByLineKey[lineKey];
-      const requested =
-        overrideRaw !== undefined && overrideRaw !== null && overrideRaw !== ''
-          ? Math.min(pendingQty, Math.max(0, Math.floor(Number(overrideRaw))))
-          : pendingQty;
-      if (requested <= 0) continue;
+      const hasOverride = Object.hasOwn(qtyOverridesByLineKey || {}, lineKey);
+      if (explicitOnly && !hasOverride) continue;
+
+      const rawRequested = hasOverride ? qtyOverridesByLineKey[lineKey] : pendingQty;
+      if (rawRequested === '' || rawRequested === null || rawRequested === undefined) {
+        if (explicitOnly) continue;
+        errors.push(`${rem.order_folio} (${item.sku}): captura una cantidad válida.`);
+        continue;
+      }
+
+      const requested = Number(rawRequested);
+      if (!Number.isFinite(requested) || requested < 0) {
+        errors.push(`${rem.order_folio} (${item.sku}): la cantidad solicitada (${rawRequested}) no es válida.`);
+        continue;
+      }
+      if (requested === 0) continue;
+
+      // Preserve original precision: never truncate fractions silently; documentary pedimento items require integers
+      if (item.requires_pedimento && !Number.isSafeInteger(requested)) {
+        errors.push(
+          `${rem.order_folio} (${item.sku}): la cantidad (${rawRequested}) contiene fracción y no se trunca automáticamente.`
+        );
+        continue;
+      }
+      if (requested > pendingQty) {
+        errors.push(
+          `${rem.order_folio} (${item.sku}): la cantidad solicitada (${requested}) excede el saldo pendiente (${pendingQty}).`
+        );
+        continue;
+      }
 
       const skuKey = String(item.sku || '').toUpperCase();
       const rawPools = availablePoolsBySku[skuKey] || [];
@@ -864,70 +1230,105 @@ export function buildDraftLinesFromRemisiones(selected = [], qtyOverridesByLineK
 
       let allocationsById = {};
       let autoAssignedSingle = false;
-      let allocationMode = 'mixed';
+      let allocationMode = 'manual';
 
-      if (item.requires_pedimento) {
+      if (item.requires_pedimento === true) {
+        const allHaveDates = effectivePools.length > 0 && effectivePools.every((p) => Boolean(p.date));
         const single = resolveSinglePedimentoAutoAssign(effectivePools, requested);
-        if (single.autoAssigned) {
+        if (allHaveDates && single.autoAssigned) {
           const pid = String(single.allocations[0].pool_id);
           allocationsById = { [pid]: requested };
           consumedByPool.set(pid, (consumedByPool.get(pid) || 0) + requested);
           autoAssignedSingle = true;
           allocationMode = 'auto';
-        } else {
+        } else if (allHaveDates) {
           const fifo = autoDistributePedimentosFifo(effectivePools, requested);
           allocationsById = fifo.allocationsById;
           for (const [pid, qty] of Object.entries(allocationsById)) {
             consumedByPool.set(pid, (consumedByPool.get(pid) || 0) + Number(qty || 0));
           }
           allocationMode = 'mixed';
+        } else {
+          // Entrega 04: no confirmed documentary date -> prefer manual selection, never assume FIFO by ID
+          allocationsById = {};
+          allocationMode = 'manual';
         }
       }
 
+      // Preserve exact source fiscal metadata (null/'' if missing — never invent SAT keys or tax rates!)
+      const resolvedSourceId = rem.source_id || rem.order_id;
       built.push({
         id: `from-${rem.order_id}-${item.line_id}`,
-        sku: item.sku,
-        description: item.description,
-        product_key: item.product_key || '56101519',
-        unit_key: item.unit_key || 'H87',
-        unit_label: item.unit_label || 'PZA',
+        product_id: item.product_id || null,
+        sku: item.sku ?? '',
+        description: item.description ?? '',
+        product_key: item.product_key ?? '',
+        unit_key: item.unit_key ?? '',
+        unit_label: item.unit_label ?? '',
         quantity: requested,
         max_billable_qty: pendingQty,
-        unit_price: Number(item.unit_price || 0),
-        discount: 0,
-        tax_object: item.tax_object || '02',
-        iva_rate: item.iva_rate ?? 0.16,
-        ret_iva_rate: 0,
-        ret_isr_rate: 0,
-        requires_pedimento: Boolean(item.requires_pedimento),
+        unit_price: item.unit_price ?? 0,
+        discount: item.discount ?? 0,
+        tax_included: Boolean(item.tax_included),
+        tax_object: item.tax_object ?? '',
+        iva_rate: item.iva_rate !== undefined ? item.iva_rate : null,
+        ret_iva_rate: item.ret_iva_rate ?? 0,
+        ret_isr_rate: item.ret_isr_rate ?? 0,
+        procedencia: item.procedencia || (item.requires_pedimento === true ? 'imported' : item.requires_pedimento === false ? 'national' : null),
+        requires_pedimento: item.requires_pedimento === true,
+        pedimento_origin_missing: item.requires_pedimento === null || item.requires_pedimento === undefined,
         allocationsById,
         allocationMode,
         autoAssignedSingle,
         inheritedAllocations: null,
         sourceRemisionFolio: rem.order_folio,
+        sourceType: rem.source_type || (rem.channel === 'pos' ? 'pos' : 'order'),
+        source_id: resolvedSourceId,
+        line_id: String(item.line_id),
+        source_line_key: `${resolvedSourceId}::${item.line_id}`,
         sourceOrderId: rem.order_id,
         sourceLineId: item.line_id,
+        sourceVersion: rem.version ?? null,
+      });
+
+      sources.push({
+        source_type: rem.source_type || (rem.channel === 'pos' ? 'pos' : 'order'),
+        source_id: rem.source_id || rem.order_id,
+        order_id: rem.order_id,
+        line_id: String(item.line_id),
+        version: rem.version ?? null,
+        qty: requested,
       });
     }
   }
 
-  return built;
+  return {
+    valid: errors.length === 0 && built.length > 0,
+    errors: errors.length > 0 ? errors : built.length === 0 ? ['No se seleccionaron partidas con cantidad > 0.'] : [],
+    lines: built,
+    sources,
+  };
 }
 
 /**
  * Strictly synthetic Billing Center preview data (Remisiones, Mostrador POS, Consignación PRO, PPD pending REP).
  * ZERO real company RFCs, SKUs, names, or pedimentos.
+ * Marked synthetic: true so simulated order links are never rendered as live navigation routes.
  */
 export function createSyntheticBillingCenterData() {
   const remisiones = [
     {
+      synthetic: true,
+      channel: 'orders',
+      tax_treatment: 'standard',
+      version: 3,
       order_id: 'ord-demo-101',
       order_folio: 'ORD-DEMO-101',
       date: '2026-12-30',
       warehouse: 'Bodega Central A',
       commercial_client: 'DISTRIBUIDORA EJEMPLO DEL NORTE',
       fiscal_client_id: 'cli-demo-2',
-      fiscal_receptor_label: 'DISTRIBUIDORA EJEMPLO DEL NORTE (AAA010101AAA)',
+      fiscal_receptor_label: 'Sugerido: DISTRIBUIDORA EJEMPLO DEL NORTE (AAA010101AAA)',
       currency: 'MXN',
       operational_status: 'delivered',
       payment_status: 'paid',
@@ -944,24 +1345,33 @@ export function createSyntheticBillingCenterData() {
           product_key: '56101519',
           unit_key: 'H87',
           unit_label: 'PZA',
+          tax_object: '02',
+          iva_rate: 0.16,
           original_qty: 100,
+          fulfilled_qty: 100,
           delivered_qty: 100,
+          eligible_qty: 100,
           invoiced_qty: 0,
           reserved_qty: 0,
           pending_qty: 100,
           unit_price: 706.9,
           requires_pedimento: true,
+          reason: null,
         },
       ],
     },
     {
+      synthetic: true,
+      channel: 'orders',
+      tax_treatment: 'standard',
+      version: 5,
       order_id: 'ord-demo-102',
       order_folio: 'ORD-DEMO-102',
       date: '2026-12-30',
       warehouse: 'Bodega Central A',
       commercial_client: 'DISTRIBUIDORA EJEMPLO DEL NORTE',
       fiscal_client_id: 'cli-demo-2',
-      fiscal_receptor_label: 'DISTRIBUIDORA EJEMPLO DEL NORTE (AAA010101AAA)',
+      fiscal_receptor_label: 'Sugerido: DISTRIBUIDORA EJEMPLO DEL NORTE (AAA010101AAA)',
       currency: 'MXN',
       operational_status: 'delivered',
       payment_status: 'partial',
@@ -978,24 +1388,33 @@ export function createSyntheticBillingCenterData() {
           product_key: '56101519',
           unit_key: 'H87',
           unit_label: 'PZA',
+          tax_object: '02',
+          iva_rate: 0.16,
           original_qty: 500,
+          fulfilled_qty: 500,
           delivered_qty: 500,
+          eligible_qty: 500,
           invoiced_qty: 200,
           reserved_qty: 0,
           pending_qty: 300,
           unit_price: 706.9,
           requires_pedimento: true,
+          reason: null,
         },
       ],
     },
     {
+      synthetic: true,
+      channel: 'orders',
+      tax_treatment: 'standard',
+      version: 2,
       order_id: 'ord-demo-103',
       order_folio: 'ORD-DEMO-103',
       date: '2026-12-29',
       warehouse: 'Bodega Central B',
       commercial_client: 'DIRECCION · VENTA MAYORISTA UNICA OCASION',
-      fiscal_client_id: 'cli-demo-1',
-      fiscal_receptor_label: 'Receptor independiente (elegir RFC o Público en General)',
+      fiscal_client_id: null,
+      fiscal_receptor_label: 'Sin receptor asignado (elegir RFC final explícitamente)',
       currency: 'MXN',
       operational_status: 'delivered',
       payment_status: 'paid',
@@ -1012,24 +1431,33 @@ export function createSyntheticBillingCenterData() {
           product_key: '56101519',
           unit_key: 'H87',
           unit_label: 'PZA',
+          tax_object: '02',
+          iva_rate: 0.16,
           original_qty: 50,
+          fulfilled_qty: 50,
           delivered_qty: 50,
+          eligible_qty: 50,
           invoiced_qty: 0,
           reserved_qty: 0,
           pending_qty: 50,
           unit_price: 450.0,
           requires_pedimento: true,
+          reason: null,
         },
       ],
     },
     {
+      synthetic: true,
+      channel: 'orders',
+      tax_treatment: 'standard',
+      version: 4,
       order_id: 'ord-demo-104',
       order_folio: 'ORD-DEMO-104',
       date: '2026-12-28',
       warehouse: 'Bodega Central A',
       commercial_client: 'CLIENTE COMERCIAL DEMO C',
       fiscal_client_id: 'cli-demo-2',
-      fiscal_receptor_label: 'DISTRIBUIDORA EJEMPLO DEL NORTE (AAA010101AAA)',
+      fiscal_receptor_label: 'Sugerido: DISTRIBUIDORA EJEMPLO DEL NORTE (AAA010101AAA)',
       currency: 'MXN',
       operational_status: 'delivered',
       payment_status: 'paid',
@@ -1046,26 +1474,35 @@ export function createSyntheticBillingCenterData() {
           product_key: '78101800',
           unit_key: 'E48',
           unit_label: 'SRV',
+          tax_object: '02',
+          iva_rate: 0.16,
           original_qty: 1,
+          fulfilled_qty: 1,
           delivered_qty: 1,
+          eligible_qty: 1,
           invoiced_qty: 1,
           reserved_qty: 0,
           pending_qty: 0,
           unit_price: 1200.0,
           requires_pedimento: false,
+          reason: null,
         },
       ],
     },
     {
+      synthetic: true,
+      channel: 'orders',
+      tax_treatment: 'standard',
+      version: 1,
       order_id: 'ord-demo-105',
       order_folio: 'ORD-DEMO-105',
       date: '2026-12-30',
       warehouse: 'Bodega Central B',
       commercial_client: 'CLIENTE EN PREPARACION DEMO',
-      fiscal_client_id: 'cli-demo-1',
-      fiscal_receptor_label: 'PUBLICO EN GENERAL (XAXX010101000)',
+      fiscal_client_id: null,
+      fiscal_receptor_label: 'Sin receptor asignado',
       currency: 'MXN',
-      operational_status: 'preparing',
+      operational_status: 'fulfilled',
       payment_status: 'unpaid',
       billing_status: 'pending',
       total_amount: 10440.0,
@@ -1080,13 +1517,61 @@ export function createSyntheticBillingCenterData() {
           product_key: '56101519',
           unit_key: 'H87',
           unit_label: 'PZA',
+          tax_object: '02',
+          iva_rate: 0.16,
           original_qty: 20,
+          fulfilled_qty: 20,
           delivered_qty: 0,
+          eligible_qty: 20,
           invoiced_qty: 0,
           reserved_qty: 0,
           pending_qty: 20,
           unit_price: 450.0,
           requires_pedimento: true,
+          reason: null,
+        },
+      ],
+    },
+    {
+      synthetic: true,
+      channel: 'orders',
+      tax_treatment: 'standard',
+      version: 1,
+      order_id: 'ord-demo-106',
+      order_folio: 'ORD-HIST-099',
+      date: '2026-10-15',
+      warehouse: 'Bodega Central A',
+      commercial_client: 'PEDIDO HISTORICO ANTERIOR AL CORTE',
+      fiscal_client_id: null,
+      fiscal_receptor_label: 'Sin cotejar contra CFDI histórico',
+      currency: 'MXN',
+      operational_status: 'delivered',
+      payment_status: 'paid',
+      billing_status: 'unreconciled',
+      total_amount: 58000.0,
+      pending_total: null,
+      paid_amount: 58000.0,
+      related_cfdis: [],
+      items: [
+        {
+          line_id: 'ol-106-1',
+          sku: 'SKU-MULTI-01',
+          description: 'Artículo importado demo (múltiples pedimentos)',
+          product_key: '56101519',
+          unit_key: 'H87',
+          unit_label: 'PZA',
+          tax_object: '02',
+          iva_rate: 0.16,
+          original_qty: 70,
+          fulfilled_qty: 70,
+          delivered_qty: 70,
+          eligible_qty: null,
+          invoiced_qty: 0,
+          reserved_qty: 0,
+          pending_qty: null,
+          unit_price: 706.9,
+          requires_pedimento: true,
+          reason: 'historical_unverified',
         },
       ],
     },
@@ -1094,6 +1579,9 @@ export function createSyntheticBillingCenterData() {
 
   const posTickets = [
     {
+      synthetic: true,
+      channel: 'pos',
+      version: 1,
       id: 'pos-demo-1',
       folio: 'POS-2026-0041',
       date: '2026-12-30',
@@ -1112,6 +1600,11 @@ export function createSyntheticBillingCenterData() {
           product_key: '56101519',
           unit_key: 'H87',
           unit_label: 'PZA',
+          tax_object: '02',
+          iva_rate: 0.16,
+          eligible_qty: 5,
+          invoiced_qty: 0,
+          reserved_qty: 0,
           pending_qty: 5,
           unit_price: 450.0,
           requires_pedimento: true,
@@ -1119,6 +1612,9 @@ export function createSyntheticBillingCenterData() {
       ],
     },
     {
+      synthetic: true,
+      channel: 'pos',
+      version: 1,
       id: 'pos-demo-2',
       folio: 'POS-2026-0042',
       date: '2026-12-30',
@@ -1137,6 +1633,11 @@ export function createSyntheticBillingCenterData() {
           product_key: '56101519',
           unit_key: 'H87',
           unit_label: 'PZA',
+          tax_object: '02',
+          iva_rate: 0.16,
+          eligible_qty: 2,
+          invoiced_qty: 0,
+          reserved_qty: 0,
           pending_qty: 2,
           unit_price: 706.9,
           requires_pedimento: true,
@@ -1147,6 +1648,9 @@ export function createSyntheticBillingCenterData() {
 
   const proConsignment = [
     {
+      synthetic: true,
+      channel: 'pro',
+      version: 1,
       id: 'pro-demo-1',
       distributor_name: 'DISTRIBUIDOR PRO DEMO NORTE',
       warehouse: 'Bodega PRO Demo 1',
@@ -1168,6 +1672,11 @@ export function createSyntheticBillingCenterData() {
           product_key: '56101519',
           unit_key: 'H87',
           unit_label: 'PZA',
+          tax_object: '02',
+          iva_rate: 0.16,
+          eligible_qty: 40,
+          invoiced_qty: 0,
+          reserved_qty: 0,
           pending_qty: 40,
           unit_price: 706.9,
           requires_pedimento: true,
@@ -1200,4 +1709,843 @@ export function createSyntheticBillingCenterData() {
     proConsignment,
     ppdPendingRep,
   };
+}
+
+// ============================================================================
+// Entrega 03 — Catálogos Fiscales Persistentes (billing_catalog / save / hint)
+// ============================================================================
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const SAT_PRODUCT_KEY_RE = /^\d{8}$/;
+const SAT_UNIT_KEY_RE = /^[A-Z0-9]{2,3}$/;
+const ALLOWED_TAX_OBJECTS = new Set(['01', '02', '03', '04']);
+const ALLOWED_IVA_RATES = new Set(['0', '0.08', '0.16', 'exempt']);
+const ALLOWED_PROCEDENCIAS = new Set(['national', 'imported', 'mixed']);
+
+export function isBillingCatalogRpcMissingError(error) {
+  const msg = String(error?.message || error || '').toLowerCase();
+  return (
+    msg.includes('could not find the function') &&
+    (msg.includes('billing_catalog') ||
+      msg.includes('billing_catalog_save') ||
+      msg.includes('billing_profile_hint'))
+  );
+}
+
+/**
+ * Builds clean p_filters JSONB for public.billing_catalog, strictly omitting
+ * empty strings so PostgreSQL UUID casts never fail on "".
+ */
+export function buildBillingCatalogFilters(kind = 'products', filters = {}) {
+  const out = {};
+  const id = String(filters?.id || '').trim();
+  if (id && UUID_RE.test(id)) out.id = id;
+  const search = String(filters?.search || '').trim();
+  if (search) out.search = search;
+  if (kind === 'products' && filters?.pending === true) {
+    out.pending = true;
+  }
+  if (kind === 'clients') {
+    const profileId = String(filters?.profile_id || '').trim();
+    if (profileId && UUID_RE.test(profileId)) out.profile_id = profileId;
+  }
+  return out;
+}
+
+export function normalizeBillingIvaRate(raw) {
+  if (raw === null || raw === undefined || raw === '') return null;
+  const s = String(raw).trim().toLowerCase();
+  if (s === '0' || s === '0.0' || s === '0.00') return '0';
+  if (s === '0.08' || s === '8' || s === '8%') return '0.08';
+  if (s === '0.16' || s === '16' || s === '16%') return '0.16';
+  if (s === 'exempt' || s === 'exento') return 'exempt';
+  return s;
+}
+
+export function normalizeBillingProductRow(row = {}) {
+  const taxObject = row.tax_object ? String(row.tax_object).trim() : null;
+  const ivaRate = taxObject === '02' ? normalizeBillingIvaRate(row.iva_rate) : null;
+  const productKey = row.product_key ? String(row.product_key).trim() : null;
+  const unitKey = row.unit_key ? String(row.unit_key).trim().toUpperCase() : null;
+  const procedencia = row.procedencia ? String(row.procedencia).trim().toLowerCase() : null;
+  const ready =
+    typeof row.ready === 'boolean'
+      ? row.ready
+      : Boolean(productKey && unitKey && procedencia && taxObject && (taxObject !== '02' || ivaRate !== null));
+  return {
+    id: row.id || '',
+    sku: row.sku || '',
+    name: row.name || '',
+    product_key: productKey,
+    unit_key: unitKey,
+    tax_object: taxObject,
+    iva_rate: ivaRate,
+    procedencia,
+    ready,
+    revision: Number.isSafeInteger(Number(row.revision)) ? Number(row.revision) : 0,
+  };
+}
+
+export function normalizeBillingClientRow(row = {}) {
+  const rfc = String(row.rfc ?? row.tax_id ?? '').trim().toUpperCase();
+  const legalName = String(row.legal_name || '').trim();
+  const taxRegime = String(row.tax_regime ?? row.tax_system ?? '').trim();
+  const zipCode = String(row.zip_code ?? row.zip ?? '').trim();
+  const email = row.email ? String(row.email).trim() : '';
+  return {
+    id: row.id || '',
+    profile_id: row.profile_id || null,
+    rfc,
+    tax_id: rfc,
+    legal_name: legalName,
+    tax_regime: taxRegime,
+    tax_system: taxRegime,
+    zip_code: zipCode,
+    zip: zipCode,
+    default_use: row.default_use || (rfc === 'XAXX010101000' ? 'S01' : 'G01'),
+    email,
+    revision: Number.isSafeInteger(Number(row.revision)) ? Number(row.revision) : 0,
+  };
+}
+
+export function normalizeBillingSeriesRow(row = {}) {
+  const series = String(row.series || '').trim().toUpperCase();
+  const kind = String(row.kind ?? row.type ?? 'I').trim().toUpperCase();
+  const zipCode = String(row.zip_code ?? row.expedition_zip ?? '').trim();
+  const nextFolio = Number(row.next_folio ?? 1);
+  return {
+    id: row.id || '',
+    series,
+    kind,
+    type: kind,
+    next_folio: Number.isSafeInteger(nextFolio) && nextFolio >= 1 ? nextFolio : 1,
+    zip_code: zipCode,
+    expedition_zip: zipCode,
+    active: row.active !== false,
+    label: row.label || `Serie ${series} (${kind})`,
+    revision: Number.isSafeInteger(Number(row.revision)) ? Number(row.revision) : 0,
+  };
+}
+
+/**
+ * Validates and builds a single row for public.billing_catalog_save('products', [...]).
+ * - When `keyOnly: true` (CONTPAQi TXT bulk import), emits ONLY { id, sku, revision, product_key }.
+ * - When full form edit, explicitly emits `null` for cleared fields so PostgreSQL JSONB merge clears them,
+ *   and ALWAYS forces `iva_rate: null` when `tax_object !== '02'`.
+ */
+export function buildBillingProductSaveRow(input = {}, options = {}) {
+  const errors = [];
+  const id = String(input.id || '').trim();
+  const sku = String(input.sku || '');
+  const revision = Number(input.revision ?? 0);
+
+  if (!UUID_RE.test(id)) errors.push('ID de producto inválido (se requiere UUID).');
+  if (!sku.trim()) errors.push('El SKU del producto es obligatorio para confirmar equivalencia.');
+  if (!Number.isSafeInteger(revision) || revision < 0) errors.push('Revisión del catálogo inválida.');
+
+  const rawKey = input.product_key === null || input.product_key === undefined ? '' : String(input.product_key).trim();
+  const productKey = rawKey === '' ? null : rawKey;
+  if (productKey !== null && !SAT_PRODUCT_KEY_RE.test(productKey)) {
+    errors.push(`Clave SAT inválida (${productKey}): debe tener exactamente 8 dígitos.`);
+  }
+
+  if (options?.keyOnly) {
+    if (productKey === null) {
+      errors.push('La importación masiva requiere una Clave SAT de 8 dígitos por producto.');
+    }
+    return {
+      valid: errors.length === 0,
+      errors,
+      row: { id, sku, revision, product_key: productKey },
+    };
+  }
+
+  const rawUnit = input.unit_key === null || input.unit_key === undefined ? '' : String(input.unit_key).trim().toUpperCase();
+  const unitKey = rawUnit === '' ? null : rawUnit;
+  if (unitKey !== null && !SAT_UNIT_KEY_RE.test(unitKey)) {
+    errors.push(`Clave de unidad SAT inválida (${unitKey}): 2 o 3 caracteres alfanuméricos (ej. H87, E48, KGM).`);
+  }
+
+  const rawObj = input.tax_object === null || input.tax_object === undefined ? '' : String(input.tax_object).trim();
+  const taxObject = rawObj === '' ? null : rawObj;
+  if (taxObject !== null && !ALLOWED_TAX_OBJECTS.has(taxObject)) {
+    errors.push(`Objeto de impuesto SAT inválido (${taxObject}).`);
+  }
+
+  let ivaRate = normalizeBillingIvaRate(input.iva_rate);
+  if (taxObject !== '02') {
+    ivaRate = null;
+  } else if (ivaRate !== null && !ALLOWED_IVA_RATES.has(ivaRate)) {
+    errors.push(`Tasa de IVA inválida (${ivaRate}).`);
+  }
+
+  const rawProc = input.procedencia === null || input.procedencia === undefined ? '' : String(input.procedencia).trim().toLowerCase();
+  const procedencia = rawProc === '' ? null : rawProc;
+  if (procedencia !== null && !ALLOWED_PROCEDENCIAS.has(procedencia)) {
+    errors.push(`Procedencia inválida (${procedencia}).`);
+  }
+
+  return {
+    valid: errors.length === 0,
+    errors,
+    row: {
+      id,
+      sku,
+      revision,
+      product_key: productKey,
+      unit_key: unitKey,
+      tax_object: taxObject,
+      iva_rate: ivaRate,
+      procedencia,
+    },
+  };
+}
+
+export function hasAnyProductFiscalInput(draft = {}) {
+  return Boolean(
+    String(draft.product_key || '').trim() ||
+      String(draft.unit_key || '').trim() ||
+      String(draft.tax_object || '').trim() ||
+      String(draft.iva_rate || '').trim() ||
+      String(draft.procedencia || '').trim()
+  );
+}
+
+/**
+ * Validates and builds a single row for public.billing_catalog_save('clients', [...]).
+ */
+export function buildBillingClientSaveRow(input = {}) {
+  const check = validateCfdiClient({
+    id: input.id,
+    tax_id: input.rfc ?? input.tax_id,
+    legal_name: input.legal_name,
+    tax_system: input.tax_regime ?? input.tax_system,
+    zip: input.zip_code ?? input.zip,
+    default_use: input.default_use || 'G01',
+    email: input.email || '',
+  });
+  const errors = [...check.errors];
+  const id = input.id && UUID_RE.test(String(input.id)) ? String(input.id) : generateBillingRequestId();
+  const revision = Number(input.revision ?? 0);
+  if (!Number.isSafeInteger(revision) || revision < 0) errors.push('Revisión del cliente inválida.');
+
+  const rawProfileId = input.profile_id ? String(input.profile_id).trim() : '';
+  const profileId = rawProfileId ? rawProfileId : null;
+  if (profileId && !UUID_RE.test(profileId)) {
+    errors.push('Identificador de distribuidor (profile_id) inválido.');
+  }
+
+  return {
+    valid: errors.length === 0,
+    errors,
+    row: {
+      id,
+      profile_id: profileId,
+      rfc: check.cleaned.tax_id,
+      legal_name: check.cleaned.legal_name,
+      tax_regime: check.cleaned.tax_system,
+      zip_code: check.cleaned.zip,
+      email: check.cleaned.email ? check.cleaned.email : null,
+      revision,
+    },
+  };
+}
+
+/**
+ * Validates and builds a single row for public.billing_catalog_save('series', [...]).
+ * Enforces immutability of `series` and `kind` and non-decreasing `next_folio` on updates.
+ */
+export function buildBillingSeriesSaveRow(input = {}, previousRow = null) {
+  const check = validateCfdiSeries({
+    id: input.id,
+    series: input.series,
+    type: input.kind ?? input.type,
+    next_folio: Number.parseInt(String(input.next_folio ?? ''), 10),
+    expedition_zip: input.zip_code ?? input.expedition_zip,
+    label: input.label,
+    active: input.active !== false,
+  });
+  const errors = [...check.errors];
+  const id = input.id && UUID_RE.test(String(input.id)) ? String(input.id) : generateBillingRequestId();
+  const revision = Number(input.revision ?? 0);
+  if (!Number.isSafeInteger(revision) || revision < 0) errors.push('Revisión de serie inválida.');
+
+  if (previousRow && revision > 0) {
+    if (check.cleaned.series !== String(previousRow.series || '').toUpperCase()) {
+      errors.push('El código de serie es inmutable después de crearse.');
+    }
+    if (check.cleaned.type !== String(previousRow.kind ?? previousRow.type ?? '').toUpperCase()) {
+      errors.push('El tipo CFDI de la serie es inmutable después de crearse.');
+    }
+    if (check.cleaned.next_folio < Number(previousRow.next_folio || 1)) {
+      errors.push(`El folio siguiente no puede retroceder por debajo de ${previousRow.next_folio}.`);
+    }
+  }
+
+  return {
+    valid: errors.length === 0,
+    errors,
+    row: {
+      id,
+      series: check.cleaned.series,
+      kind: check.cleaned.type,
+      next_folio: check.cleaned.next_folio,
+      zip_code: check.cleaned.expedition_zip,
+      active: input.active !== false,
+      revision,
+    },
+  };
+}
+
+/**
+ * Splits a catalog save array into deterministic chunks of at most `maxSize` (default 500)
+ * without discarding trailing items.
+ */
+export function chunkCatalogBatch(rows = [], maxSize = BILLING_CATALOG_BATCH_MAX) {
+  const safeMax = Math.max(1, Math.min(BILLING_CATALOG_BATCH_MAX, Number(maxSize) || BILLING_CATALOG_BATCH_MAX));
+  const list = Array.isArray(rows) ? rows : [];
+  const chunks = [];
+  for (let i = 0; i < list.length; i += safeMax) {
+    chunks.push(list.slice(i, i + safeMax));
+  }
+  return chunks;
+}
+
+function splitDelimitedLine(line, delimiter) {
+  if (delimiter === '\t') return line.split('\t').map((c) => c.trim());
+  const out = [];
+  let cur = '';
+  let inQuotes = false;
+  for (let i = 0; i < line.length; i += 1) {
+    const ch = line[i];
+    if (ch === '"') {
+      if (inQuotes && line[i + 1] === '"') {
+        cur += '"';
+        i += 1;
+      } else {
+        inQuotes = !inQuotes;
+      }
+    } else if (ch === delimiter && !inQuotes) {
+      out.push(cur.trim());
+      cur = '';
+    } else {
+      cur += ch;
+    }
+  }
+  out.push(cur.trim());
+  return out;
+}
+
+/**
+ * Parses a CONTPAQi product catalog export (TXT/TSV/CSV) and extracts ONLY:
+ * - source_code (normalized uppercase)
+ * - source_name
+ * - product_key (strictly 8-digit SAT ClaveProdServ)
+ * NEVER imports unit_key, price, or IVA (CONTPAQi exports omit unit and emit 0% tax).
+ */
+export function parseContpaqProductsTxt(rawText = '') {
+  const text = String(rawText || '').replace(/^\uFEFF/, '');
+  const rawLines = text
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+  if (rawLines.length === 0) {
+    return { rows: [], skipped: [], errors: ['El archivo está vacío.'] };
+  }
+
+  const first = rawLines[0];
+  const delimiter = first.includes('\t') ? '\t' : first.includes(';') ? ';' : ',';
+  const headerCells = splitDelimitedLine(first, delimiter).map((h) => h.toLowerCase());
+
+  const findCol = (patterns) =>
+    headerCells.findIndex((h) => patterns.some((p) => h.includes(p)));
+
+  let codeIdx = findCol(['código', 'codigo', 'sku', 'clave producto', 'ccodigoproducto']);
+  let nameIdx = findCol(['nombre', 'descripción', 'descripcion', 'cnombreproducto']);
+  let satIdx = findCol(['clave sat', 'clavesat', 'cclavesat', 'prodserv', 'product_key']);
+  let startRow = 1;
+
+  if (codeIdx === -1 || satIdx === -1) {
+    // Fallback for headerless 2- or 3-column files: [code, (name), sat_key]
+    const firstCols = splitDelimitedLine(first, delimiter);
+    const satPos = firstCols.findIndex((c) => SAT_PRODUCT_KEY_RE.test(c));
+    if (satPos >= 1) {
+      codeIdx = 0;
+      nameIdx = satPos >= 2 ? 1 : -1;
+      satIdx = satPos;
+      startRow = 0;
+    } else {
+      return {
+        rows: [],
+        skipped: [],
+        errors: ['No se encontraron columnas de Código/SKU y Clave SAT de 8 dígitos en el archivo.'],
+      };
+    }
+  }
+
+  const rows = [];
+  const skipped = [];
+  const seenCodes = new Map();
+
+  for (let i = startRow; i < rawLines.length; i += 1) {
+    const cols = splitDelimitedLine(rawLines[i], delimiter);
+    const code = String(cols[codeIdx] || '').trim().toUpperCase();
+    const name = nameIdx >= 0 ? String(cols[nameIdx] || '').trim() : '';
+    const satKey = String(cols[satIdx] || '').trim();
+
+    if (!code) continue;
+    if (!SAT_PRODUCT_KEY_RE.test(satKey)) {
+      skipped.push({ line: i + 1, source_code: code, reason: `Clave SAT inválida o ausente (${satKey || 'vacía'})` });
+      continue;
+    }
+    const prev = seenCodes.get(code);
+    if (prev && prev !== satKey) {
+      skipped.push({ line: i + 1, source_code: code, reason: `Código repetido con distinta Clave SAT (${prev} vs ${satKey})` });
+      continue;
+    }
+    if (!prev) {
+      seenCodes.set(code, satKey);
+      rows.push({ line: i + 1, source_code: code, source_name: name, product_key: satKey });
+    }
+  }
+
+  return { rows, skipped, errors: [] };
+}
+
+/**
+ * Parses user-supplied equivalence rules text (one per line: `HIST_CODE=SKU1, SKU2`).
+ * Keeps all historical mappings 100% configurable from the UI with zero hardcoded SKUs.
+ */
+export function parseEquivalenceRulesText(rawText = '') {
+  const map = {};
+  const lines = String(rawText || '')
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter((l) => l && !l.startsWith('#'));
+
+  for (const line of lines) {
+    const eqPos = line.indexOf('=');
+    const sepPos = eqPos >= 0 ? eqPos : line.indexOf(':');
+    if (sepPos <= 0) continue;
+    const sourceCode = line.slice(0, sepPos).trim().toUpperCase();
+    const targets = line
+      .slice(sepPos + 1)
+      .split(/[,;\s]+/)
+      .map((s) => s.trim().toUpperCase())
+      .filter(Boolean);
+    if (sourceCode && targets.length > 0) {
+      map[sourceCode] = Array.from(new Set([...(map[sourceCode] || []), ...targets]));
+    }
+  }
+  return map;
+}
+
+/**
+ * Matches parsed CONTPAQi rows against the live portal product catalog using exact SKU matches
+ * and explicit user-supplied equivalence rules. Flags conflicts (multiple keys targeting one SKU)
+ * and unmatched codes, and emits ONLY `{ id, sku, revision, product_key }` proposals.
+ */
+export function matchContpaqImportToProducts(parsedRows = [], portalProducts = [], equivalenceMap = {}) {
+  const byUpperSku = new Map();
+  for (const prod of portalProducts || []) {
+    if (prod?.sku) byUpperSku.set(String(prod.sku).trim().toUpperCase(), prod);
+  }
+
+  const proposalsById = new Map();
+  const conflicts = [];
+  const unmatched = [];
+
+  for (const src of parsedRows || []) {
+    const srcCode = String(src.source_code || '').trim().toUpperCase();
+    const mappedSkus = Array.isArray(equivalenceMap?.[srcCode]) && equivalenceMap[srcCode].length > 0
+      ? equivalenceMap[srcCode]
+      : null;
+
+    const targetSkus = mappedSkus ? mappedSkus : [srcCode];
+    const matchType = mappedSkus ? 'equivalence' : 'exact';
+    let matchedAny = false;
+
+    for (const targetSku of targetSkus) {
+      const portalProd = byUpperSku.get(String(targetSku).trim().toUpperCase());
+      if (!portalProd) {
+        if (mappedSkus) {
+          unmatched.push({
+            source_code: srcCode,
+            source_name: src.source_name || '',
+            product_key: src.product_key,
+            reason: `SKU destino ${targetSku} no encontrado en el catálogo cargado.`,
+          });
+        }
+        continue;
+      }
+      matchedAny = true;
+      const existing = proposalsById.get(portalProd.id);
+      if (existing && existing.proposed_product_key !== src.product_key) {
+        conflicts.push({
+          id: portalProd.id,
+          sku: portalProd.sku,
+          keys: [existing.proposed_product_key, src.product_key],
+          sources: [existing.source_code, srcCode],
+        });
+        existing.hasConflict = true;
+        continue;
+      }
+      if (!existing) {
+        proposalsById.set(portalProd.id, {
+          id: portalProd.id,
+          sku: portalProd.sku,
+          name: portalProd.name || '',
+          revision: Number(portalProd.revision ?? 0),
+          current_product_key: portalProd.product_key || null,
+          proposed_product_key: src.product_key,
+          source_code: srcCode,
+          source_name: src.source_name || '',
+          match_type: matchType,
+          unchanged: portalProd.product_key === src.product_key,
+          hasConflict: false,
+        });
+      }
+    }
+
+    if (!matchedAny && !mappedSkus) {
+      unmatched.push({
+        source_code: srcCode,
+        source_name: src.source_name || '',
+        product_key: src.product_key,
+        reason: 'Sin coincidencia exacta por SKU; agrega una regla de equivalencia si corresponde.',
+      });
+    }
+  }
+
+  return {
+    proposals: Array.from(proposalsById.values()).sort((a, b) => a.sku.localeCompare(b.sku)),
+    conflicts,
+    unmatched,
+  };
+}
+
+// ============================================================================
+// Entrega 04 — Reservas Documentales Integradas (billing_customs_options / prepare)
+// ============================================================================
+
+const POOL_ID_RE = /^[1-9][0-9]{0,18}$/;
+
+export function isBillingCustomsRpcMissingError(error) {
+  const msg = String(error?.message || error || '').toLowerCase();
+  return msg.includes('could not find the function') && msg.includes('billing_customs_options');
+}
+
+/**
+ * Normalizes a pool row returned by public.billing_customs_options into the
+ * UI picker shape while preserving pool `id` as textual bigint (never pedimento number)
+ * and keeping `date: null` when no confirmed documentary date exists.
+ */
+export function normalizeServerCustomsPool(row = {}) {
+  const id = String(row.id ?? '').trim();
+  return {
+    id,
+    number: String(row.number || '').trim(),
+    date: row.date || null,
+    unit: row.unit || 'PZA',
+    code: row.code || '',
+    shared: Boolean(row.shared),
+    sharedFamily: Boolean(row.shared),
+    familyCode: row.code || '',
+    available: Math.max(0, Math.floor(Number(row.available || 0))),
+    serverBacked: true,
+  };
+}
+
+function compareBigIntIds(a, b) {
+  try {
+    const ba = BigInt(a);
+    const bb = BigInt(b);
+    return ba < bb ? -1 : ba > bb ? 1 : 0;
+  } catch {
+    return String(a).localeCompare(String(b));
+  }
+}
+
+/**
+ * Builds and validates the `customs` attribute for a single item in billing_prepare p_sources.
+ * - National products omit `customs` completely.
+ * - Mixed procedencia is blocked until per-entry resolution.
+ * - Imported products require unit_key === 'H87', positive integer quantities, valid textual pool IDs,
+ *   unique pool ID per line, and exact sum === expectedQty, sorted deterministically by pool ID.
+ */
+export function buildBillingCustomsPayloadForLine(
+  allocationsById = {},
+  expectedQty = 0,
+  options = {}
+) {
+  const procedencia = String(options.procedencia || (options.requires_pedimento ? 'imported' : 'national'))
+    .trim()
+    .toLowerCase();
+  const unitKey = options.unit_key ? String(options.unit_key).trim().toUpperCase() : '';
+
+  if (procedencia === 'national') {
+    const hasAny = Object.values(allocationsById || {}).some((v) => Number(v) > 0);
+    if (hasAny) {
+      return {
+        valid: false,
+        omitCustoms: true,
+        customs: undefined,
+        errors: ['Producto nacional no debe enviar desglose de pedimentos.'],
+      };
+    }
+    return { valid: true, omitCustoms: true, customs: undefined, errors: [] };
+  }
+
+  if (procedencia !== 'imported') {
+    return {
+      valid: false,
+      omitCustoms: false,
+      customs: undefined,
+      errors: ['Cotejar procedencia mixta por entrada antes de preparar CFDI.'],
+    };
+  }
+
+  if (unitKey && unitKey !== 'H87') {
+    return {
+      valid: false,
+      omitCustoms: false,
+      customs: undefined,
+      errors: [`Falta equivalencia de unidad documental (solo H87 con PZA en esta entrega; actual: ${unitKey}).`],
+    };
+  }
+
+  const targetQty = Number(expectedQty);
+  if (!Number.isSafeInteger(targetQty) || targetQty <= 0) {
+    return {
+      valid: false,
+      omitCustoms: false,
+      customs: undefined,
+      errors: ['La cantidad importada debe ser un entero positivo para asignar pedimentos.'],
+    };
+  }
+
+  const knownPoolsById = new Map();
+  if (Array.isArray(options.pools)) {
+    for (const p of options.pools) {
+      knownPoolsById.set(String(p.id), p);
+    }
+  }
+
+  const errors = [];
+  const entries = [];
+  let sum = 0;
+
+  for (const [rawId, rawQty] of Object.entries(allocationsById || {})) {
+    if (rawQty === '' || rawQty === null || rawQty === undefined) continue;
+    const qty = Number(rawQty);
+    if (qty === 0) continue;
+    const id = String(rawId).trim();
+    if (!POOL_ID_RE.test(id)) {
+      errors.push(`ID de saldo documental inválido (${id}): usa el ID del saldo, nunca el número de pedimento.`);
+      continue;
+    }
+    if (!Number.isSafeInteger(qty) || qty <= 0 || qty > 999999999) {
+      errors.push(`Cantidad inválida (${rawQty}) para saldo #${id}: debe ser entero positivo.`);
+      continue;
+    }
+    if (knownPoolsById.size > 0) {
+      const pool = knownPoolsById.get(id);
+      if (!pool) {
+        errors.push(`El saldo #${id} no está habilitado en el corte documental vigente.`);
+        continue;
+      }
+      if (qty > Number(pool.available || 0)) {
+        errors.push(`El saldo #${id} excede disponibilidad (${qty} > ${pool.available}).`);
+        continue;
+      }
+    }
+    entries.push({ id, qty });
+    sum += qty;
+  }
+
+  if (entries.length === 0) {
+    errors.push('Falta desglose de pedimentos para partida importada.');
+  } else if (sum !== targetQty) {
+    errors.push(`Desglose de pedimentos no cuadra (${sum} asignadas vs ${targetQty} solicitadas).`);
+  }
+
+  entries.sort((a, b) => compareBigIntIds(a.id, b.id));
+
+  return {
+    valid: errors.length === 0,
+    omitCustoms: false,
+    customs: errors.length === 0 ? entries : undefined,
+    errors,
+  };
+}
+
+/**
+ * Attaches validated `customs` arrays to each source entry for public.billing_prepare,
+ * verifying cumulative usage across all lines (including shared family pools across SKUs).
+ */
+export function attachCustomsToBillingPrepareSources(sources = [], lines = [], poolsById = {}) {
+  const errors = [];
+  const enriched = [];
+  const usedByPoolId = new Map();
+
+  for (let i = 0; i < (sources || []).length; i += 1) {
+    const src = sources[i];
+    const line = (lines || []).find(
+      (l) =>
+        (l.source_id && l.source_id === src.source_id && String(l.line_id) === String(src.line_id)) ||
+        (l.source_line_key && l.source_line_key === `${src.source_id}::${src.line_id}`)
+    ) || lines[i];
+
+    const procedencia = line?.procedencia || (line?.requires_pedimento ? 'imported' : 'national');
+    const unitKey = line?.unit_key || 'H87';
+    const check = buildBillingCustomsPayloadForLine(line?.allocationsById || {}, src.qty, {
+      procedencia,
+      unit_key: unitKey,
+    });
+    if (!check.valid) {
+      errors.push(`${line?.sku || src.line_id}: ${check.errors[0]}`);
+      continue;
+    }
+
+    if (check.omitCustoms) {
+      const { customs: _drop, ...cleanSrc } = src;
+      enriched.push(cleanSrc);
+    } else {
+      for (const part of check.customs) {
+        const nextTotal = (usedByPoolId.get(part.id) || 0) + part.qty;
+        usedByPoolId.set(part.id, nextTotal);
+        const known = poolsById?.[part.id];
+        if (known && nextTotal > Number(known.available || 0)) {
+          errors.push(
+            `Saldo documental #${part.id} (${formatSatPedimento(known.number)}) excedido entre partidas (${nextTotal} > ${known.available}).`
+          );
+        }
+      }
+      enriched.push({ ...src, customs: check.customs });
+    }
+  }
+
+  return {
+    valid: errors.length === 0,
+    sources: enriched,
+    errors,
+  };
+}
+
+// ============================================================================
+// Entrega 05 — Emisión Facturapi TEST y Descarga XML/PDF (solo laboratorio)
+// ============================================================================
+
+const PENDING_TEST_ISSUE_KEY = 'erp_cfdi_test_issue_pending_v1';
+
+/**
+ * Validates whether a reserved request meets the strict Entrega 05 laboratory scope:
+ * - individual channel, MXN, specific fiscal receptor (no XAXX/XEXX), active I series
+ * - PUE/PPD with PPD <=> payment_form === '99', 2-digit form, valid 3-char SAT use
+ * - All lines: tax_object === '02', IVA 0 or 0.16, zero discounts, zero retentions
+ */
+export function validateTestIssueEligibility({
+  requestId,
+  channel = 'individual',
+  client = null,
+  series = null,
+  currency = 'MXN',
+  payment_method = 'PUE',
+  payment_form = '03',
+  use = 'G01',
+  lines = [],
+} = {}) {
+  const errors = [];
+  if (!UUID_RE.test(String(requestId || ''))) {
+    errors.push('Se requiere una reserva TEST registrada (request_id UUID) antes de emitir.');
+  }
+  if (channel !== 'individual') {
+    errors.push('La emisión TEST de esta entrega admite únicamente facturas individuales (no global ni autofactura).');
+  }
+  if (String(currency || '').toUpperCase() !== 'MXN') {
+    errors.push('La emisión TEST de esta entrega admite únicamente moneda MXN.');
+  }
+  const rfc = String(client?.rfc ?? client?.tax_id ?? '').trim().toUpperCase();
+  if (!rfc || rfc === 'XAXX010101000' || rfc === 'XEXX010101000') {
+    errors.push('La emisión TEST individual requiere un receptor fiscal específico (no Público en General ni extranjero genérico).');
+  }
+  const seriesKind = String(series?.kind ?? series?.type ?? '').toUpperCase();
+  if (!series || series.active === false || seriesKind !== 'I') {
+    errors.push('Se requiere una serie de ingreso (Tipo I) activa.');
+  }
+  if (!['PUE', 'PPD'].includes(payment_method)) {
+    errors.push('Método de pago inválido (usa PUE o PPD).');
+  }
+  if (!/^\d{2}$/.test(String(payment_form || ''))) {
+    errors.push('Forma de pago SAT inválida (2 dígitos).');
+  }
+  if ((payment_method === 'PPD') !== (payment_form === '99')) {
+    errors.push('PPD requiere forma de pago 99 (Por definir), y PUE requiere forma distinta de 99.');
+  }
+  if (!/^[A-Z]\d{2}$/.test(String(use || '').trim().toUpperCase())) {
+    errors.push('Uso CFDI SAT inválido.');
+  }
+  for (const line of lines || []) {
+    if (String(line.tax_object || '') !== '02') {
+      errors.push(`${line.sku || 'Concepto'}: la emisión TEST admite únicamente Objeto de Impuesto 02.`);
+    }
+    const normIva = normalizeBillingIvaRate(line.iva_rate);
+    if (normIva !== '0' && normIva !== '0.16') {
+      errors.push(`${line.sku || 'Concepto'}: la emisión TEST admite únicamente IVA 0% o 16%.`);
+    }
+    if (Number(line.discount || 0) > 0) {
+      errors.push(`${line.sku || 'Concepto'}: descuentos no habilitados en esta entrega TEST.`);
+    }
+    if (Number(line.ret_iva_rate || 0) > 0 || Number(line.ret_isr_rate || 0) > 0) {
+      errors.push(`${line.sku || 'Concepto'}: retenciones adicionales no habilitadas en esta entrega TEST.`);
+    }
+  }
+  return { valid: errors.length === 0, errors };
+}
+
+/**
+ * Builds the exact JSON payload for POST /api/contabilidad/facturapi/test/emision (action: 'issue').
+ * Never sends folio, amounts, pedimentos, or receptor from the browser.
+ */
+export function buildTestIssueBody({ requestId, payment_method, payment_form, use }) {
+  return {
+    action: 'issue',
+    request_id: String(requestId || '').trim(),
+    confirm_test: true,
+    payment_method: String(payment_method || '').trim().toUpperCase(),
+    payment_form: String(payment_form || '').trim(),
+    use: String(use || '').trim().toUpperCase(),
+  };
+}
+
+export function savePendingTestIssue(attempt, scope = '') {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return false;
+    window.localStorage.setItem(PENDING_TEST_ISSUE_KEY + scope, JSON.stringify(attempt));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function loadPendingTestIssue(scope = '') {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return null;
+    const raw = window.localStorage.getItem(PENDING_TEST_ISSUE_KEY + scope);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (!parsed || !UUID_RE.test(String(parsed.body?.request_id || ''))) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+export function clearPendingTestIssue(scope = '') {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return;
+    window.localStorage.removeItem(PENDING_TEST_ISSUE_KEY + scope);
+  } catch {
+    // ignore storage errors
+  }
 }

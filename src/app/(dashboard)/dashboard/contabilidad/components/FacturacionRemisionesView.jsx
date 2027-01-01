@@ -3,6 +3,7 @@ import React, { useState, useMemo } from 'react';
 import Link from 'next/link';
 import {
   AlertTriangle,
+  Calendar,
   ChevronDown,
   ChevronLeft,
   ChevronRight,
@@ -12,6 +13,8 @@ import {
   FilePlus2,
   Filter,
   Layers,
+  Loader2,
+  Lock,
   Search,
   UserCheck,
 } from 'lucide-react';
@@ -20,29 +23,50 @@ import {
   BILLING_OPERATIONAL_STATUS_META,
   BILLING_PAYMENT_STATUS_META,
   BILLING_INVOICE_STATUS_META,
+  computeBillingLinePending,
+  formatBillingPendingQty,
   summarizeRemisionesQueue,
   validateRemisionesConsolidation,
 } from '@/lib/accounting-cfdi.mjs';
 
 const fmtMoney = (val, currency = 'MXN') => {
-  const n = Number(val ?? 0);
+  if (val === null || val === undefined) return 'Sin cotejar';
+  const n = Number(val);
   if (!Number.isFinite(n)) return '—';
   return `${n.toLocaleString('es-MX', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} ${currency}`;
 };
 
 const fmtInt = (val) => {
-  const n = Number(val ?? 0);
+  if (val === null || val === undefined) return '—';
+  const n = Number(val);
   if (!Number.isFinite(n)) return '—';
-  return n.toLocaleString('es-MX', { maximumFractionDigits: 0 });
+  return n.toLocaleString('es-MX', { maximumFractionDigits: 6 });
 };
 
 /**
  * Remisiones inbox inside Contabilidad → Facturación CFDI.
- * Automatically fed from portal Orders (1 row per order) without duplicating capture or loading sheets.
- * Supports 1->1 full, 1->N partial, N->1 consolidated, and independent Commercial Client vs Fiscal Receptor.
+ * Aligned with docs/CONTABILIDAD_2027_REMISIONES_TEST.md:
+ * - Separates unreconciled/historical rows from confirmed pending totals.
+ * - Separates fulfilled_qty (surtido) from delivered_qty (entrega) and eligible_qty.
+ * - Never truncates quantities silently or silently substitutes incompatible fiscal receptors.
+ * - Never renders live links to synthetic demo order IDs.
  */
 export default function FacturacionRemisionesView({
   remisiones = [],
+  clients = [],
+  serverMode = false,
+  serverSummary = null,
+  serverLoading = false,
+  serverNotice = null,
+  serverPageNumber = 1,
+  serverCanPrev = false,
+  serverCanNext = false,
+  onServerPrevPage,
+  onServerNextPage,
+  onServerFilterChange,
+  onExpandRow,
+  canApprove = false,
+  onSetBoundary,
   onConvertToInvoice,
   onOpenHistoryFilter,
 }) {
@@ -50,13 +74,34 @@ export default function FacturacionRemisionesView({
   const [warehouseFilter, setWarehouseFilter] = useState('ALL');
   const [opFilter, setOpFilter] = useState('ALL');
   const [payFilter, setPayFilter] = useState('ALL');
-  const [billFilter, setBillFilter] = useState('ALL'); // 'ALL' | 'OPEN' | 'pending' | 'partial' | 'invoiced'
+  const [billFilter, setBillFilter] = useState('ALL');
   const [page, setPage] = useState(1);
 
   const [expandedId, setExpandedId] = useState(null);
   const [selectedIds, setSelectedIds] = useState(() => new Set());
-  const [partialOverrides, setPartialOverrides] = useState({}); // { "orderId::lineId": qty }
+  const [consolidationReceiverId, setConsolidationReceiverId] = useState('');
+  const [partialOverrides, setPartialOverrides] = useState({}); // { "orderId::lineId": rawString }
   const [consolidationError, setConsolidationError] = useState(null);
+  const [convertingBusy, setConvertingBusy] = useState(false);
+  const [boundaryDay, setBoundaryDay] = useState('');
+  const [boundaryBusy, setBoundaryBusy] = useState(false);
+  const [boundaryFeedback, setBoundaryFeedback] = useState(null);
+
+  const handleSaveBoundary = async () => {
+    if (!onSetBoundary || !canApprove || !boundaryDay || boundaryBusy) return;
+    setBoundaryBusy(true);
+    setBoundaryFeedback(null);
+    try {
+      const res = await onSetBoundary(boundaryDay);
+      if (res?.ok) {
+        setBoundaryFeedback({ type: 'success', text: `Frontera histórica fijada en ${res.day} (inmutable).` });
+      } else {
+        setBoundaryFeedback({ type: 'error', text: res?.error || 'No se pudo fijar la fecha de corte.' });
+      }
+    } finally {
+      setBoundaryBusy(false);
+    }
+  };
 
   const warehouses = useMemo(
     () => Array.from(new Set((remisiones || []).map((r) => r.warehouse).filter(Boolean))).sort(),
@@ -99,94 +144,224 @@ export default function FacturacionRemisionesView({
     });
   };
 
-  const handleConsolidate = (asPublicGeneral = false) => {
+  const handleConsolidate = async (asPublicGeneral = false) => {
+    if (convertingBusy) return;
     setConsolidationError(null);
-    const check = validateRemisionesConsolidation(selectedRemisiones);
+    const publicClient = clients.find((c) => c.tax_id === 'XAXX010101000');
+    const targetReceiverId = asPublicGeneral
+      ? publicClient?.id || 'PUBLIC_GENERAL'
+      : consolidationReceiverId || null;
+
+    const check = validateRemisionesConsolidation(selectedRemisiones, { targetReceiverId });
     if (!check.valid) {
       setConsolidationError(check.error);
       return;
     }
     if (onConvertToInvoice) {
-      onConvertToInvoice({
+      const maybePromise = onConvertToInvoice({
         remisiones: selectedRemisiones,
         qtyOverrides: {},
+        explicitOnly: false,
+        resolvedReceiverId: check.resolvedReceiverId,
         asPublicGeneral,
         mode: selectedRemisiones.length > 1 ? 'consolidated' : 'full',
       });
+      if (maybePromise && typeof maybePromise.then === 'function') {
+        setConvertingBusy(true);
+        try {
+          const res = await maybePromise;
+          if (res && !res.ok && res.error) setConsolidationError(res.error);
+        } finally {
+          setConvertingBusy(false);
+        }
+      } else if (maybePromise && !maybePromise.ok && maybePromise.error) {
+        setConsolidationError(maybePromise.error);
+      }
     }
   };
 
-  const handleSingleInvoice = (rem, mode = 'full', asPublicGeneral = false) => {
+  const handleSingleInvoice = async (rem, mode = 'full', asPublicGeneral = false) => {
+    if (convertingBusy) return;
     setConsolidationError(null);
-    const check = validateRemisionesConsolidation([rem]);
+    const publicClient = clients.find((c) => c.tax_id === 'XAXX010101000');
+    const targetReceiverId = asPublicGeneral ? publicClient?.id || 'PUBLIC_GENERAL' : null;
+    const check = validateRemisionesConsolidation([rem], { targetReceiverId });
     if (!check.valid) {
       setConsolidationError(check.error);
       return;
     }
+
     const overrides = {};
     if (mode === 'partial') {
-      let anyQty = 0;
       for (const item of rem.items || []) {
         const key = `${rem.order_id}::${item.line_id}`;
         const raw = partialOverrides[key];
-        const qty =
-          raw !== undefined && raw !== ''
-            ? Math.min(Number(item.pending_qty || 0), Math.max(0, Math.floor(Number(raw))))
-            : Number(item.pending_qty || 0);
-        overrides[key] = qty;
-        anyQty += qty;
-      }
-      if (anyQty <= 0) {
-        setConsolidationError('Captura al menos 1 unidad en "Facturar ahora" para emitir una factura parcial.');
-        return;
+        // Pass raw operator value strictly without silent Math.floor / Math.min clamping!
+        overrides[key] = raw !== undefined ? raw : item.pending_qty;
       }
     }
+
     if (onConvertToInvoice) {
-      onConvertToInvoice({
+      const maybePromise = onConvertToInvoice({
         remisiones: [rem],
         qtyOverrides: mode === 'partial' ? overrides : {},
+        explicitOnly: mode === 'partial',
+        resolvedReceiverId: check.resolvedReceiverId,
         asPublicGeneral,
         mode,
       });
+      if (maybePromise && typeof maybePromise.then === 'function') {
+        setConvertingBusy(true);
+        try {
+          const res = await maybePromise;
+          if (res && !res.ok && res.error) setConsolidationError(res.error);
+        } finally {
+          setConvertingBusy(false);
+        }
+      } else if (maybePromise && !maybePromise.ok && maybePromise.error) {
+        setConsolidationError(maybePromise.error);
+      }
     }
   };
 
+  const effectiveSummary = serverMode && serverSummary
+    ? {
+        totalCount: Number(serverSummary.total_count ?? 0),
+        pendingAmount: Number(serverSummary.pending_total ?? 0),
+        pendingUnits: Number(serverSummary.pending_units ?? 0),
+        unreconciledCount: Number(serverSummary.historical_count ?? 0),
+        reviewCount: Number(serverSummary.review_count ?? 0),
+        pendingCount: summary.pendingCount,
+        partialCount: summary.partialCount,
+        invoicedCount: summary.invoicedCount,
+      }
+    : { ...summary, reviewCount: 0 };
+
   return (
     <div className="space-y-4">
-      {/* KPI Header Bar (full filtered dataset) */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
+      {serverNotice && (
+        <div className="p-3 rounded-xl bg-amber-50 border border-amber-200 text-amber-950 text-xs font-semibold">
+          {serverNotice}
+        </div>
+      )}
+
+      {/* Dirección-only Immutable Boundary Setter (billing_set_boundary) */}
+      {serverMode && canApprove && onSetBoundary && effectiveSummary.unreconciledCount > 0 && (
+        <div className="p-3.5 rounded-2xl bg-purple-50 border border-purple-200 text-xs text-purple-950 flex flex-wrap items-center justify-between gap-3">
+          <div className="space-y-0.5">
+            <p className="font-extrabold flex items-center gap-1.5">
+              <Calendar className="w-4 h-4 text-purple-700" />
+              <span>Frontera histórica de facturación (Solo Dirección · Inmutable una vez fijada)</span>
+            </p>
+            <p className="text-[11px] text-purple-900">
+              Pedidos anteriores a esta fecha inclusiva (horario Monterrey) permanecen como <code>historical</code> sin saldo facturable. Concilia primero tus facturas externas.
+            </p>
+          </div>
+          <div className="flex items-center gap-2">
+            <input
+              type="date"
+              aria-label="Fecha inicial de facturación"
+              value={boundaryDay}
+              onChange={(e) => setBoundaryDay(e.target.value)}
+              className="px-2.5 py-1.5 rounded-xl border border-purple-300 bg-white font-mono text-xs"
+            />
+            <button
+              type="button"
+              disabled={!boundaryDay || boundaryBusy}
+              onClick={handleSaveBoundary}
+              className="px-3 py-1.5 rounded-xl bg-purple-900 hover:bg-purple-800 text-white font-extrabold text-xs border-none cursor-pointer disabled:opacity-45"
+            >
+              {boundaryBusy ? 'Guardando...' : 'Fijar corte'}
+            </button>
+          </div>
+          {boundaryFeedback && (
+            <p className={`w-full text-[11px] font-bold ${boundaryFeedback.type === 'success' ? 'text-emerald-800' : 'text-rose-800'}`}>
+              {boundaryFeedback.text}
+            </p>
+          )}
+        </div>
+      )}
+
+      {/* KPI Header Bar (confirmed totals separated from unreconciled/historical rows) */}
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3 text-xs">
         <div className="bg-white/90 border border-slate-200 rounded-2xl p-4 shadow-xs">
-          <p className="text-[10px] font-extrabold uppercase text-slate-400">Pendiente de Facturar</p>
-          <p className="text-lg font-black font-mono text-amber-800 mt-1">{fmtMoney(summary.pendingAmount)}</p>
-          <p className="text-[10px] text-slate-500">{fmtInt(summary.pendingUnits)} unidades pendientes</p>
+          <p className="text-[10px] font-extrabold uppercase text-slate-400">Pendiente Confirmado</p>
+          <p className="text-lg font-black font-mono text-amber-800 mt-1">{fmtMoney(effectiveSummary.pendingAmount)}</p>
+          <p className="text-[10px] text-slate-500">
+            {fmtInt(effectiveSummary.pendingUnits)} u. · excluye sin cotejar
+          </p>
         </div>
         <div className="bg-white/90 border border-slate-200 rounded-2xl p-4 shadow-xs">
-          <p className="text-[10px] font-extrabold uppercase text-slate-400">Remisiones Pendientes</p>
-          <p className="text-lg font-black font-mono text-slate-900 mt-1">{fmtInt(summary.pendingCount)}</p>
+          <p className="text-[10px] font-extrabold uppercase text-slate-400">
+            {serverMode ? 'Total Pedidos (Filtro)' : 'Pendientes'}
+          </p>
+          <p className="text-lg font-black font-mono text-slate-900 mt-1">
+            {fmtInt(serverMode ? effectiveSummary.totalCount : effectiveSummary.pendingCount)}
+          </p>
           <p className="text-[10px] text-slate-500">Sincronizadas desde Pedidos</p>
         </div>
         <div className="bg-white/90 border border-slate-200 rounded-2xl p-4 shadow-xs">
-          <p className="text-[10px] font-extrabold uppercase text-slate-400">Facturadas Parcialmente</p>
-          <p className="text-lg font-black font-mono text-orange-700 mt-1">{fmtInt(summary.partialCount)}</p>
-          <p className="text-[10px] text-slate-500">Con saldo documental pendiente</p>
+          <p className="text-[10px] font-extrabold uppercase text-slate-400">
+            {serverMode ? 'En Revisión' : 'Parciales'}
+          </p>
+          <p className="text-lg font-black font-mono text-orange-700 mt-1">
+            {fmtInt(serverMode ? effectiveSummary.reviewCount : effectiveSummary.partialCount)}
+          </p>
+          <p className="text-[10px] text-slate-500">
+            {serverMode ? 'Diferencias precio/total' : 'Con saldo pendiente'}
+          </p>
         </div>
         <div className="bg-white/90 border border-slate-200 rounded-2xl p-4 shadow-xs">
-          <p className="text-[10px] font-extrabold uppercase text-slate-400">Facturadas Completas</p>
-          <p className="text-lg font-black font-mono text-emerald-700 mt-1">{fmtInt(summary.invoicedCount)}</p>
-          <p className="text-[10px] text-slate-500">De {fmtInt(summary.totalCount)} en filtro</p>
+          <p className="text-[10px] font-extrabold uppercase text-slate-400">Sin Cotejar (Histórico)</p>
+          <p className="text-lg font-black font-mono text-purple-800 mt-1">{fmtInt(effectiveSummary.unreconciledCount)}</p>
+          <p className="text-[10px] text-slate-500">Excluidas del importe</p>
+        </div>
+        <div className="bg-white/90 border border-slate-200 rounded-2xl p-4 shadow-xs">
+          <p className="text-[10px] font-extrabold uppercase text-slate-400">Facturadas</p>
+          <p className="text-lg font-black font-mono text-emerald-700 mt-1">{fmtInt(effectiveSummary.invoicedCount)}</p>
+          <p className="text-[10px] text-slate-500">De {fmtInt(effectiveSummary.totalCount)} en filtro</p>
         </div>
       </div>
 
-      {/* Multi-Select Consolidation Action Bar */}
+      {/* Multi-Select Consolidation Action Bar with explicit final Fiscal Receptor confirmation */}
       {selectedRemisiones.length > 0 && (
-        <div className="p-3.5 rounded-2xl bg-slate-900 text-white text-xs flex flex-wrap items-center justify-between gap-2 shadow-sm">
-          <div className="flex items-center gap-2">
-            <Layers className="w-4 h-4 text-[#a3e635]" />
-            <span className="font-extrabold">
-              {selectedRemisiones.length} remisión(es) seleccionada(s) para facturación consolidada (N → 1)
-            </span>
+        <div className="p-3.5 rounded-2xl bg-slate-900 text-white text-xs space-y-2.5 shadow-sm">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <Layers className="w-4 h-4 text-[#a3e635]" />
+              <span className="font-extrabold">
+                {selectedRemisiones.length} remisión(es) seleccionada(s) para consolidación (N → 1)
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                setSelectedIds(new Set());
+                setConsolidationReceiverId('');
+                setConsolidationError(null);
+              }}
+              className="px-2.5 py-1 rounded-lg bg-white/10 hover:bg-white/20 text-slate-200 font-bold border-none cursor-pointer"
+            >
+              Limpiar selección
+            </button>
           </div>
           <div className="flex flex-wrap items-center gap-2">
+            <select
+              aria-label="Receptor fiscal final para consolidación"
+              value={consolidationReceiverId}
+              onChange={(e) => {
+                setConsolidationReceiverId(e.target.value);
+                setConsolidationError(null);
+              }}
+              className="px-2.5 py-1.5 rounded-xl bg-white text-slate-900 font-bold text-xs border-none"
+            >
+              <option value="">Receptor final (requerido si difieren o faltan)...</option>
+              {clients.map((c) => (
+                <option key={c.id} value={c.id}>
+                  {c.tax_id} · {c.legal_name}
+                </option>
+              ))}
+            </select>
             <button
               type="button"
               onClick={() => handleConsolidate(false)}
@@ -198,16 +373,10 @@ export default function FacturacionRemisionesView({
             <button
               type="button"
               onClick={() => handleConsolidate(true)}
+              title="Emite con RFC genérico XAXX010101000 (no equivale automáticamente a Factura Global SAT)."
               className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-white/15 hover:bg-white/25 text-white font-bold border-none cursor-pointer"
             >
-              <span>Facturar a Público en General</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => setSelectedIds(new Set())}
-              className="px-2.5 py-1.5 rounded-xl bg-transparent hover:bg-white/10 text-slate-300 font-bold border-none cursor-pointer"
-            >
-              Limpiar
+              <span>Usar receptor Público en General (XAXX)</span>
             </button>
           </div>
         </div>
@@ -226,24 +395,26 @@ export default function FacturacionRemisionesView({
           <div className="flex flex-wrap items-center justify-between gap-2">
             <p className="text-xs font-extrabold uppercase tracking-wider text-slate-600 flex items-center gap-1.5">
               <Filter className="w-3.5 h-3.5" />
-              <span>Remisiones Automáticas desde Pedidos ({filtered.length} · máx. {CFDI_PAGE_SIZE}/página)</span>
+              <span>
+                Remisiones Automáticas desde Pedidos ({serverMode ? effectiveSummary.totalCount : filtered.length} · máx. {CFDI_PAGE_SIZE}/página)
+              </span>
             </p>
             <div className="flex items-center gap-2 text-xs">
               <button
                 type="button"
-                disabled={safePage <= 1}
-                onClick={() => setPage((p) => Math.max(1, p - 1))}
+                disabled={serverMode ? !serverCanPrev || serverLoading : safePage <= 1}
+                onClick={() => (serverMode && onServerPrevPage ? onServerPrevPage() : setPage((p) => Math.max(1, p - 1)))}
                 className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold border-none cursor-pointer disabled:opacity-40"
               >
                 <ChevronLeft className="w-3.5 h-3.5" /> Anterior
               </button>
               <span className="font-bold text-slate-600">
-                Pág. {safePage} / {totalPages}
+                {serverMode ? `Pág. ${serverPageNumber}` : `Pág. ${safePage} / ${totalPages}`}
               </span>
               <button
                 type="button"
-                disabled={safePage >= totalPages}
-                onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
+                disabled={serverMode ? !serverCanNext || serverLoading : safePage >= totalPages}
+                onClick={() => (serverMode && onServerNextPage ? onServerNextPage() : setPage((p) => Math.min(totalPages, p + 1)))}
                 className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-slate-900 hover:bg-slate-800 text-white font-bold border-none cursor-pointer disabled:opacity-40"
               >
                 Siguiente <ChevronRight className="w-3.5 h-3.5" />
@@ -251,7 +422,20 @@ export default function FacturacionRemisionesView({
             </div>
           </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2">
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              if (serverMode && onServerFilterChange) {
+                onServerFilterChange({
+                  search,
+                  operational_status: opFilter,
+                  payment_status: payFilter,
+                  billing_status: billFilter === 'OPEN' ? 'ALL' : billFilter,
+                });
+              }
+            }}
+            className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2"
+          >
             <div className="relative">
               <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
               <input
@@ -286,8 +470,17 @@ export default function FacturacionRemisionesView({
               aria-label="Filtrar estado operativo"
               value={opFilter}
               onChange={(e) => {
-                setOpFilter(e.target.value);
+                const next = e.target.value;
+                setOpFilter(next);
                 setPage(1);
+                if (serverMode && onServerFilterChange) {
+                  onServerFilterChange({
+                    search,
+                    operational_status: next,
+                    payment_status: payFilter,
+                    billing_status: billFilter === 'OPEN' ? 'ALL' : billFilter,
+                  });
+                }
               }}
               className="px-2.5 py-1.5 rounded-xl border border-slate-200 bg-white text-xs font-bold"
             >
@@ -302,8 +495,17 @@ export default function FacturacionRemisionesView({
               aria-label="Filtrar estado cobranza"
               value={payFilter}
               onChange={(e) => {
-                setPayFilter(e.target.value);
+                const next = e.target.value;
+                setPayFilter(next);
                 setPage(1);
+                if (serverMode && onServerFilterChange) {
+                  onServerFilterChange({
+                    search,
+                    operational_status: opFilter,
+                    payment_status: next,
+                    billing_status: billFilter === 'OPEN' ? 'ALL' : billFilter,
+                  });
+                }
               }}
               className="px-2.5 py-1.5 rounded-xl border border-slate-200 bg-white text-xs font-bold"
             >
@@ -314,24 +516,44 @@ export default function FacturacionRemisionesView({
                 </option>
               ))}
             </select>
-            <select
-              aria-label="Filtrar estado facturación"
-              value={billFilter}
-              onChange={(e) => {
-                setBillFilter(e.target.value);
-                setPage(1);
-              }}
-              className="px-2.5 py-1.5 rounded-xl border border-slate-200 bg-white text-xs font-bold"
-            >
-              <option value="ALL">Facturación: Todas</option>
-              <option value="OPEN">Pendientes y parciales</option>
-              {Object.values(BILLING_INVOICE_STATUS_META).map((m) => (
-                <option key={m.code} value={m.code}>
-                  {m.label}
-                </option>
-              ))}
-            </select>
-          </div>
+            <div className="flex items-center gap-1.5">
+              <select
+                aria-label="Filtrar estado facturación"
+                value={billFilter}
+                onChange={(e) => {
+                  const next = e.target.value;
+                  setBillFilter(next);
+                  setPage(1);
+                  if (serverMode && onServerFilterChange) {
+                    onServerFilterChange({
+                      search,
+                      operational_status: opFilter,
+                      payment_status: payFilter,
+                      billing_status: next === 'OPEN' ? 'ALL' : next,
+                    });
+                  }
+                }}
+                className="flex-1 px-2.5 py-1.5 rounded-xl border border-slate-200 bg-white text-xs font-bold"
+              >
+                <option value="ALL">Facturación: Todas</option>
+                <option value="OPEN">Pendientes y parciales</option>
+                {Object.values(BILLING_INVOICE_STATUS_META).map((m) => (
+                  <option key={m.code} value={m.code}>
+                    {m.label}
+                  </option>
+                ))}
+              </select>
+              {serverMode && onServerFilterChange && (
+                <button
+                  type="submit"
+                  disabled={serverLoading}
+                  className="px-2.5 py-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold border-none cursor-pointer disabled:opacity-45"
+                >
+                  Buscar
+                </button>
+              )}
+            </div>
+          </form>
         </div>
 
         <div className="overflow-x-auto">
@@ -354,8 +576,24 @@ export default function FacturacionRemisionesView({
                 const payMeta = BILLING_PAYMENT_STATUS_META[rem.payment_status] || BILLING_PAYMENT_STATUS_META.unpaid;
                 const billMeta = BILLING_INVOICE_STATUS_META[rem.billing_status] || BILLING_INVOICE_STATUS_META.pending;
                 const totalUnits = (rem.items || []).reduce((s, i) => s + Number(i.original_qty || 0), 0);
-                const pendingUnits = (rem.items || []).reduce((s, i) => s + Number(i.pending_qty || 0), 0);
-                const canInvoice = pendingUnits > 0 && rem.operational_status !== 'canceled';
+                const hasUnknown =
+                  ['unreconciled', 'historical', 'review', 'preparing'].includes(rem.billing_status) ||
+                  (rem.items || []).some((i) => computeBillingLinePending(i).unknown);
+                const hasInconsistent = (rem.items || []).some((i) => computeBillingLinePending(i).inconsistent);
+                const pendingUnits = hasUnknown
+                  ? null
+                  : rem.items && rem.items.length > 0
+                    ? rem.items.reduce((s, i) => {
+                        const p = computeBillingLinePending(i);
+                        return s + (p.pendingQty ?? 0);
+                      }, 0)
+                    : rem.pending_units ?? null;
+                const canInvoice =
+                  !hasUnknown &&
+                  !hasInconsistent &&
+                  Number(pendingUnits || 0) > 0 &&
+                  !['canceled', 'rejected'].includes(rem.operational_status) &&
+                  !['canceled', 'historical', 'review', 'preparing', 'invoiced'].includes(rem.billing_status);
 
                 return (
                   <React.Fragment key={rem.order_id}>
@@ -380,22 +618,28 @@ export default function FacturacionRemisionesView({
                         <p className="font-bold text-slate-900">{rem.commercial_client}</p>
                         <p className="text-[10px] text-slate-500 flex items-center gap-1">
                           <UserCheck className="w-3 h-3 text-slate-400" />
-                          <span>Receptor: {rem.fiscal_receptor_label}</span>
+                          <span>{rem.fiscal_receptor_label}</span>
                         </p>
                       </td>
                       <td className="py-2.5 px-3 text-right font-mono whitespace-nowrap">
                         <span className="font-bold text-slate-900">{fmtInt(totalUnits)}</span>
-                        <span className="block text-[10px] text-amber-800 font-bold">
-                          Pend: {fmtInt(pendingUnits)}
+                        <span
+                          className={`block text-[10px] font-bold ${
+                            hasUnknown ? 'text-purple-800' : hasInconsistent ? 'text-rose-700' : 'text-amber-800'
+                          }`}
+                        >
+                          Pend: {formatBillingPendingQty(pendingUnits)}
                         </span>
                       </td>
                       <td className="py-2.5 px-3 text-right font-mono whitespace-nowrap">
                         <span className="font-black text-slate-900">{fmtMoney(rem.total_amount, rem.currency)}</span>
-                        {rem.pending_total > 0 && rem.pending_total < rem.total_amount && (
+                        {rem.pending_total === null ? (
+                          <span className="block text-[10px] text-purple-800 font-bold">Sin cotejar</span>
+                        ) : rem.pending_total > 0 && rem.pending_total < rem.total_amount ? (
                           <span className="block text-[10px] text-orange-700 font-bold">
                             Pend: {fmtMoney(rem.pending_total, rem.currency)}
                           </span>
-                        )}
+                        ) : null}
                       </td>
                       <td className="py-2.5 px-3">
                         <div className="flex flex-wrap gap-1">
@@ -413,7 +657,13 @@ export default function FacturacionRemisionesView({
                       <td className="py-2.5 px-3 text-right whitespace-nowrap space-x-1.5">
                         <button
                           type="button"
-                          onClick={() => setExpandedId(isExpanded ? null : rem.order_id)}
+                          onClick={() => {
+                            const nextOpen = isExpanded ? null : rem.order_id;
+                            setExpandedId(nextOpen);
+                            if (nextOpen && onExpandRow && !rem.synthetic) {
+                              onExpandRow(rem.source_type || 'order', rem.source_id || rem.order_id);
+                            }
+                          }}
                           className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-800 text-[11px] font-extrabold border-none cursor-pointer"
                         >
                           {isExpanded ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
@@ -441,9 +691,9 @@ export default function FacturacionRemisionesView({
                                 Cliente Comercial vs. Receptor Fiscal
                               </p>
                               <p className="font-bold text-slate-900">Comercial: {rem.commercial_client}</p>
-                              <p className="text-[11px] text-slate-600">Fiscal: {rem.fiscal_receptor_label}</p>
+                              <p className="text-[11px] text-slate-600">{rem.fiscal_receptor_label}</p>
                               <p className="text-[10px] text-slate-500">
-                                Al convertir a CFDI puedes cambiar el receptor a cualquier RFC o Público en General sin alterar el pedido.
+                                Ningún receptor se asigna en silencio: confirma siempre el RFC final (o Público en General) al preparar el CFDI.
                               </p>
                             </div>
                             <div className="p-3 rounded-xl bg-white border border-slate-200 space-y-1">
@@ -460,7 +710,11 @@ export default function FacturacionRemisionesView({
                                 CFDI Relacionados ({rem.related_cfdis?.length || 0})
                               </p>
                               {!rem.related_cfdis?.length ? (
-                                <p className="text-[11px] text-slate-500">Sin facturas emitidas todavía.</p>
+                                <p className="text-[11px] text-slate-500">
+                                  {hasUnknown
+                                    ? 'Pedido histórico sin cotejar contra CFDI externos.'
+                                    : 'Sin facturas emitidas todavía.'}
+                                </p>
                               ) : (
                                 <div className="space-y-1">
                                   {rem.related_cfdis.map((c, idx) => (
@@ -473,16 +727,17 @@ export default function FacturacionRemisionesView({
                             </div>
                           </div>
 
-                          {/* Partidas con control Original / Entregada / Facturada / Reservada / Pendiente / Facturar ahora */}
+                          {/* Partidas: Original / Surtida / Entregada / Elegible / Fact. previa / Reservada / Pendiente / Facturar ahora */}
                           <div className="overflow-x-auto bg-white border border-slate-200 rounded-xl">
                             <table className="w-full text-xs text-left border-collapse">
                               <thead>
                                 <tr className="bg-slate-50 border-b border-slate-200 text-[10px] font-extrabold uppercase text-slate-400">
                                   <th className="py-2 px-3">SKU / Producto</th>
                                   <th className="py-2 px-2 text-right">Original</th>
+                                  <th className="py-2 px-2 text-right">Surtida</th>
                                   <th className="py-2 px-2 text-right">Entregada</th>
-                                  <th className="py-2 px-2 text-right">Fact. previa</th>
-                                  <th className="py-2 px-2 text-right">Reservada</th>
+                                  <th className="py-2 px-2 text-right">Elegible</th>
+                                  <th className="py-2 px-2 text-right">Fact. / Res.</th>
                                   <th className="py-2 px-2 text-right">Pendiente</th>
                                   <th className="py-2 px-3 text-right">Facturar ahora</th>
                                 </tr>
@@ -490,8 +745,11 @@ export default function FacturacionRemisionesView({
                               <tbody className="divide-y divide-slate-100">
                                 {(rem.items || []).map((item) => {
                                   const key = `${rem.order_id}::${item.line_id}`;
+                                  const pCheck = computeBillingLinePending(item);
                                   const currentVal =
-                                    partialOverrides[key] !== undefined ? partialOverrides[key] : item.pending_qty;
+                                    partialOverrides[key] !== undefined
+                                      ? partialOverrides[key]
+                                      : pCheck.pendingQty ?? '';
                                   return (
                                     <tr key={item.line_id}>
                                       <td className="py-2 px-3">
@@ -499,25 +757,28 @@ export default function FacturacionRemisionesView({
                                         <span className="text-slate-700">{item.description}</span>
                                       </td>
                                       <td className="py-2 px-2 text-right font-mono">{fmtInt(item.original_qty)}</td>
+                                      <td className="py-2 px-2 text-right font-mono text-sky-800">
+                                        {fmtInt(item.fulfilled_qty)}
+                                      </td>
                                       <td className="py-2 px-2 text-right font-mono text-slate-600">
                                         {fmtInt(item.delivered_qty)}
                                       </td>
-                                      <td className="py-2 px-2 text-right font-mono text-emerald-700">
-                                        {fmtInt(item.invoiced_qty)}
+                                      <td className="py-2 px-2 text-right font-mono text-slate-800">
+                                        {item.eligible_qty === null ? 'Sin cotejar' : fmtInt(item.eligible_qty)}
                                       </td>
-                                      <td className="py-2 px-2 text-right font-mono text-amber-700">
-                                        {fmtInt(item.reserved_qty)}
+                                      <td className="py-2 px-2 text-right font-mono text-slate-600">
+                                        <span className="text-emerald-700">{fmtInt(item.invoiced_qty)}</span> /{' '}
+                                        <span className="text-amber-700">{fmtInt(item.reserved_qty)}</span>
                                       </td>
                                       <td className="py-2 px-2 text-right font-mono font-black text-slate-900">
-                                        {fmtInt(item.pending_qty)}
+                                        {formatBillingPendingQty(pCheck.pendingQty)}
                                       </td>
                                       <td className="py-2 px-3 text-right">
                                         <input
                                           type="number"
                                           min="0"
-                                          max={item.pending_qty}
-                                          step="1"
-                                          disabled={!canInvoice || item.pending_qty <= 0}
+                                          step="any"
+                                          disabled={!canInvoice || pCheck.unknown || pCheck.inconsistent || pCheck.pendingQty <= 0}
                                           aria-label={`Facturar ahora ${rem.order_folio} ${item.sku}`}
                                           value={currentVal}
                                           onChange={(e) =>
@@ -555,9 +816,10 @@ export default function FacturacionRemisionesView({
                                   <button
                                     type="button"
                                     onClick={() => handleSingleInvoice(rem, 'full', true)}
+                                    title="Emite con RFC genérico XAXX010101000 (distinto a una Factura Global SAT)."
                                     className="px-3 py-1.5 rounded-xl bg-amber-100 hover:bg-amber-200 text-amber-950 font-extrabold text-xs border border-amber-300 cursor-pointer"
                                   >
-                                    Facturar a Público en General
+                                    Receptor Público en General (XAXX)
                                   </button>
                                 </>
                               )}
@@ -572,12 +834,23 @@ export default function FacturacionRemisionesView({
                               )}
                             </div>
 
-                            <Link
-                              href={`/dashboard/pedidos/${rem.order_id}`}
-                              className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl bg-white hover:bg-slate-100 text-slate-700 font-bold text-xs border border-slate-200 no-underline"
-                            >
-                              <ExternalLink className="w-3.5 h-3.5" /> Ver hoja de carga / pedido
-                            </Link>
+                            {rem.synthetic ? (
+                              <button
+                                type="button"
+                                disabled={true}
+                                title="Enlace a la hoja de carga real disponible al conectar la RPC billing_orders."
+                                className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl bg-slate-100 text-slate-400 font-bold text-xs border border-slate-200 cursor-not-allowed"
+                              >
+                                <Lock className="w-3.5 h-3.5" /> Hoja de carga (solo pedidos reales)
+                              </button>
+                            ) : (
+                              <Link
+                                href={`/dashboard/pedidos/${rem.order_id}`}
+                                className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl bg-white hover:bg-slate-100 text-slate-700 font-bold text-xs border border-slate-200 no-underline"
+                              >
+                                <ExternalLink className="w-3.5 h-3.5" /> Ver hoja de carga / pedido
+                              </Link>
+                            )}
                           </div>
                         </td>
                       </tr>

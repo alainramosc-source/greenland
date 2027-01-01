@@ -25,6 +25,7 @@ export default function DashboardLayout({ children }) {
   useEffect(() => {
     async function getUser() {
       const { data: { user } } = await supabase.auth.getUser();
+      if (!user) {router.replace('/laboratorio');return;}
       if (user) {
         const { data: profile } = await supabase
           .from('profiles')

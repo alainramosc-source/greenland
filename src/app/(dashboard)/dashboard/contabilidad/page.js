@@ -33,7 +33,7 @@ import FinanceRecordModal from './components/FinanceRecordModal';
 const TABS = [
   { id: 'costos', label: 'Costos', icon: BarChart2 },
   { id: 'tesoreria', label: 'Tesorería', icon: Landmark },
-  { id: 'facturas', label: 'Facturas y USD', icon: FileSpreadsheet },
+  { id: 'facturas', label: 'Proveedores y CxP', icon: FileSpreadsheet },
   { id: 'multidivisa', label: 'Multidivisa y Banxico', icon: DollarSign },
   { id: 'boveda', label: 'Bóveda XML', icon: FileCode2 },
   { id: 'pedimentos', label: 'Pedimentos', icon: PackageCheck },
@@ -88,9 +88,20 @@ export default function ContabilidadPage() {
     loadFiscalDocument,
     importFiscalFiles,
     runCustomsDiagnostic,
+    setBillingBoundary,
+    loadBillingOrders,
+    loadBillingOrderDetail,
+    prepareBillingRequest,
+    loadBillingCatalog,
+    loadAllBillingCatalogProducts,
+    saveBillingCatalog,
+    loadBillingProfileHint,
+    loadBillingCustomsOptions,
+    issueTestCfdi,
+    downloadTestCfdiFile,
   } = useContabilidad();
 
-  const [activeTab, setActiveTab] = useState('costos');
+  const [activeTab, setActiveTab] = useState('cfdi');
   const [captureModal, setCaptureModal] = useState({ open: false, kind: null, prefill: {} });
 
   const handleOpenCapture = (kind, prefill = {}) => {
@@ -223,7 +234,7 @@ export default function ContabilidadPage() {
       )}
 
       {/* Onboarding callout if company or periods not yet configured */}
-      {(!hasOrganization || !hasOpenPeriods) && activeTab !== 'catalogo' && (
+      {(!hasOrganization || !hasOpenPeriods) && activeTab !== 'cfdi' && activeTab !== 'catalogo' && (
         <div className="p-4 rounded-2xl bg-blue-50/80 border border-blue-200 flex items-center justify-between flex-wrap gap-3 text-xs text-blue-950">
           <div>
             <p className="font-extrabold">
@@ -261,7 +272,7 @@ export default function ContabilidadPage() {
           const active = activeTab === t.id;
           return (
             <button
-              key={t.id}
+              key={t.id} disabled={t.id!=='cfdi'} title={t.id==='cfdi'?'Facturación':'Fuera del ensayo'}
               type="button"
               onClick={() => setActiveTab(t.id)}
               className={`flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-extrabold whitespace-nowrap transition-all cursor-pointer border-none ${
@@ -369,7 +380,26 @@ export default function ContabilidadPage() {
             <PedimentosConsulta canCapture={access.capture} onRunCustomsDiagnostic={runCustomsDiagnostic} />
           )}
           {activeTab === 'cfdi' && (
-            <FacturacionCfdiTab organization={organization} canCapture={access.capture} />
+            <FacturacionCfdiTab portalLab
+              key={access.user_id}
+              actorId={access.user_id}
+              organization={organization}
+              canCapture={access.capture}
+              canApprove={access.approve}
+              warehousesById={warehousesById}
+              activeDistributors={activeDistributors}
+              onSetBillingBoundary={setBillingBoundary}
+              onLoadBillingOrders={loadBillingOrders}
+              onLoadBillingOrderDetail={loadBillingOrderDetail}
+              onPrepareBillingRequest={prepareBillingRequest}
+              onLoadBillingCatalog={loadBillingCatalog}
+              onLoadAllBillingCatalogProducts={loadAllBillingCatalogProducts}
+              onSaveBillingCatalog={saveBillingCatalog}
+              onLoadBillingProfileHint={loadBillingProfileHint}
+              onLoadBillingCustomsOptions={loadBillingCustomsOptions}
+              onIssueTestCfdi={issueTestCfdi}
+              onDownloadTestCfdiFile={downloadTestCfdiFile}
+            />
           )}
           {activeTab === 'bsl' && (
             <BslTab

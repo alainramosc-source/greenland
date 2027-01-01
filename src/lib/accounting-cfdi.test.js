@@ -14,6 +14,28 @@ import {
   validateRemisionesConsolidation,
   buildDraftLinesFromRemisiones,
   createSyntheticBillingCenterData,
+  computeBillingLinePending,
+  formatBillingPendingQty,
+  calculateCfdiLine,
+  buildBillingOrdersFilters,
+  validateGlobalBillingInfo,
+  normalizeServerBillingOrigin,
+  isBillingRpcMissingError,
+  isBillingCatalogRpcMissingError,
+  buildBillingCatalogFilters,
+  buildBillingProductSaveRow,
+  buildBillingClientSaveRow,
+  buildBillingSeriesSaveRow,
+  chunkCatalogBatch,
+  parseContpaqProductsTxt,
+  parseEquivalenceRulesText,
+  matchContpaqImportToProducts,
+  isBillingCustomsRpcMissingError,
+  normalizeServerCustomsPool,
+  buildBillingCustomsPayloadForLine,
+  attachCustomsToBillingPrepareSources,
+  validateTestIssueEligibility,
+  buildTestIssueBody,
 } from './accounting-cfdi.mjs';
 
 describe('accounting-cfdi pure logic', () => {
@@ -159,23 +181,329 @@ describe('accounting-cfdi pure logic', () => {
     expect(remaining.find((p) => p.id === 1).available).toBe(0);
     expect(remaining.find((p) => p.id === 2).available).toBe(365 - 87);
 
-    // Remisiones queue KPIs
+    // Remisiones queue KPIs strictly exclude unreconciled historical order from confirmed pending totals
     const kpi = summarizeRemisionesQueue(center.remisiones);
     expect(kpi.pendingCount).toBe(3);
     expect(kpi.partialCount).toBe(1);
     expect(kpi.invoicedCount).toBe(1);
+    expect(kpi.unreconciledCount).toBe(1);
+    expect(kpi.pendingAmount).toBe(82000.4 + 246001.2 + 26100.0 + 10440.0);
 
-    // Consolidate ORD-DEMO-101 (100 u.) + partial ORD-DEMO-102 (100 of 300 u.) on same SKU-MULTI-01
+    // Unreconciled & negative-inconsistent checks
+    expect(computeBillingLinePending({ eligible_qty: null, invoiced_qty: 0, reserved_qty: 0 }).unknown).toBe(true);
+    expect(formatBillingPendingQty(null)).toBe('Sin cotejar');
+    expect(computeBillingLinePending({ eligible_qty: 10, invoiced_qty: 8, reserved_qty: 5 }).inconsistent).toBe(true);
+    expect(validateRemisionesConsolidation([center.remisiones[5]]).valid).toBe(false);
+
+    // Consolidation rejects mixing different/unassigned fiscal receptors without explicit confirmation, and rejects channel mismatch
+    expect(validateRemisionesConsolidation([center.remisiones[0], center.remisiones[2]]).valid).toBe(false);
+    expect(
+      validateRemisionesConsolidation([center.remisiones[0], center.remisiones[2]], { targetReceiverId: 'cli-demo-2' }).valid
+    ).toBe(true);
+    expect(
+      validateRemisionesConsolidation([center.remisiones[0], { ...center.remisiones[1], channel: 'pos' }]).valid
+    ).toBe(false);
+
+    // Reject fractions and excess quantities WITHOUT silent truncation or clamping
     const chosen = [center.remisiones[0], center.remisiones[1]];
     expect(validateRemisionesConsolidation(chosen).valid).toBe(true);
+    const excess = buildDraftLinesFromRemisiones(chosen, { 'ord-demo-102::ol-102-1': 999 }, synth.availablePoolsBySku);
+    expect(excess.valid).toBe(false);
+    expect(excess.errors[0]).toMatch(/excede el saldo pendiente/i);
+
+    const fractional = buildDraftLinesFromRemisiones(chosen, { 'ord-demo-102::ol-102-1': 10.5 }, synth.availablePoolsBySku);
+    expect(fractional.valid).toBe(false);
+    expect(fractional.errors[0]).toMatch(/fracción/i);
+
+    // Never invents missing SAT keys or tax rates
+    const missingMeta = buildDraftLinesFromRemisiones(
+      [
+        {
+          order_id: 'o-x',
+          order_folio: 'ORD-X',
+          version: 1,
+          items: [{ line_id: 'l-x', sku: 'S', description: 'D', eligible_qty: 5, invoiced_qty: 0, reserved_qty: 0, unit_price: 10 }],
+        },
+      ],
+      {},
+      {}
+    );
+    expect(missingMeta.valid).toBe(true);
+    expect(missingMeta.lines[0].product_key).toBe('');
+    expect(missingMeta.lines[0].tax_object).toBe('');
+    expect(missingMeta.lines[0].pedimento_origin_missing).toBe(true);
+    expect(buildFacturapiDraftPayload({ client: synth.clients[1], series: synth.series[0], lines: missingMeta.lines }).valid).toBe(false);
+
+    // Valid partial + consolidated conversion builds explicit p_sources and respects cumulative pool availability
     const built = buildDraftLinesFromRemisiones(
       chosen,
       { 'ord-demo-102::ol-102-1': 100 },
       synth.availablePoolsBySku
     );
-    expect(built).toHaveLength(2);
+    expect(built.valid).toBe(true);
+    expect(built.lines).toHaveLength(2);
+    expect(built.sources).toEqual([
+      { source_type: 'order', source_id: 'ord-demo-101', order_id: 'ord-demo-101', line_id: 'ol-101-1', version: 3, qty: 100 },
+      { source_type: 'order', source_id: 'ord-demo-102', order_id: 'ord-demo-102', line_id: 'ol-102-1', version: 5, qty: 100 },
+    ]);
     // Line 1 consumes pool 1 (13) + pool 2 (87); Line 2 starts cleanly on pool 2 (100) without touching exhausted pool 1!
-    expect(built[0].allocationsById).toEqual({ '1': 13, '2': 87 });
-    expect(built[1].allocationsById).toEqual({ '2': 100 });
+    expect(built.lines[0].allocationsById).toEqual({ '1': 13, '2': 87 });
+    expect(built.lines[1].allocationsById).toEqual({ '2': 100 });
+  });
+
+  test('Contract 02: calculates IVA-inclusive gross prices without adding IVA twice, builds clean billing_orders filters, validates global info, and normalizes server rows', () => {
+    // 116.00 gross IVA-included => 100.00 base + 16.00 IVA = 116.00 total (NEVER 134.56!)
+    const inc = calculateCfdiLine({ quantity: 2, unit_price: 58, tax_included: true, tax_object: '02', iva_rate: 0.16 });
+    expect(inc.tax_base).toBe(100);
+    expect(inc.iva_amount).toBe(16);
+    expect(inc.total).toBe(116);
+
+    expect(buildBillingOrdersFilters({ source_type: 'pos', from: '', to: '2026-12-31', billing_status: 'ALL', search: ' T1 ' })).toEqual({
+      source_type: 'pos',
+      to: '2026-12-31',
+      search: 'T1',
+    });
+
+    expect(validateGlobalBillingInfo({ periodicity: '04', months: '12', year: '2026' })).toEqual({
+      valid: true,
+      info: { periodicity: '04', months: '12', year: 2026 },
+      error: null,
+    });
+    expect(validateGlobalBillingInfo({ periodicity: '01', months: '12', year: '2026' }).valid).toBe(false);
+    expect(isBillingRpcMissingError({ message: 'Could not find the function public.billing_orders' })).toBe(true);
+
+    const row = normalizeServerBillingOrigin({
+      source_type: 'order',
+      source_id: '00000000-0000-4000-8000-000000000024',
+      order_folio: 'ORD-REAL-1',
+      day: '2026-12-05',
+      commercial_name: 'DISTRIBUIDOR TEST',
+      operational_status: 'shipped',
+      payment_status: 'paid',
+      billing_status: 'reserved',
+      gross: 116,
+      currency: 'MXN',
+      version: 'abc123',
+      pending_units: 1,
+      pending_total: 29,
+      items: [
+        { line_id: 'l1', sku: 'SKU1', description: 'Prod', original_qty: 4, invoiced_qty: 0, reserved_qty: 3, pending_qty: 1, unit_price: 29, tax_included: true },
+      ],
+    });
+    expect(row.synthetic).toBe(false);
+    expect(row.billing_status).toBe('reserved');
+    expect(row.items[0].tax_included).toBe(true);
+    expect(row.items[0].pending_qty).toBe(1);
+  });
+
+  test('Entrega 03: catalog filters, product/client/series save builders, batch chunking, and CONTPAQi TXT matching', () => {
+    expect(isBillingCatalogRpcMissingError({ message: 'Could not find the function public.billing_catalog' })).toBe(true);
+    expect(
+      buildBillingCatalogFilters('products', { id: '', search: '  SKU-1 ', pending: true })
+    ).toEqual({ search: 'SKU-1', pending: true });
+    expect(
+      buildBillingCatalogFilters('clients', { profile_id: '00000000-0000-4000-8000-000000000099', pending: true })
+    ).toEqual({ profile_id: '00000000-0000-4000-8000-000000000099' });
+
+    const prodId = '00000000-0000-4000-8000-000000000010';
+    // Switching tax_object away from '02' MUST explicitly emit iva_rate: null
+    const prodNonTax = buildBillingProductSaveRow({
+      id: prodId,
+      sku: 'SKU-A',
+      revision: 2,
+      product_key: '56101519',
+      unit_key: 'h87',
+      tax_object: '01',
+      iva_rate: '0.16',
+      procedencia: 'imported',
+    });
+    expect(prodNonTax.valid).toBe(true);
+    expect(prodNonTax.row).toEqual({
+      id: prodId,
+      sku: 'SKU-A',
+      revision: 2,
+      product_key: '56101519',
+      unit_key: 'H87',
+      tax_object: '01',
+      iva_rate: null,
+      procedencia: 'imported',
+    });
+
+    // keyOnly import emits ONLY { id, sku, revision, product_key }
+    const keyOnly = buildBillingProductSaveRow(
+      { id: prodId, sku: 'SKU-A', revision: 0, product_key: '30151800', unit_key: 'H87', iva_rate: '0' },
+      { keyOnly: true }
+    );
+    expect(keyOnly.valid).toBe(true);
+    expect(keyOnly.row).toEqual({ id: prodId, sku: 'SKU-A', revision: 0, product_key: '30151800' });
+
+    // Client save sets empty email and profile_id to explicit null
+    const cli = buildBillingClientSaveRow({
+      rfc: 'aaa010101aaa',
+      legal_name: 'CLIENTE DEMO',
+      tax_regime: '601',
+      zip_code: '25000',
+      email: '   ',
+      profile_id: '',
+    });
+    expect(cli.valid).toBe(true);
+    expect(cli.row.email).toBeNull();
+    expect(cli.row.profile_id).toBeNull();
+
+    // Series update enforces immutable series/kind and non-decreasing next_folio
+    const prevSeries = {
+      id: '00000000-0000-4000-8000-000000000050',
+      series: 'FA',
+      kind: 'I',
+      next_folio: 15,
+      zip_code: '25000',
+      active: true,
+      revision: 1,
+    };
+    expect(buildBillingSeriesSaveRow({ ...prevSeries, next_folio: 14 }, prevSeries).valid).toBe(false);
+    expect(buildBillingSeriesSaveRow({ ...prevSeries, series: 'FB' }, prevSeries).valid).toBe(false);
+    expect(buildBillingSeriesSaveRow({ ...prevSeries, kind: 'E' }, prevSeries).valid).toBe(false);
+    expect(buildBillingSeriesSaveRow({ ...prevSeries, next_folio: 16, active: false }, prevSeries).valid).toBe(true);
+
+    // Batch chunking preserves every row > 500
+    const many = Array.from({ length: 503 }, (_, i) => ({ id: String(i) }));
+    const chunks = chunkCatalogBatch(many, 500);
+    expect(chunks.map((c) => c.length)).toEqual([500, 3]);
+
+    // CONTPAQi TXT parser + configurable equivalence matching + conflict detection
+    const txt = [
+      'Codigo\tNombre\tClave SAT\tImpuesto 1',
+      'FAM-X\tFamilia Demo\t30151800\t0',
+      'SKU-EXACT\tProducto Exacto\t56101519\t0',
+      'SKU-BAD\tSin clave\t123\t0',
+      'ORPHAN-1\tNo existe\t30162000\t0',
+    ].join('\n');
+    const parsed = parseContpaqProductsTxt(txt);
+    expect(parsed.errors).toHaveLength(0);
+    expect(parsed.rows).toHaveLength(3);
+    expect(parsed.skipped).toHaveLength(1);
+
+    const eqMap = parseEquivalenceRulesText('FAM-X=SKU-VAR-1, SKU-VAR-2');
+    const portalCatalog = [
+      { id: '00000000-0000-4000-8000-000000000001', sku: 'SKU-EXACT', name: 'Exacto', revision: 0, product_key: null },
+      { id: '00000000-0000-4000-8000-000000000002', sku: 'SKU-VAR-1', name: 'Var 1', revision: 1, product_key: null },
+      { id: '00000000-0000-4000-8000-000000000003', sku: 'SKU-VAR-2', name: 'Var 2', revision: 0, product_key: '30151800' },
+    ];
+    const matched = matchContpaqImportToProducts(parsed.rows, portalCatalog, eqMap);
+    expect(matched.conflicts).toHaveLength(0);
+    expect(matched.proposals).toHaveLength(3);
+    expect(matched.proposals.find((p) => p.sku === 'SKU-VAR-1')?.match_type).toBe('equivalence');
+    expect(matched.proposals.find((p) => p.sku === 'SKU-VAR-2')?.unchanged).toBe(true);
+    expect(matched.unmatched.map((u) => u.source_code)).toEqual(['ORPHAN-1']);
+  });
+
+  test('Entrega 04: billing_customs_options normalizer, customs payload rules, and shared-family cross-SKU balance', () => {
+    expect(isBillingCustomsRpcMissingError({ message: 'Could not find the function public.billing_customs_options' })).toBe(true);
+
+    const p15 = normalizeServerCustomsPool({
+      id: '15',
+      number: '261600000000001',
+      unit: 'PZA',
+      code: 'FAM-SHARED',
+      shared: true,
+      available: 13,
+    });
+    const p23 = normalizeServerCustomsPool({
+      id: '23',
+      number: '261600000000002',
+      unit: 'PZA',
+      code: 'FAM-SHARED',
+      shared: true,
+      available: 100,
+    });
+    expect(p15.id).toBe('15');
+    expect(p15.date).toBeNull();
+    expect(p15.sharedFamily).toBe(true);
+
+    // Imported H87 valid split sorted deterministically by pool ID
+    const okImp = buildBillingCustomsPayloadForLine({ '23': 87, '15': 13 }, 100, {
+      procedencia: 'imported',
+      unit_key: 'H87',
+      pools: [p15, p23],
+    });
+    expect(okImp.valid).toBe(true);
+    expect(okImp.customs).toEqual([
+      { id: '15', qty: 13 },
+      { id: '23', qty: 87 },
+    ]);
+
+    // National omits customs and rejects non-empty allocations
+    expect(buildBillingCustomsPayloadForLine({}, 5, { procedencia: 'national' })).toEqual({
+      valid: true,
+      omitCustoms: true,
+      customs: undefined,
+      errors: [],
+    });
+    expect(buildBillingCustomsPayloadForLine({ '15': 5 }, 5, { procedencia: 'national' }).valid).toBe(false);
+
+    // Mixed procedencia and non-H87 unit are blocked
+    expect(buildBillingCustomsPayloadForLine({ '15': 5 }, 5, { procedencia: 'mixed', unit_key: 'H87' }).valid).toBe(false);
+    expect(buildBillingCustomsPayloadForLine({ '15': 5 }, 5, { procedencia: 'imported', unit_key: 'KGM' }).valid).toBe(false);
+
+    // Cross-SKU shared family pool check: SKU-RED uses 10 of pool #15 (avail 13), SKU-BLUE sees only 3 remaining
+    const poolsBySku = { 'SKU-RED': [p15, p23], 'SKU-BLUE': [p15, p23] };
+    const crossLines = [
+      { id: 'l1', source_id: 's1', line_id: '1', sku: 'SKU-RED', procedencia: 'imported', unit_key: 'H87', requires_pedimento: true, allocationsById: { '15': 10 } },
+      { id: 'l2', source_id: 's1', line_id: '2', sku: 'SKU-BLUE', procedencia: 'imported', unit_key: 'H87', requires_pedimento: true, allocationsById: { '15': 5 } },
+    ];
+    const remForBlue = computeRemainingPoolsForLine(poolsBySku, 'SKU-BLUE', crossLines, 'l2');
+    expect(remForBlue.find((p) => p.id === '15')?.available).toBe(3);
+
+    // attachCustomsToBillingPrepareSources catches cumulative over-allocation across shared family SKUs (10 + 5 > 13)
+    const attachedOver = attachCustomsToBillingPrepareSources(
+      [
+        { source_type: 'order', source_id: 's1', version: 'v1', line_id: '1', qty: 10 },
+        { source_type: 'order', source_id: 's1', version: 'v1', line_id: '2', qty: 5 },
+      ],
+      crossLines,
+      { '15': p15, '23': p23 }
+    );
+    expect(attachedOver.valid).toBe(false);
+    expect(attachedOver.errors[0]).toMatch(/excedido entre partidas/i);
+  });
+
+  test('Entrega 05: validates strict TEST issuance scope and builds minimal server-authoritative payload', () => {
+    const reqId = '00000000-0000-4000-8000-0000000000aa';
+    const validInput = {
+      requestId: reqId,
+      channel: 'individual',
+      client: { rfc: 'AAA010101AAA' },
+      series: { kind: 'I', active: true },
+      currency: 'MXN',
+      payment_method: 'PUE',
+      payment_form: '03',
+      use: 'G01',
+      lines: [{ sku: 'SKU-1', tax_object: '02', iva_rate: '0.16', discount: 0, ret_iva_rate: 0, ret_isr_rate: 0 }],
+    };
+    expect(validateTestIssueEligibility(validInput).valid).toBe(true);
+
+    // Rejects Público en General, global channel, PPD without 99, IVA 0.08, and discounts
+    expect(validateTestIssueEligibility({ ...validInput, client: { rfc: 'XAXX010101000' } }).valid).toBe(false);
+    expect(validateTestIssueEligibility({ ...validInput, channel: 'global' }).valid).toBe(false);
+    expect(validateTestIssueEligibility({ ...validInput, payment_method: 'PPD', payment_form: '03' }).valid).toBe(false);
+    expect(validateTestIssueEligibility({ ...validInput, payment_method: 'PPD', payment_form: '99' }).valid).toBe(true);
+    expect(
+      validateTestIssueEligibility({
+        ...validInput,
+        lines: [{ sku: 'SKU-1', tax_object: '02', iva_rate: '0.08', discount: 0 }],
+      }).valid
+    ).toBe(false);
+
+    // Body contains strictly the 6 allowed fields (never folio, totals, pedimentos, or receptor)
+    expect(
+      buildTestIssueBody({ requestId: reqId, payment_method: 'pue', payment_form: '03', use: 'g01' })
+    ).toEqual({
+      action: 'issue',
+      request_id: reqId,
+      confirm_test: true,
+      payment_method: 'PUE',
+      payment_form: '03',
+      use: 'G01',
+    });
   });
 });

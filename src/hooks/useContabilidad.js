@@ -29,6 +29,15 @@ import {
   validateCustomsDiagnosticFile,
   validateCustomsCutoffDay,
 } from '@/lib/accounting-customs.mjs';
+import {
+  CFDI_PAGE_SIZE,
+  buildBillingOrdersFilters,
+  buildBillingCatalogFilters,
+  chunkCatalogBatch,
+  isBillingRpcMissingError,
+  isBillingCatalogRpcMissingError,
+  isBillingCustomsRpcMissingError,
+} from '@/lib/accounting-cfdi.mjs';
 
 export function useContabilidad() {
   const supabase = useMemo(() => createClient(), []);
@@ -132,161 +141,13 @@ export function useContabilidad() {
       setLoading(true);
       setErrorMessage(null);
       try {
-        const [
-          orgRes,
-          accRes,
-          mapRes,
-          perRes,
-          costsRes,
-          holdsRes,
-          excRes,
-          banksRes,
-          txRes,
-          fxRes,
-          invRes,
-          allocRes,
-          bslRes,
-          bslMovRes,
-          openingRes,
-          whRes,
-          distRes,
-        ] = await Promise.all([
-          fetchAllAccountingPages(supabase, 'accounting_dashboard', 'organization'),
-          fetchAllAccountingPages(supabase, 'accounting_dashboard', 'accounts'),
-          fetchAllAccountingPages(supabase, 'accounting_dashboard', 'mappings'),
-          fetchAllAccountingPages(supabase, 'accounting_dashboard', 'periods'),
-          fetchAllAccountingPages(supabase, 'accounting_dashboard', 'costs'),
-          fetchAllAccountingPages(supabase, 'accounting_dashboard', 'holds'),
-          fetchAllAccountingPages(supabase, 'accounting_dashboard', 'exceptions'),
-          fetchAllAccountingPages(supabase, 'finance_read', 'banks'),
-          fetchAllAccountingPages(supabase, 'finance_read', 'transactions'),
-          fetchAllAccountingPages(supabase, 'finance_read', 'fx_purchases'),
-          fetchAllAccountingPages(supabase, 'finance_read', 'invoices'),
-          fetchAllAccountingPages(supabase, 'finance_read', 'allocations'),
-          fetchAllAccountingPages(supabase, 'finance_read', 'bsl'),
-          fetchAllAccountingPages(supabase, 'finance_read', 'bsl_movements'),
-          supabase.rpc('opening_read'),
-          fetchAccountingDirectory(() => supabase.from('warehouses').select('id, name')),
-          fetchAccountingDirectory(() => supabase
-            .from('profiles')
-            .select('id, full_name, email, is_active')
-            .eq('role', 'distributor')),
-        ]);
-
-        const firstErr = [
-          orgRes.error,
-          accRes.error,
-          mapRes.error,
-          perRes.error,
-          costsRes.error,
-          holdsRes.error,
-          excRes.error,
-          banksRes.error,
-          txRes.error,
-          fxRes.error,
-          invRes.error,
-          allocRes.error,
-          bslRes.error,
-          bslMovRes.error,
-          whRes.error,
-          distRes.error,
-          openingRes.error && !isOpeningRpcMissingError(openingRes.error) ? openingRes.error : null,
-        ].find(Boolean);
-
-        if (firstErr) {
-          const msg = String(firstErr.message || '');
-          if (msg.toLowerCase().includes('could not find the function')) {
-            setMigrationsPending(true);
-          } else {
-            setErrorMessage('No se completó la actualización. Se conservan los últimos datos cargados. ' + msg);
-          }
-          return;
-        }
-
-        const orgRow = Array.isArray(orgRes.data) && orgRes.data.length > 0 ? orgRes.data[0] : null;
-        setOrganization(orgRow);
-        setAccounts(accRes.data || []);
-        setMappings(mapRes.data || []);
-        setPeriods(perRes.data || []);
-        setCosts(costsRes.data || []);
-        setHolds(holdsRes.data || []);
-        setExceptions(excRes.data || []);
-
-        setBanks(banksRes.data || []);
-        setTransactions(txRes.data || []);
-        setFxPurchases(fxRes.data || []);
-        setInvoices(invRes.data || []);
-        setAllocations(allocRes.data || []);
-        setBslSummary(bslRes.data || []);
-        setBslMovements(bslMovRes.data || []);
-
-        if (openingRes?.error) {
-          if (isOpeningRpcMissingError(openingRes.error)) {
-            setOpeningPendingMigration(true);
-            setOpeningState({
-              opening: null,
-              inventory_active: false,
-              holds: (holdsRes.data || []).length,
-              warehouses: [],
-            });
-          } else {
-            setOpeningPendingMigration(false);
-          }
-        } else if (openingRes?.data) {
-          setOpeningPendingMigration(false);
-          setOpeningState({
-            opening: openingRes.data.opening || null,
-            inventory_active: Boolean(openingRes.data.inventory_active),
-            holds: Number(openingRes.data.holds || 0),
-            warehouses: Array.isArray(openingRes.data.warehouses) ? openingRes.data.warehouses : [],
-          });
-        }
-
-        if (whRes.data) {
-          setWarehousesById(Object.fromEntries(whRes.data.map((w) => [w.id, w.name])));
-        }
-        if (distRes.data) {
-          setDistributorsById(
-            Object.fromEntries(
-              distRes.data.map((d) => [d.id, d.full_name || d.email || d.id])
-            )
-          );
-          setActiveDistributors(
-            distRes.data
-              .filter((d) => d.is_active === true)
-              .sort((a, b) =>
-                String(a.full_name || a.email || '').localeCompare(
-                  String(b.full_name || b.email || ''),
-                  'es-MX'
-                )
-              )
-          );
-        }
-
-        // Hydrate any pending uncertain finance_record persisted in this browser session
-        if (activeAccess.capture && activeAccess.user_id && orgRow?.company) {
-          const stored = loadPendingFinanceRequest(
-            getStorage(),
-            activeAccess.user_id,
-            orgRow.company
-          );
-          if (stored) {
-            const { data: statusData, error: statusErr } = await supabase.rpc(
-              'finance_request_status',
-              { p_request_id: stored.requestId }
-            );
-            if (!statusErr && matchesPendingFinanceRecord(statusData, stored.args)) {
-              clearPendingFinanceRequest(getStorage(), activeAccess.user_id, orgRow.company);
-              setPendingCapture(null);
-            } else {
-              setPendingCapture(stored);
-            }
-          } else {
-            setPendingCapture(null);
-          }
-        }
-      } catch (err) {
-        setErrorMessage(err?.message || 'Error al cargar los datos contables.');
+        if(!activeAccess.read)return;
+        const {data,error}=await supabase.from('profiles').select('id,full_name,email,client_number').eq('role','distributor').order('full_name');
+        if(error)throw error;
+        setActiveDistributors(data||[]);
+        setOrganization({company:'LAB',label:'GreenLand · Laboratorio TEST'});
+      } catch(err){
+        setErrorMessage(err.message);
       } finally {
         setLoading(false);
       }
@@ -858,6 +719,505 @@ export function useContabilidad() {
     [transactions]
   );
 
+  const setBillingBoundary = useCallback(
+    async (day) => {
+      if (!access.approve) {
+        return { ok: false, day: null, error: 'Solo Dirección puede definir la fecha de corte de facturación.', rpcMissing: false };
+      }
+      if (!day || !/^\d{4}-\d{2}-\d{2}$/.test(day)) {
+        return { ok: false, day: null, error: 'Captura una fecha válida (AAAA-MM-DD).', rpcMissing: false };
+      }
+      try {
+        const { data, error } = await supabase.rpc('billing_set_boundary', { p_day: day });
+        if (error) {
+          return {
+            ok: false,
+            day: null,
+            error: error.message || 'No se pudo fijar la frontera histórica de facturación.',
+            rpcMissing: isBillingRpcMissingError(error),
+          };
+        }
+        return { ok: true, day: data || day, error: null, rpcMissing: false };
+      } catch (err) {
+        return { ok: false, day: null, error: err?.message || 'Error de conexión.', rpcMissing: false };
+      }
+    },
+    [access.approve, supabase]
+  );
+
+  const loadBillingOrders = useCallback(
+    async ({ filters = {}, after = null, limit = CFDI_PAGE_SIZE } = {}) => {
+      if (!access.read) {
+        return { ok: false, data: null, error: 'Sin acceso contable.', rpcMissing: false };
+      }
+      try {
+        const pFilters = buildBillingOrdersFilters(filters);
+        const { data, error } = await supabase.rpc('billing_orders', {
+          p_filters: pFilters,
+          p_after: after || null,
+          p_limit: Math.min(100, Math.max(1, Number(limit) || CFDI_PAGE_SIZE)),
+        });
+        if (error) {
+          return {
+            ok: false,
+            data: null,
+            error: error.message || 'No se pudo consultar la bandeja de facturación.',
+            rpcMissing: isBillingRpcMissingError(error),
+          };
+        }
+        return { ok: true, data: data || null, error: null, rpcMissing: false };
+      } catch (err) {
+        return { ok: false, data: null, error: err?.message || 'Error de conexión.', rpcMissing: false };
+      }
+    },
+    [access.read, supabase]
+  );
+
+  const loadBillingOrderDetail = useCallback(
+    async (sourceType, sourceId) => {
+      if (!access.read) {
+        return { ok: false, data: null, error: 'Sin acceso contable.', rpcMissing: false };
+      }
+      try {
+        const { data, error } = await supabase.rpc('billing_order', {
+          p_source_type: sourceType,
+          p_source_id: sourceId,
+        });
+        if (error) {
+          return {
+            ok: false,
+            data: null,
+            error: error.message || 'No se pudo cargar el detalle del documento origen.',
+            rpcMissing: isBillingRpcMissingError(error),
+          };
+        }
+        return { ok: true, data: data || null, error: null, rpcMissing: false };
+      } catch (err) {
+        return { ok: false, data: null, error: err?.message || 'Error de conexión.', rpcMissing: false };
+      }
+    },
+    [access.read, supabase]
+  );
+
+  const prepareBillingRequest = useCallback(
+    async ({ requestId, channel, receiverId, seriesId, sources, globalInfo = null }) => {
+      if (!access.capture) {
+        return {
+          ok: false,
+          data: null,
+          error: 'Tu usuario no cuenta con permiso de captura.',
+          uncertain: false,
+          rpcMissing: false,
+        };
+      }
+      try {
+        const { data, error } = await supabase.rpc('billing_prepare', {
+          p_request_id: requestId,
+          p_channel: channel,
+          p_receiver_id: receiverId,
+          p_series_id: seriesId,
+          p_sources: sources,
+          p_global_info: globalInfo || null,
+        });
+        if (error) {
+          return {
+            ok: false,
+            data: null,
+            error: error.message || 'No se pudo reservar el origen facturable.',
+            uncertain: false,
+            rpcMissing: isBillingRpcMissingError(error),
+          };
+        }
+        return { ok: true, data: data || null, error: null, uncertain: false, rpcMissing: false };
+      } catch (err) {
+        return {
+          ok: false,
+          data: null,
+          error:
+            err?.message ||
+            'Respuesta incierta al reservar el origen. Conserva el mismo folio UUID antes de reintentar.',
+          uncertain: true,
+          rpcMissing: false,
+        };
+      }
+    },
+    [access.capture, supabase]
+  );
+
+  const loadBillingCatalog = useCallback(
+    async ({ kind = 'products', filters = {}, after = null, limit = CFDI_PAGE_SIZE } = {}) => {
+      if (!access.read) {
+        return { ok: false, data: null, error: 'Sin acceso contable.', rpcMissing: false };
+      }
+      try {
+        const pFilters = buildBillingCatalogFilters(kind, filters);
+        const { data, error } = await supabase.rpc('billing_catalog', {
+          p_kind: kind,
+          p_filters: pFilters,
+          p_after: after || null,
+          p_limit: Math.min(100, Math.max(1, Number(limit) || CFDI_PAGE_SIZE)),
+        });
+        if (error) {
+          return {
+            ok: false,
+            data: null,
+            error: error.message || 'No se pudo consultar el catálogo fiscal.',
+            rpcMissing: isBillingCatalogRpcMissingError(error),
+          };
+        }
+        return { ok: true, data: data || null, error: null, rpcMissing: false };
+      } catch (err) {
+        return { ok: false, data: null, error: err?.message || 'Error de conexión.', rpcMissing: false };
+      }
+    },
+    [access.read, supabase]
+  );
+
+  const loadAllBillingCatalogProducts = useCallback(async () => {
+    if (!access.read) {
+      return { ok: false, items: [], error: 'Sin acceso contable.', rpcMissing: false };
+    }
+    const items = [];
+    const seen = new Set();
+    let after = null;
+    while (true) {
+      const res = await loadBillingCatalog({ kind: 'products', filters: {}, after, limit: 100 });
+      if (!res.ok) {
+        return { ok: false, items: [], error: res.error, rpcMissing: res.rpcMissing };
+      }
+      const pageItems = Array.isArray(res.data?.items) ? res.data.items : [];
+      for (const row of pageItems) {
+        if (seen.has(row.id)) {
+          return {
+            ok: false,
+            items: [],
+            error: 'Se detectó un registro repetido al recorrer el catálogo completo de productos. Recarga e intenta de nuevo.',
+            rpcMissing: false,
+          };
+        }
+        seen.add(row.id);
+        items.push(row);
+      }
+      const nextCursor = res.data?.next_cursor || null;
+      if (!nextCursor || pageItems.length === 0) break;
+      if (nextCursor === after) {
+        return {
+          ok: false,
+          items: [],
+          error: 'Cursor de paginación repetido al leer catálogo de productos.',
+          rpcMissing: false,
+        };
+      }
+      after = nextCursor;
+    }
+    return { ok: true, items, error: null, rpcMissing: false };
+  }, [access.read, loadBillingCatalog]);
+
+  const saveBillingCatalog = useCallback(
+    async (kind, rows = []) => {
+      if (!access.capture) {
+        return {
+          ok: false,
+          saved: [],
+          error: 'Tu usuario no cuenta con permiso de captura.',
+          uncertain: false,
+          rpcMissing: false,
+        };
+      }
+      if (!Array.isArray(rows) || rows.length === 0) {
+        return {
+          ok: false,
+          saved: [],
+          error: 'No hay registros seleccionados para guardar.',
+          uncertain: false,
+          rpcMissing: false,
+        };
+      }
+      const chunks = chunkCatalogBatch(rows);
+      const saved = [];
+      for (let i = 0; i < chunks.length; i += 1) {
+        const chunk = chunks[i];
+        try {
+          const { data, error } = await supabase.rpc('billing_catalog_save', {
+            p_kind: kind,
+            p_rows: chunk,
+          });
+          if (error) {
+            return {
+              ok: false,
+              saved,
+              failedBatchIndex: i,
+              error: error.message || 'No se pudo guardar el lote del catálogo fiscal.',
+              uncertain: false,
+              rpcMissing: isBillingCatalogRpcMissingError(error),
+            };
+          }
+          if (Array.isArray(data)) saved.push(...data);
+        } catch (err) {
+          return {
+            ok: false,
+            saved,
+            failedBatchIndex: i,
+            error:
+              err?.message ||
+              'Respuesta incierta del servidor al guardar el catálogo. Recarga el catálogo para verificar antes de reintentar.',
+            uncertain: true,
+            rpcMissing: false,
+          };
+        }
+      }
+      return { ok: true, saved, failedBatchIndex: -1, error: null, uncertain: false, rpcMissing: false };
+    },
+    [access.capture, supabase]
+  );
+
+  const loadBillingProfileHint = useCallback(
+    async (profileId) => {
+      if (!access.read) {
+        return { ok: false, data: null, error: 'Sin acceso contable.', rpcMissing: false };
+      }
+      if (!profileId) {
+        return { ok: false, data: null, error: 'Selecciona un distribuidor válido.', rpcMissing: false };
+      }
+      try {
+        const { data, error } = await supabase.rpc('billing_profile_hint', {
+          p_profile_id: profileId,
+        });
+        if (error) {
+          return {
+            ok: false,
+            data: null,
+            error: error.message || 'No se pudieron precargar los datos fiscales del distribuidor.',
+            rpcMissing: isBillingCatalogRpcMissingError(error),
+          };
+        }
+        return { ok: true, data: data || null, error: null, rpcMissing: false };
+      } catch (err) {
+        return { ok: false, data: null, error: err?.message || 'Error de conexión.', rpcMissing: false };
+      }
+    },
+    [access.read, supabase]
+  );
+
+  const loadBillingCustomsOptions = useCallback(
+    async ({ productId, after = '0', limit = CFDI_PAGE_SIZE } = {}) => {
+      if (!access.read) {
+        return {
+          ok: false,
+          items: [],
+          available: 0,
+          nextCursor: null,
+          error: 'Sin acceso contable.',
+          rpcMissing: false,
+        };
+      }
+      if (!productId) {
+        return {
+          ok: false,
+          items: [],
+          available: 0,
+          nextCursor: null,
+          error: 'Falta UUID de producto para consultar saldos documentales.',
+          rpcMissing: false,
+        };
+      }
+      try {
+        const { data, error } = await supabase.rpc('billing_customs_options', {
+          p_product_id: productId,
+          p_after: after || '0',
+          p_limit: Math.min(100, Math.max(1, Number(limit) || CFDI_PAGE_SIZE)),
+        });
+        if (error) {
+          return {
+            ok: false,
+            items: [],
+            available: 0,
+            nextCursor: null,
+            error: error.message || 'No se pudieron consultar los pedimentos habilitados.',
+            rpcMissing: isBillingCustomsRpcMissingError(error),
+          };
+        }
+        return {
+          ok: true,
+          items: Array.isArray(data?.items) ? data.items : [],
+          available: Number(data?.available ?? 0),
+          nextCursor: data?.next_cursor ?? null,
+          error: null,
+          rpcMissing: false,
+        };
+      } catch (err) {
+        return {
+          ok: false,
+          items: [],
+          available: 0,
+          nextCursor: null,
+          error: err?.message || 'Error de conexión.',
+          rpcMissing: false,
+        };
+      }
+    },
+    [access.read, supabase]
+  );
+
+  const issueTestCfdi = useCallback(
+    async (body) => {
+      if (!access.capture) {
+        return {
+          ok: false,
+          status: 403,
+          state: 'error',
+          uncertain: false,
+          disabled: false,
+          data: null,
+          error: 'Tu usuario no cuenta con permiso de captura contable.',
+        };
+      }
+      try {
+        const res = await fetch('/api/contabilidad/facturapi/test/emision', {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(body),
+        });
+        let data = null;
+        try {
+          data = await res.json();
+        } catch {
+          data = null;
+        }
+        if (res.status === 200 && data?.state === 'issued' && data?.uuid) {
+          return {
+            ok: true,
+            status: 200,
+            state: 'issued',
+            uncertain: false,
+            disabled: false,
+            data,
+            error: null,
+          };
+        }
+        if (res.status === 202 || data?.state === 'uncertain') {
+          return {
+            ok: false,
+            status: 202,
+            state: 'uncertain',
+            uncertain: true,
+            disabled: false,
+            data,
+            error:
+              data?.message ||
+              'Conserva la solicitud. Reintenta con el mismo identificador para consultar el resultado.',
+          };
+        }
+        if (res.status === 503) {
+          return {
+            ok: false,
+            status: 503,
+            state: 'disabled',
+            uncertain: false,
+            disabled: true,
+            data,
+            error: data?.error || 'Emisión TEST deshabilitada en este entorno.',
+          };
+        }
+        if (res.status === 409) {
+          return {
+            ok: false,
+            status: 409,
+            state: 'conflict',
+            uncertain: false,
+            disabled: false,
+            data,
+            error: data?.error || 'Revisa reserva, serie y condiciones TEST.',
+          };
+        }
+        return {
+          ok: false,
+          status: res.status,
+          state: res.status >= 500 ? 'uncertain' : 'error',
+          uncertain: res.status >= 500,
+          disabled: false,
+          data,
+          error: data?.error || `No se pudo completar la emisión TEST (HTTP ${res.status}).`,
+        };
+      } catch (err) {
+        return {
+          ok: false,
+          status: 0,
+          state: 'uncertain',
+          uncertain: true,
+          disabled: false,
+          data: null,
+          error:
+            err?.message ||
+            'Respuesta perdida al contactar el servidor de emisión TEST. Conserva el mismo UUID y pulsa Consultar resultado.',
+        };
+      }
+    },
+    [access.capture]
+  );
+
+  const downloadTestCfdiFile = useCallback(
+    async (requestId, format = 'pdf', uuidLabel = '') => {
+      if (!access.capture) {
+        return { ok: false, error: 'Tu usuario no cuenta con permiso de captura contable.' };
+      }
+      if (!['xml', 'pdf'].includes(format)) {
+        return { ok: false, error: 'Formato de descarga inválido (usa xml o pdf).' };
+      }
+      if (!requestId) {
+        return { ok: false, error: 'Falta identificador original de solicitud (request_id).' };
+      }
+      try {
+        const res = await fetch('/api/contabilidad/facturapi/test/emision', {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ action: format, request_id: requestId }),
+        });
+        if (!res.ok) {
+          let payload = null;
+          try {
+            payload = await res.json();
+          } catch {
+            payload = null;
+          }
+          return {
+            ok: false,
+            error: payload?.error || `No se pudo descargar el archivo ${format.toUpperCase()} TEST.`,
+          };
+        }
+        const ctype = res.headers.get('content-type')?.split(';')[0].trim().toLowerCase();
+        const validMime =
+          format === 'pdf'
+            ? ctype === 'application/pdf'
+            : ctype === 'application/xml' || ctype === 'text/xml';
+        if (!validMime) {
+          return { ok: false, error: `Tipo de archivo inesperado (${ctype || 'desconocido'}).` };
+        }
+        const bytes = await res.arrayBuffer();
+        const blob = new Blob([bytes], {
+          type: format === 'xml' ? 'text/xml;charset=utf-8' : 'application/pdf',
+        });
+        const disp = res.headers.get('content-disposition') || '';
+        const matchName = disp.match(/filename="([^"]+)"/i);
+        const filename = matchName?.[1] || `TEST-${uuidLabel || requestId}.${format}`;
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = filename;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 60000);
+        return { ok: true, filename, error: null };
+      } catch (err) {
+        return { ok: false, error: err?.message || `Error al descargar ${format.toUpperCase()} TEST.` };
+      }
+    },
+    [access.capture]
+  );
+
   const openInvoices = useMemo(
     () => (invoices || []).filter((inv) => Number(inv.outstanding || 0) > 0),
     [invoices]
@@ -923,5 +1283,16 @@ export function useContabilidad() {
     loadFiscalDocument,
     importFiscalFiles,
     runCustomsDiagnostic,
+    setBillingBoundary,
+    loadBillingOrders,
+    loadBillingOrderDetail,
+    prepareBillingRequest,
+    loadBillingCatalog,
+    loadAllBillingCatalogProducts,
+    saveBillingCatalog,
+    loadBillingProfileHint,
+    loadBillingCustomsOptions,
+    issueTestCfdi,
+    downloadTestCfdiFile,
   };
 }

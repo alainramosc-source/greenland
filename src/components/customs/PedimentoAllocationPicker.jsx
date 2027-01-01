@@ -3,7 +3,9 @@ import React, { useMemo } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
+  ChevronDown,
   Link2,
+  Loader2,
   Lock,
   RotateCcw,
   Sparkles,
@@ -17,6 +19,9 @@ import {
   validatePedimentoAllocations,
 } from '@/lib/accounting-cfdi.mjs';
 
+const EMPTY_POOLS = [];
+const EMPTY_ALLOCATIONS = {};
+
 const fmtInt = (val) => {
   const n = Number(val ?? 0);
   if (!Number.isFinite(n)) return '—';
@@ -25,64 +30,98 @@ const fmtInt = (val) => {
 
 /**
  * Reusable documentary pedimento allocation picker for Remisiones and Facturación CFDI 4.0.
- * - Supports Automatic (FIFO oldest-first), Mixed (auto + free edits), and Manual modes.
+ * - Entrega 04 compliant: when pools come from billing_customs_options (no confirmed documentary date),
+ *   preserves server ID order, enforces Manual selection (never assumes FIFO antiquity by ID),
+ *   shows textual pool IDs + shared family badges, and supports cursor pagination (`onLoadMore`).
  * - Prevents exceeding available documentary units or confirming unbalanced totals.
- * - Locks and traces inherited remisión allocations so invoicing never deducts twice.
- * - Completely independent from accounting weighted-average inventory cost (avg_cost).
+ * - Locks and traces inherited/reserved allocations so invoicing never reassigns or deducts twice.
+ * - Completely independent from accounting weighted-average inventory cost (avg_cost) and physical stock.
  */
 export default function PedimentoAllocationPicker({
   sku = '',
   description = '',
   unitLabel = 'PZA',
+  unitKey = 'H87',
+  procedencia = 'imported',
   requestedQty = 0,
-  pools = [],
-  allocationsById = {},
+  pools = EMPTY_POOLS,
+  allocationsById = EMPTY_ALLOCATIONS,
   mode = 'mixed', // 'auto' | 'mixed' | 'manual'
   documentType = 'facturacion', // 'facturacion' | 'remision'
   inheritedAllocations = null,
   sourceRemisionFolio = '',
   readOnly = false,
+  lockedReservation = false,
+  hasConfirmedDates = null, // null => auto-detect from pools having `.date`
+  serverAvailableTotal = null,
+  loading = false,
+  canLoadMore = false,
+  onLoadMore = null,
   onChange,
   onModeChange,
   onConfirm,
   onCancel,
 }) {
-  const sortedPools = useMemo(() => sortPedimentoPoolsFifo(pools), [pools]);
+  const datesConfirmed = useMemo(() => {
+    if (typeof hasConfirmedDates === 'boolean') return hasConfirmedDates;
+    return pools.length > 0 && pools.every((p) => Boolean(p.date));
+  }, [hasConfirmedDates, pools]);
+
+  // Never reorder server ID-ordered pools when no confirmed documentary date exists
+  const orderedPools = useMemo(
+    () => (datesConfirmed ? sortPedimentoPoolsFifo(pools) : pools),
+    [pools, datesConfirmed]
+  );
+
+  const blockedReason = useMemo(() => {
+    if (procedencia === 'mixed') {
+      return 'Cotejar procedencia mixta por entrada antes de asignar pedimentos.';
+    }
+    if (procedencia === 'national') {
+      return 'Producto nacional: omite el desglose de pedimentos.';
+    }
+    if (unitKey && String(unitKey).toUpperCase() !== 'H87') {
+      return `Falta equivalencia de unidad documental (solo H87 con PZA en esta entrega; unidad actual: ${unitKey}).`;
+    }
+    return null;
+  }, [procedencia, unitKey]);
 
   const validation = useMemo(
     () =>
-      validatePedimentoAllocations(sortedPools, allocationsById, requestedQty, {
+      validatePedimentoAllocations(orderedPools, allocationsById, requestedQty, {
         inheritedAllocations,
       }),
-    [sortedPools, allocationsById, requestedQty, inheritedAllocations]
+    [orderedPools, allocationsById, requestedQty, inheritedAllocations]
   );
 
   const isInherited = Boolean(validation.inherited);
-  const effectiveReadOnly = readOnly || isInherited;
+  const effectiveReadOnly = readOnly || isInherited || lockedReservation || Boolean(blockedReason);
+  const effectiveMode = datesConfirmed ? mode : 'manual';
 
-  const emitChange = (nextMap, nextMode = mode) => {
+  const emitChange = (nextMap, nextMode = effectiveMode) => {
     if (effectiveReadOnly) return;
     if (onModeChange && nextMode !== mode) onModeChange(nextMode);
     if (onChange) onChange(nextMap);
   };
 
   const handleRedistributeFifo = () => {
-    if (effectiveReadOnly) return;
-    const { allocationsById: fifoMap } = autoDistributePedimentosFifo(sortedPools, requestedQty);
+    if (effectiveReadOnly || !datesConfirmed) return;
+    const { allocationsById: fifoMap } = autoDistributePedimentosFifo(orderedPools, requestedQty);
     emitChange(fifoMap, mode === 'manual' ? 'mixed' : mode);
   };
 
   const handleSelectMode = (nextMode) => {
     if (effectiveReadOnly) return;
+    if (!datesConfirmed && nextMode !== 'manual') return;
     if (nextMode === 'auto') {
-      const { allocationsById: fifoMap } = autoDistributePedimentosFifo(sortedPools, requestedQty);
+      const { allocationsById: fifoMap } = autoDistributePedimentosFifo(orderedPools, requestedQty);
       emitChange(fifoMap, 'auto');
       return;
     }
     if (nextMode === 'mixed') {
       const hasAny = Object.values(allocationsById || {}).some((v) => Number(v) > 0);
       if (!hasAny) {
-        const { allocationsById: fifoMap } = autoDistributePedimentosFifo(sortedPools, requestedQty);
+        const { allocationsById: fifoMap } = autoDistributePedimentosFifo(orderedPools, requestedQty);
         emitChange(fifoMap, 'mixed');
         return;
       }
@@ -102,18 +141,18 @@ export default function PedimentoAllocationPicker({
       const parsed = Number(rawVal);
       next[key] = Number.isFinite(parsed) ? parsed : rawVal;
     }
-    const nextMode = mode === 'auto' ? 'mixed' : mode;
+    const nextMode = datesConfirmed ? (mode === 'auto' ? 'mixed' : mode) : 'manual';
     emitChange(next, nextMode);
   };
 
   const handleAutocompleteRemaining = () => {
-    if (effectiveReadOnly) return;
+    if (effectiveReadOnly || !datesConfirmed) return;
     let remaining = Number(requestedQty) - validation.assignedTotal;
     if (!Number.isSafeInteger(remaining) || remaining <= 0) return;
 
     const next = { ...(allocationsById || {}) };
     // Pass 1: preserve operator's manually entered rows by filling untouched (0/empty) rows oldest-first
-    for (const pool of sortedPools) {
+    for (const pool of orderedPools) {
       if (remaining <= 0) break;
       const key = String(pool.id);
       const current = Math.max(0, Math.floor(Number(next[key] || 0)));
@@ -125,7 +164,7 @@ export default function PedimentoAllocationPicker({
       remaining -= add;
     }
     // Pass 2: if still short, top up remaining capacity on partially-filled rows oldest-first
-    for (const pool of sortedPools) {
+    for (const pool of orderedPools) {
       if (remaining <= 0) break;
       const key = String(pool.id);
       const current = Math.max(0, Math.floor(Number(next[key] || 0)));
@@ -149,7 +188,7 @@ export default function PedimentoAllocationPicker({
     const targetVal = Math.min(avail, neededForRow);
     const next = { ...(allocationsById || {}), [key]: targetVal };
     if (targetVal === 0) delete next[key];
-    emitChange(next, mode === 'auto' ? 'mixed' : mode);
+    emitChange(next, datesConfirmed ? (mode === 'auto' ? 'mixed' : mode) : 'manual');
   };
 
   const handleClear = () => {
@@ -179,7 +218,7 @@ export default function PedimentoAllocationPicker({
             </p>
           </div>
 
-          {!effectiveReadOnly && (
+          {!effectiveReadOnly && datesConfirmed ? (
             <div className="flex items-center gap-1 bg-white border border-slate-200 p-1 rounded-xl">
               {[
                 { id: 'auto', label: 'Automática (FIFO)' },
@@ -200,7 +239,11 @@ export default function PedimentoAllocationPicker({
                 </button>
               ))}
             </div>
-          )}
+          ) : !effectiveReadOnly && !datesConfirmed ? (
+            <span className="px-2.5 py-1 rounded-xl bg-amber-50 border border-amber-200 text-amber-950 text-[11px] font-extrabold">
+              Selección manual · Orden por ID (sin fecha documental para FIFO)
+            </span>
+          ) : null}
         </div>
 
         {/* Permanent Requested / Assigned / Pending Counter Bar */}
@@ -292,25 +335,43 @@ export default function PedimentoAllocationPicker({
         </div>
       ) : (
         <div className="p-4 space-y-3">
+          {lockedReservation && (
+            <div className="p-3 rounded-xl bg-indigo-50 border border-indigo-200 text-indigo-950 flex items-center gap-2 font-semibold">
+              <Lock className="w-4 h-4 text-indigo-700 shrink-0" />
+              <span>Reserva documental previa activa: no reasignar saldos mientras permanezca vigente.</span>
+            </div>
+          )}
+
+          {blockedReason && (
+            <div role="alert" className="p-3 rounded-xl bg-amber-50 border border-amber-300 text-amber-950 flex items-center gap-2 font-semibold">
+              <AlertTriangle className="w-4 h-4 text-amber-700 shrink-0" />
+              <span>{blockedReason}</span>
+            </div>
+          )}
+
           {/* Quick Action Buttons */}
           {!effectiveReadOnly && (
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex flex-wrap items-center gap-1.5">
-                <button
-                  type="button"
-                  onClick={handleRedistributeFifo}
-                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-800 font-extrabold text-[11px] border-none cursor-pointer"
-                >
-                  <RotateCcw className="w-3.5 h-3.5" /> Redistribuir (FIFO)
-                </button>
-                <button
-                  type="button"
-                  disabled={validation.pendingQty <= 0}
-                  onClick={handleAutocompleteRemaining}
-                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-[#6a9a04]/15 hover:bg-[#6a9a04]/25 text-[#4a6c03] font-extrabold text-[11px] border-none cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
-                >
-                  <Wand2 className="w-3.5 h-3.5" /> Autocompletar restante
-                </button>
+                {datesConfirmed && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={handleRedistributeFifo}
+                      className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-800 font-extrabold text-[11px] border-none cursor-pointer"
+                    >
+                      <RotateCcw className="w-3.5 h-3.5" /> Redistribuir (FIFO)
+                    </button>
+                    <button
+                      type="button"
+                      disabled={validation.pendingQty <= 0}
+                      onClick={handleAutocompleteRemaining}
+                      className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-[#6a9a04]/15 hover:bg-[#6a9a04]/25 text-[#4a6c03] font-extrabold text-[11px] border-none cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+                    >
+                      <Wand2 className="w-3.5 h-3.5" /> Autocompletar restante
+                    </button>
+                  </>
+                )}
                 <button
                   type="button"
                   onClick={handleClear}
@@ -321,18 +382,29 @@ export default function PedimentoAllocationPicker({
               </div>
               <span className="text-[11px] text-slate-500">
                 Total disponible documental:{' '}
-                <strong className="font-mono text-slate-900">{fmtInt(validation.totalAvailable)}</strong> {unitLabel}
+                <strong className="font-mono text-slate-900">
+                  {fmtInt(serverAvailableTotal !== null ? serverAvailableTotal : validation.totalAvailable)}
+                </strong>{' '}
+                {unitLabel}
+                {serverAvailableTotal !== null && canLoadMore && (
+                  <span className="text-slate-400"> (cargados en página: {fmtInt(validation.totalAvailable)})</span>
+                )}
               </span>
             </div>
           )}
 
           {/* Pedimentos Table (modeled on ERP reference + portal UX) */}
-          {sortedPools.length === 0 ? (
+          {loading && orderedPools.length === 0 ? (
+            <div className="p-6 text-center rounded-xl border border-slate-200 bg-slate-50 text-slate-600 font-bold">
+              <Loader2 className="w-5 h-5 animate-spin inline mr-2 text-[#6a9a04]" />
+              Consultando saldos documentales habilitados...
+            </div>
+          ) : orderedPools.length === 0 ? (
             <div className="p-6 text-center rounded-xl border border-dashed border-rose-300 bg-rose-50/60 text-rose-900 space-y-1">
               <AlertTriangle className="w-5 h-5 text-rose-600 mx-auto" />
               <p className="font-extrabold">Sin pedimentos con disponibilidad documental para {sku}</p>
               <p className="text-[11px] text-rose-800">
-                No es posible timbrar partidas importadas sin respaldo de pedimento disponible.
+                Sin corte documental conciliado/activado o sin saldo habilitado para esta selección. No descuenta inventario físico.
               </p>
             </div>
           ) : (
@@ -340,8 +412,8 @@ export default function PedimentoAllocationPicker({
               <table className="w-full text-xs text-left border-collapse">
                 <thead>
                   <tr className="bg-slate-50 border-b border-slate-200 text-[10px] font-extrabold uppercase tracking-wider text-slate-400">
-                    <th className="py-2 px-3">Pedimento (SAT)</th>
-                    <th className="py-2 px-3">Fecha</th>
+                    <th className="py-2 px-3">Pedimento (SAT) / Saldo ID</th>
+                    <th className="py-2 px-3">{datesConfirmed ? 'Fecha' : 'Código / Unidad'}</th>
                     <th className="py-2 px-3 text-right">Disponible</th>
                     <th className="py-2 px-3 text-right">Asignar</th>
                     <th className="py-2 px-3 text-right">Restante</th>
@@ -349,28 +421,41 @@ export default function PedimentoAllocationPicker({
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
-                  {sortedPools.map((pool) => {
+                  {orderedPools.map((pool) => {
                     const key = String(pool.id);
                     const rawVal = allocationsById?.[key] ?? '';
                     const assignedNum = rawVal === '' ? 0 : Number(rawVal);
                     const avail = Math.max(0, Math.floor(Number(pool.available || 0)));
                     const exceeds = Number.isFinite(assignedNum) && assignedNum > avail;
                     const remaining = Number.isFinite(assignedNum) ? Math.max(0, avail - assignedNum) : avail;
+                    const isShared = Boolean(pool.shared || pool.sharedFamily);
 
                     return (
                       <tr key={key} className={assignedNum > 0 ? 'bg-emerald-50/30' : 'hover:bg-slate-50/60'}>
                         <td className="py-2 px-3 whitespace-nowrap">
-                          <p className="font-mono font-black text-slate-900 whitespace-pre">
-                            {formatSatPedimento(pool.number)}
-                          </p>
-                          {pool.sharedFamily && (
-                            <span className="inline-block mt-0.5 px-1.5 py-0.5 rounded bg-purple-100 text-purple-800 text-[9px] font-extrabold">
-                              Saldo compartido {pool.familyCode ? `· ${pool.familyCode}` : ''}
+                          <div className="flex items-center gap-1.5 flex-wrap">
+                            <p className="font-mono font-black text-slate-900 whitespace-pre">
+                              {formatSatPedimento(pool.number)}
+                            </p>
+                            <span className="px-1.5 py-0.5 rounded bg-slate-100 text-slate-600 font-mono text-[9px] font-bold">
+                              ID #{key}
                             </span>
-                          )}
+                          </div>
+                          <div className="flex items-center gap-1.5 flex-wrap mt-0.5">
+                            {isShared && (
+                              <span className="inline-block px-1.5 py-0.5 rounded bg-purple-100 text-purple-800 text-[9px] font-extrabold">
+                                Saldo compartido {pool.familyCode || pool.code ? `· ${pool.familyCode || pool.code}` : ''}
+                              </span>
+                            )}
+                            {Number(pool.usedElsewhere || 0) > 0 && (
+                              <span className="inline-block px-1.5 py-0.5 rounded bg-sky-100 text-sky-900 text-[9px] font-bold">
+                                -{fmtInt(pool.usedElsewhere)} en otra partida
+                              </span>
+                            )}
+                          </div>
                         </td>
                         <td className="py-2 px-3 font-mono text-slate-600 whitespace-nowrap">
-                          {pool.date || '—'}
+                          {datesConfirmed ? pool.date || '—' : `${pool.code || '—'} · ${pool.unit || unitLabel}`}
                         </td>
                         <td className="py-2 px-3 text-right font-mono font-bold text-slate-800 whitespace-nowrap">
                           {fmtInt(avail)}
@@ -418,7 +503,7 @@ export default function PedimentoAllocationPicker({
                 <tfoot>
                   <tr className="border-t border-slate-200 bg-slate-50/80 font-mono font-black text-slate-900">
                     <td className="py-2 px-3" colSpan={2}>
-                      Total
+                      Total {canLoadMore ? '(página cargada)' : ''}
                     </td>
                     <td className="py-2 px-3 text-right">{fmtInt(validation.totalAvailable)}</td>
                     <td className="py-2 px-3 text-right">{fmtInt(validation.assignedTotal)}</td>
@@ -429,6 +514,19 @@ export default function PedimentoAllocationPicker({
                   </tr>
                 </tfoot>
               </table>
+              {canLoadMore && onLoadMore && (
+                <div className="p-2.5 bg-slate-50 border-t border-slate-200 flex items-center justify-center">
+                  <button
+                    type="button"
+                    disabled={loading}
+                    onClick={onLoadMore}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-white hover:bg-slate-100 border border-slate-200 text-slate-700 font-extrabold text-[11px] cursor-pointer disabled:opacity-50"
+                  >
+                    {loading ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <ChevronDown className="w-3.5 h-3.5" />}
+                    <span>Cargar más saldos documentales</span>
+                  </button>
+                </div>
+              )}
             </div>
           )}
         </div>

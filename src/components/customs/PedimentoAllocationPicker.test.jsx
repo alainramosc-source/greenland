@@ -81,4 +81,55 @@ describe('PedimentoAllocationPicker (reusable Remisión & Facturación component
     expect(screen.getAllByText(/Sin doble descuento/i).length).toBe(2);
     expect(screen.queryByText(/Redistribuir/i)).toBeNull();
   });
+
+  test('Entrega 04: server pools without documentary dates enforce manual selection, show textual pool IDs, paginate, and block mixed procedencia', () => {
+    const onLoadMore = jest.fn();
+    const serverPools = [
+      { id: '15', number: '261600000000001', date: null, unit: 'PZA', code: 'FAM-X', shared: true, available: 13 },
+      { id: '23', number: '261600000000002', date: null, unit: 'PZA', code: 'FAM-X', shared: true, available: 87 },
+    ];
+
+    const { rerender } = render(
+      <PedimentoAllocationPicker
+        sku="SKU-IMP"
+        description="Producto importado"
+        unitKey="H87"
+        procedencia="imported"
+        requestedQty={100}
+        pools={serverPools}
+        allocationsById={{ '15': 13, '23': 87 }}
+        mode="manual"
+        hasConfirmedDates={false}
+        serverAvailableTotal={250}
+        canLoadMore={true}
+        onLoadMore={onLoadMore}
+      />
+    );
+
+    // FIFO controls hidden when no confirmed documentary date exists
+    expect(screen.queryByText(/Redistribuir \(FIFO\)/i)).toBeNull();
+    expect(screen.getByText(/Selección manual · Orden por ID/i)).toBeTruthy();
+    expect(screen.getByText('ID #15')).toBeTruthy();
+    expect(screen.getByText('ID #23')).toBeTruthy();
+    expect(screen.getAllByText(/Saldo compartido · FAM-X/i).length).toBe(2);
+    expect(screen.getByText('250')).toBeTruthy();
+
+    fireEvent.click(screen.getByText(/Cargar más saldos documentales/i));
+    expect(onLoadMore).toHaveBeenCalledTimes(1);
+
+    // Mixed procedencia is blocked explicitly
+    rerender(
+      <PedimentoAllocationPicker
+        sku="SKU-MIX"
+        description="Producto mixto"
+        unitKey="H87"
+        procedencia="mixed"
+        requestedQty={10}
+        pools={serverPools}
+        allocationsById={{}}
+        hasConfirmedDates={false}
+      />
+    );
+    expect(screen.getAllByRole('alert')[0].textContent).toMatch(/procedencia mixta/i);
+  });
 });
