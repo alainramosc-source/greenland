@@ -1,18 +1,1 @@
-{
-  "framework": "nextjs",
-  "crons": [
-    {
-      "path": "/api/contabilidad/banxico",
-      "schedule": "15 13,22 * * *"
-    },
-    {
-      "path": "/api/inbox/push/dispatch",
-      "schedule": "*/5 * * * *"
-    },
-    {
-      "path": "/api/inbox/followup",
-      "schedule": "*/5 * * * *"
-    }
-  ],
-  "buildCommand": "npm run build && node scripts/cfdi-preview-check.mjs"
-}
+{"framework":"nextjs","buildCommand":"node scripts/cfdi-preview-check.mjs && npm run build"}

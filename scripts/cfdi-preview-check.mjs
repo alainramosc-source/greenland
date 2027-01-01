@@ -1,28 +1,15 @@
-// Only for the isolated review branch. No real customer, email, invoice or stored PDF.
-import {createSyntheticCfdiPreviewData,autoDistributePedimentosFifo} from '../src/lib/accounting-cfdi.mjs';
-import {testInvoice} from '../src/lib/facturapi-test.mjs';
-
-if(process.env.VERCEL_ENV==='preview' && process.env.VERCEL_GIT_COMMIT_REF==='preview/cfdi-test-01'){
-  const key=process.env.FACTURAPI_TEST_KEY;
-  if(!/^sk_test_[a-zA-Z0-9_-]+$/.test(key||''))console.log('CFDI_PREVIEW missing_test_key');
-  else {
-    const seed=createSyntheticCfdiPreviewData();
-    const lines=[100,25].map((quantity,i)=>{
-      const product=seed.products[i];
-      const {allocationsById}=autoDistributePedimentosFifo(seed.availablePoolsBySku[product.sku],quantity);
-      return {...product,quantity,allocationsById,discount:0,ret_isr_rate:0,ret_iva_rate:0};
-    });
-    const payload=testInvoice({clientId:seed.clients[1].id,seriesId:seed.series[0].id,payment_method:'PUE',
-      payment_form:'03',use:'G01',currency:'MXN',lines});
-    try{
-      const res=await fetch('https://www.facturapi.io/v2/invoices/preview/pdf',{
-        method:'POST',redirect:'error',signal:AbortSignal.timeout(20000),
-        headers:{Authorization:'Bearer '+key,'Content-Type':'application/json',Accept:'application/pdf'},
-        body:JSON.stringify(payload)
-      });
-      const bytes=Buffer.from(await res.arrayBuffer());
-      const ok=res.ok&&bytes.subarray(0,5).toString()==='%PDF-'&&bytes.includes(Buffer.from('%%EOF'));
-      console.log('CFDI_PREVIEW',res.status,ok?'PDF_OK':'NO_PDF',ok?bytes.length:0);
-    }catch{console.log('CFDI_PREVIEW transport_error')}
-  }
+// Restricted to the isolated laboratory. Never print environment values.
+const env=process.env;
+const project='hkntbqletsdwvduutenq';
+const url='https://'+project+'.supabase.co';
+const verify=(ok,name)=>{if(!ok)throw Error('TEST preflight: '+name);console.log('TEST verified: '+name)};
+verify(env.VERCEL_ENV==='preview'&&env.VERCEL_GIT_COMMIT_REF==='preview/cfdi-test-01','branch');
+verify(env.NEXT_PUBLIC_SUPABASE_URL===url&&env.FACTURAPI_TEST_DATABASE===url,'database');
+verify(env.FACTURAPI_TEST_ISSUE==='enabled'&&/^sk_test_[a-zA-Z0-9_-]+$/.test(env.FACTURAPI_TEST_KEY||''),'TEST only');
+async function check(path,key,name){
+ const res=await fetch(url+path,{headers:{apikey:key,...(key.startsWith('eyJ')?{Authorization:'Bearer '+key}:{})},redirect:'error',signal:AbortSignal.timeout(12000)});
+ await res.body?.cancel();
+ verify(res.ok,name);
 }
+await check('/auth/v1/settings',env.NEXT_PUBLIC_SUPABASE_ANON_KEY,'client');
+await check('/auth/v1/admin/users?page=1&per_page=1',env.SUPABASE_SERVICE_ROLE_KEY,'server');
