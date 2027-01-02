@@ -8,7 +8,15 @@ export async function afterIssue(db,args,input,key,send=fetch){
       method,redirect:'error',cache:'no-store',signal:AbortSignal.timeout(14000),
       headers:{Authorization:'Bearer '+key,...(body?{'Content-Type':'application/json'}:{})},...(body?{body:JSON.stringify(body)}:{})
     });
-    if(!response.ok)throw Error();
+    if(!response.ok){
+      if(method==='POST'&&[400,422].includes(response.status)){
+        const e=await response.json();
+        return {warning:'Facturapi TEST '+response.status+' '+String(e.message||'').replace(/sk_\w+/g,'***').slice(0,220)};
+      }
+      throw Error();
+    }
+    if(suffix==='/preview/pdf')return {};
+    if(suffix.endsWith('/xml'))return response.text();
     return response.json();
   };
   const verify=x=>{
@@ -24,13 +32,27 @@ export async function afterIssue(db,args,input,key,send=fetch){
   };
   const external='rep-'+op;
   async function finish(rep,row){
+    if(rep?.warning)return rep;
     if(rep?.type!=='P'||rep.livemode!==false||rep.status!=='valid'||rep.external_id!==external||
        rep.customer?.tax_id!==job.invoice.customer.tax_id||!rep.id||!rep.uuid)throw Error();
     const p=rep.complements?.find(c=>c.type==='pago')?.data;
     const payment=Array.isArray(p)?p[0]:p;
     const doc=payment?.related_documents?.[0];
     if(doc?.uuid?.toLowerCase()!==uuid.toLowerCase()||Number(doc.amount)!==Number(row.amount)||
-      Number(doc.installment)!==row.n||payment.payment_form!==row.form)throw Error();
+      Number(doc.installment)!==row.n||payment.payment_form!==row.form){
+      if(!/^[\w-]+$/.test(rep.id))throw Error();
+      const xml=await call('/'+rep.id+'/xml','GET',null,true);
+      const only=(tag)=>{
+        const nodes=xml.match(new RegExp('<(?:[\\w-]+:)?'+tag+'\\s[^>]*>','g'));
+        if(nodes?.length!==1)throw Error();
+        return Object.fromEntries([...nodes[0].matchAll(/\s(\w+)="([^"]*)"/g)].map(m=>[m[1],m[2]]));
+      };
+      const rel=only('DoctoRelacionado');
+      if(only('TimbreFiscalDigital').UUID?.toLowerCase()!==rep.uuid.toLowerCase()||
+         only('Pago').FormaDePagoP!==row.form||rel.IdDocumento?.toLowerCase()!==uuid.toLowerCase()||
+         Number(rel.NumParcialidad)!==row.n||Number(rel.ImpPagado)!==Number(row.amount)||
+         Number(rel.ImpSaldoAnt)!==Number(row.prior))return {warning:'XML no coincide con el abono'};
+    }
     const stored=await ledger({action:'finish',id:rep.id,uuid:rep.uuid});
     return {uuid:stored.uuid};
   }
@@ -38,6 +60,12 @@ export async function afterIssue(db,args,input,key,send=fetch){
     const row=await ledger({action:'read'});
     if(row.uuid)return {uuid:row.uuid};
     const result=await call('?external_id='+encodeURIComponent(external)+'&limit=2','GET',null,true);
+    if(result.total_results===0){
+      const s=await call('/payment-summary?amount='+row.amount);
+      if(s.installment!==row.n||s.last_balance!==Number(row.prior)||s.uuid?.toLowerCase()!==uuid.toLowerCase())return {warning:'Saldo cambiado. No reenviar.'};
+      const draft=await call('/preview/pdf','POST',{type:'P',customer:job.invoice.customer,complements:[{type:'pago',data:[{date:row.paid_at,payment_form:row.form,related_documents:[s]}]}]},true);
+      return {warning:draft.warning||'Sin REP encontrado. Borrador aceptado.'};
+    }
     if(result.total_results!==1)throw Error();
     return finish(result.data[0],row);
   }

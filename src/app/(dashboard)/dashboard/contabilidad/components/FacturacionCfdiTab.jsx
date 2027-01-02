@@ -3622,6 +3622,7 @@ function TestFollowup({row,refresh}){
         body:JSON.stringify({action,request_id:row.request_id,amount,motive:reason,form,paid_at:date?new Date(date).toISOString():undefined,n:quote?.installment,prior:quote?.before,op:op||quote?.op,confirm_uuid:['rep_issue','cancel_test'].includes(action)?row.uuid:undefined})});
       if(res.status!==200)throw Error();
       const x=await res.json();
+      if(x.warning){setMessage(x.warning);return;}
       if(action==='rep_balance')setQuote({...x,op:crypto.randomUUID()});
       if(x.uuid){setMessage('REP TEST '+x.uuid);setQuote(null);setAmount('');return;}
       setMessage(action==='rep_balance'?'Parcialidad '+x.installment+' · Anterior $'+x.before.toFixed(2)+' · Restante $'+x.after.toFixed(2)+' MXN · Sin emitir':({
