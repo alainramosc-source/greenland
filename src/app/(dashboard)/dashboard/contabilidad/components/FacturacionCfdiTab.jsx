@@ -1,4 +1,5 @@
 'use client';
+import CardSettlement from './CardSettlement';
 import LabCardTicket from './LabCardTicket';
 import GlobalPosTest from './GlobalPosTest';
 import React, { useState, useMemo, useEffect, useCallback } from 'react';
@@ -1657,7 +1658,7 @@ export default function FacturacionCfdiTab({
           {[
             { id: 'remisiones', label: `Remisiones (${serverRemSummary?.total_count ?? (portalLab?0:billingCenter.remisiones.length)})`, icon: ClipboardList },
             { id: 'mostrador', label: `Mostrador (${serverPosSummary?.total_count ?? (portalLab?'…':billingCenter.posTickets.length)})`, icon: Store },
-            ...(portalLab && canCapture && actorId ? [{id:'global_pos',label:'Global POS TEST',icon:Store}] : []),
+            ...(portalLab && canCapture && actorId ? [{id:'global_pos',label:'Global POS TEST',icon:Store},{id:'card_match',label:'Conciliación TPV',icon:Store}] : []),
             { id: 'pro', label: `Consignación PRO (${billingCenter.proConsignment.length})`, icon: Warehouse },
             { id: 'nueva', label: 'Nueva Factura CFDI 4.0', icon: FilePlus2 },
             { id: 'historial', label: `Historial (${history.length})`, icon: History },
@@ -1742,6 +1743,7 @@ export default function FacturacionCfdiTab({
         />
       )}
 
+      {portalLab && canCapture && actorId && subView==='card_match' && <CardSettlement key={issueScope} canApprove={canApprove}/>}
       {portalLab && canCapture && actorId && subView==='global_pos' && <GlobalPosTest key={issueScope} scope={issueScope}
           series={serverSeriesMode ? activeSeries.find(s=>s.type==='I') : null}
           issue={onIssueTestCfdi} download={handleDownloadTestFile}

@@ -1,0 +1,30 @@
+import React from 'react';
+import {render,screen,fireEvent,waitFor} from '@testing-library/react';
+import CardSettlement from './CardSettlement';
+const mockRpc=jest.fn();
+jest.mock('@/utils/supabase/client',()=>({createClient:()=>({rpc:mockRpc})}));
+const data={pending:2,amount:464,settled:0,items:[{id:'a',folio:'A1',form:'04',amount:174},{id:'b',folio:'B1',form:'28',amount:290}]};
+beforeEach(()=>mockRpc.mockReset().mockResolvedValue({data}));
+const change=(label,value)=>fireEvent.change(screen.getByLabelText(label),{target:{value}});
+test('compares exact cents, requires confirmation after any change and matches both cards',async()=>{
+ render(<CardSettlement canApprove/>);
+ fireEvent.click(await screen.findByLabelText('A1'));
+ fireEvent.click(screen.getByLabelText('B1'));
+ change('Fecha del abono','2027-01-03');change('Referencia del depósito','DEP-001');
+ change('Comisión sin IVA','10');change('IVA de comisión','1.60');change('Abono bancario','452.41');
+ const box=screen.getByLabelText(/Confirmo/);
+ expect(box.disabled).toBe(true);
+ change('Abono bancario','452.40');fireEvent.click(box);
+ expect(box.checked).toBe(true);
+ change('Referencia del depósito','DEP-002');expect(box.checked).toBe(false);
+ fireEvent.click(box);fireEvent.click(screen.getByText('Conciliar depósito TEST'));
+ await screen.findByText(/Depósito conciliado/);
+ expect(mockRpc).toHaveBeenCalledWith('lab_card_match',expect.objectContaining({p_tickets:['a','b'],p_net:'452.40',p_ref:'DEP-002'}));
+});
+test('capture without approval can append voucher with leading zeroes but cannot match',async()=>{
+ render(<CardSettlement canApprove={false}/>);
+ await screen.findByText('A1');
+ expect(screen.queryByRole('checkbox')).toBeNull();
+ change('Voucher A1','001234');fireEvent.click(screen.getAllByText('Guardar')[0]);
+ await waitFor(()=>expect(mockRpc).toHaveBeenCalledWith('lab_card_reference',{p_id:'a',p_voucher:'001234'}));
+});
