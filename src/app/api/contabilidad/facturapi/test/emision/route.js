@@ -23,7 +23,7 @@ export async function POST(req){
     input=JSON.parse(Buffer.concat(chunks).toString());
   }catch{return reply(400,{error:'JSON inválido'});}
   if(!/^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(input?.request_id)||
-    !['issue','status','preview_global','pdf','xml','zip'].includes(input.action))return reply(422,{error:'Acción o identificador inválidos'});
+    !['issue','status','retry_global','preview_global','pdf','xml','zip'].includes(input.action))return reply(422,{error:'Acción o identificador inválidos'});
   let actor;
   try{
     const db=await createClient();
@@ -50,10 +50,11 @@ export async function POST(req){
         'Content-Disposition':'attachment; filename="TEST-'+data.uuid+'.'+input.action+'"'}});
     }catch{return reply(502,{error:'No se pudo descargar el archivo TEST'});}
   }
-  if(input.action==='issue'&&input.confirm_test!==true)return reply(422,{error:'Confirma la emisión TEST'});
+  const retry=input.action==='retry_global';
+  if((retry||input.action==='issue')&&input.confirm_test!==true)return reply(422,{error:'Confirma la emisión TEST'});
   const {payment_method,payment_form,use}=input;
   try{
-    const lookup=input.action==='status'||input.action==='preview_global';
+    const lookup=retry||input.action==='status'||input.action==='preview_global';
     const {data:job,error}=lookup?await db.rpc('billing_test_lookup',args):await db.rpc('billing_test_dispatch',{...args,p_options:{payment_method,payment_form,use}});
     if(error)return error.code==='P0001'||error.code==='P0002'?reply(409,{error:'Revisa reserva, serie y condiciones TEST'}):pending();
     if(lookup&&!job)return reply(404,{error:'Sin envío registrado para este usuario. Verifica la reserva antes de emitir.'});
@@ -61,10 +62,20 @@ export async function POST(req){
     const explain=message=>reply(202,{state:'uncertain',message});
     if(input.action==='preview_global'){
       if(job.receipt||!job.invoice?.global)return reply(409,{error:'Solo global pendiente'});
-      return explain(await pac.previewGlobal(job.invoice));
+      const preview=await pac.previewGlobal(job.invoice);
+      return preview===true?reply(202,{state:'uncertain',preview_ok:true,message:'Vista previa aceptada. Esto no confirma emisión.'}):explain(preview);
     }
-    let reason;
-    const result=job.receipt?null:await pac.resolve(job,message=>{reason=message});
+    let reason,empty=false;
+    let result=job.receipt?null:await pac.resolve(job,(message,missing)=>{reason=message;empty=missing===true});
+    if(retry && !job.receipt && !result && empty){
+      if(job.invoice?.global?.periodicity!=='04')return reply(409,{error:'Solo global mensual TEST'});
+      const preview=await pac.previewGlobal(job.invoice);
+      if(preview!==true)return explain(preview);
+      const claim=await db.rpc('lab_claim_global_recovery',args);
+      if(claim.error||claim.data!==true)return explain('No se autorizó otro envío. Usa Consultar resultado.');
+      reason=null;
+      result=await pac.resolve({...job,send:true},message=>{reason=message});
+    }
     if(!result&&!job.receipt)return reason?explain(reason):pending();
     const {data,error:failed}=await db.rpc('billing_test_receipt',{...args,p_result:result});
     if(failed||!data?.uuid)return explain('Se encontró un comprobante pero no se pudo confirmar su registro local. Conserva la reserva.');

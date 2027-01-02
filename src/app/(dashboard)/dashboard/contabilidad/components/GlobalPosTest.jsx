@@ -18,6 +18,7 @@ export default function GlobalPosTest({scope,series,issue,download,onDone}){
  const [month,setMonth]=useState(()=>{const p=deriveGlobalPeriodFromTickets();return p.year+'-'+p.month});
  const [review,setReview]=useState(null),[busy,setBusy]=useState(false),[error,setError]=useState('');
  const [confirmed,confirm]=useState(false),[pages,setPages]=useState([null]),[receipt,setReceipt]=useState(null);
+ const [validated,validate]=useState(false);
  const lock=useRef(false);
  useEffect(()=>{
   try{const saved=JSON.parse(localStorage.getItem(key));if(saved){setJob(saved);setMonth(saved.period)}setReady(true)}
@@ -41,9 +42,10 @@ export default function GlobalPosTest({scope,series,issue,download,onDone}){
   let result;try{ result=await call({p_period:next.period,p_request:next.id,p_series:next.series,p_snapshot:next.snapshot}); }catch(e){if(e.rejected){localStorage.removeItem(key);setJob(null);setReview(null)}throw e}
   persist({...next,phase:result.state==='reserved'?'reserved':'status'});
  })}
- function send(check){return run(async()=>{
+ function send(check,retry=false){return run(async()=>{
   const args={request_id:job.id,action:check?'status':'issue',payment_method:'PUE',payment_form:job.form,use:'S01'};
   if(!check){if(!confirmed||job.phase!=='reserved')return;args.confirm_test=true;persist({...job,phase:'status'})}
+  if(retry){if(!validated||!confirmed)return;args.action='retry_global';args.confirm_test=true;validate(false);confirm(false)}
   const res=await issue(args);
   if(!res.ok)throw Error(res.error||'Resultado pendiente. Consulta de nuevo.');
   setReceipt(res.data);localStorage.removeItem(key);onDone(job.id,res.data);
@@ -73,11 +75,16 @@ export default function GlobalPosTest({scope,series,issue,download,onDone}){
    </>:<><button className={btn} disabled={busy} onClick={()=>send(true)}>Consultar resultado</button>
     <button className={btn} disabled={busy} onClick={()=>run(async()=>{
       const response=await issue({action:'preview_global',request_id:job.id});
+      validate(response.data?.preview_ok===true);confirm(false);
       setError(response.error||'Revisa el estado de la solicitud.');
-    })}>Validar borrador sin emitir</button></>}
+    })}>Validar borrador sin emitir</button>
+    {validated&&<div className="mt-3 space-y-2">
+     <label className="block"><input type="checkbox" checked={confirmed} onChange={e=>confirm(e.target.checked)}/> Confirmo reintentar la global TEST con el mismo folio y la misma reserva</label>
+     <button className={btn} disabled={busy||!confirmed} onClick={()=>send(true,true)}>Reintentar global corregida · TEST</button>
+    </div>}</>}
   </div>}
   {receipt&&<div className="space-y-3"><p>Emitida TEST · {receipt.series}-{receipt.folio} · {receipt.uuid}</p>
    <button className={btn} onClick={()=>download(job.id,'zip',receipt.uuid)}>Descargar ZIP (XML + PDF)</button></div>}
-  {busy&&<p role="status">Procesando…</p>}{error&&<p role="alert" className="text-red-700">{error}</p>}
+  {busy&&<p role="status">Procesando…</p>}{error&&<p role="alert" className={validated?"text-emerald-800":"text-red-700"}>{error}</p>}
  </section>
 }

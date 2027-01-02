@@ -31,7 +31,7 @@ export function provider(key,send=fetch){
       const response=await call('/preview/pdf',invoice);
       if(!response.ok)return explain(response);
       const bytes=Buffer.from(await response.arrayBuffer());
-      return bytes.subarray(0,5).toString()==='%PDF-'?'Vista previa aceptada. Esto no confirma emisión.':'Respuesta sin PDF.';
+      return bytes.subarray(0,5).toString()==='%PDF-'?true:'Respuesta sin PDF.';
     },
     async resolve(job,report=()=>{}){
       if(job.receipt) return null;
@@ -39,8 +39,8 @@ export function provider(key,send=fetch){
         await call('?external_id='+encodeURIComponent(job.invoice.external_id)+'&limit=2');
       if(!response.ok){report(await explain(response));return null;}
       const body=await response.json();
-      if(job.send!==true && body.total_results===0){
-        report('Facturapi aún no devuelve comprobantes para esta solicitud. Conserva la reserva.');
+      if(job.send!==true && body.total_results===0 && Array.isArray(body.data) && body.data.length===0){
+        report('Facturapi aún no devuelve comprobantes para esta solicitud. Conserva la reserva.',true);
         return null;
       }
       report('La respuesta de Facturapi no coincide con la solicitud. Requiere revisión.');

@@ -95,3 +95,24 @@ test.each(['preview_global','issue'])('monthly global maps SAT 04 to month witho
  expect(JSON.parse(opts.body)).toEqual({...saved,global:{periodicity:'month',months:'01',year:2027}});
  expect(saved.global.periodicity).toBe('04');
 });
+const recoveryInvoice={...invoice,global:{periodicity:'04',months:'01',year:2027},idempotency_key:invoice.external_id,folio_number:7};
+test('corrected retry checks, previews, claims once and preserves folio and key',async()=>{
+ rpc.mockResolvedValueOnce({data:{send:false,invoice:recoveryInvoice}}).mockResolvedValueOnce({data:true}).mockResolvedValueOnce({data:result});
+ global.fetch.mockResolvedValueOnce(Response.json({total_results:0,data:[]})).mockResolvedValueOnce(new Response('%PDF-1.4')).mockResolvedValueOnce(Response.json(result));
+ expect((await run({action:'retry_global'})).status).toBe(200);
+ expect(rpc.mock.calls.map(c=>c[0])).toEqual(['billing_test_lookup','lab_claim_global_recovery','billing_test_receipt']);
+ expect(global.fetch.mock.calls.map(c=>c[1].method)).toEqual(['GET','POST','POST']);
+ expect(JSON.parse(global.fetch.mock.calls[2][1].body)).toEqual({...recoveryInvoice,global:{...recoveryInvoice.global,periodicity:'month'}});
+});
+test.each([{total_results:1,data:[result]},{total_results:0},{total_results:2,data:[]}])('never resends if lookup is not unequivocally empty',async body=>{
+ rpc.mockResolvedValueOnce({data:{send:false,invoice:recoveryInvoice}}).mockResolvedValueOnce({data:result});
+ global.fetch.mockResolvedValueOnce(Response.json(body));
+ await run({action:'retry_global'});
+ expect(global.fetch).toHaveBeenCalledTimes(1);
+});
+test('denied retry claim cannot issue',async()=>{
+ rpc.mockResolvedValueOnce({data:{send:false,invoice:recoveryInvoice}}).mockResolvedValueOnce({data:false});
+ global.fetch.mockResolvedValueOnce(Response.json({total_results:0,data:[]})).mockResolvedValueOnce(new Response('%PDF-1.4'));
+ expect((await run({action:'retry_global'})).status).toBe(202);
+ expect(global.fetch).toHaveBeenCalledTimes(2);
+});
