@@ -1,3 +1,4 @@
+import {zipSync} from 'fflate';
 import {createClient} from '@/utils/supabase/server';
 import {createClient as admin} from '@supabase/supabase-js';
 import {approvedOrigin} from '@/lib/accounting-origin.mjs';
@@ -22,7 +23,7 @@ export async function POST(req){
     input=JSON.parse(Buffer.concat(chunks).toString());
   }catch{return reply(400,{error:'JSON inválido'});}
   if(!/^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(input?.request_id)||
-    !['issue','status','pdf','xml'].includes(input.action))return reply(422,{error:'Acción o identificador inválidos'});
+    !['issue','status','pdf','xml','zip'].includes(input.action))return reply(422,{error:'Acción o identificador inválidos'});
   let actor;
   try{
     const db=await createClient();
@@ -34,11 +35,17 @@ export async function POST(req){
     {auth:{persistSession:false,autoRefreshToken:false}});
   const pac=provider(process.env.FACTURAPI_TEST_KEY);
   const args={p_actor:actor,p_request:input.request_id};
-  if(['pdf','xml'].includes(input.action)){
+  if(['pdf','xml','zip'].includes(input.action)){
     try{
       const {data,error}=await db.rpc('billing_test_receipt',args);
       if(error||!data?.id)return reply(404,{error:'Sin comprobante TEST confirmado'});
-      const bytes=await pac.file(data,input.action);
+      let bytes;
+      if(input.action==='zip'){
+        if(!/^[0-9a-f-]{36}$/i.test(data.uuid)) throw Error('UUID incorrecto');
+        const [xml,pdf]=await Promise.all(['xml','pdf'].map(format=>pac.file(data,format)));
+        const name='TEST-'+data.uuid;
+        bytes=zipSync({[name+'.xml']:xml,[name+'.pdf']:pdf},{level:0});
+      }else bytes=await pac.file(data,input.action);
       return new Response(bytes,{headers:{...headers,'Content-Type':'application/'+input.action,
         'Content-Disposition':'attachment; filename="TEST-'+data.uuid+'.'+input.action+'"'}});
     }catch{return reply(502,{error:'No se pudo descargar el archivo TEST'});}

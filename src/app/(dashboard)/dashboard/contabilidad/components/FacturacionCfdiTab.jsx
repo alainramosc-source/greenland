@@ -2288,6 +2288,18 @@ export default function FacturacionCfdiTab({
                                   ? 'Descargando PDF...'
                                   : 'Descargar PDF'}
                               </button>
+                              <button
+                                type="button"
+                                disabled={Boolean(downloadBusyKey)}
+                                onClick={() =>
+                                  handleDownloadTestFile(issueState.receipt.request_id, 'zip', issueState.receipt.uuid)
+                                }
+                                className="px-3 py-1.5 rounded-xl bg-slate-900 hover:bg-[#598203] text-white font-extrabold border-none cursor-pointer disabled:opacity-45"
+                              >
+                                {downloadBusyKey === `${issueState.receipt.request_id}:zip`
+                                  ? 'Descargando PDF...'
+                                  : 'Descargar ZIP (XML + PDF)'}
+                              </button>
                               <span className="text-[10px] text-emerald-800">
                                 Si Chrome solicita confirmación al bajar el <code>.xml</code>, elige <strong>Conservar</strong>.
                               </span>
@@ -2590,6 +2602,14 @@ export default function FacturacionCfdiTab({
                                 className="px-2 py-1 rounded-lg bg-[#6a9a04] hover:bg-[#598203] text-white text-[10px] font-bold border-none cursor-pointer disabled:opacity-45"
                               >
                                 PDF
+                              </button>
+                              <button
+                                type="button"
+                                disabled={Boolean(downloadBusyKey)}
+                                onClick={() => handleDownloadTestFile(r.request_id, 'zip', r.uuid)}
+                                className="px-2 py-1 rounded-lg bg-slate-900 hover:bg-[#598203] text-white text-[10px] font-bold border-none cursor-pointer disabled:opacity-45"
+                              >
+                                ZIP
                               </button>
                             </div>
                           ) : (

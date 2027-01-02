@@ -1162,8 +1162,8 @@ export function useContabilidad() {
       if (!access.capture) {
         return { ok: false, error: 'Tu usuario no cuenta con permiso de captura contable.' };
       }
-      if (!['xml', 'pdf'].includes(format)) {
-        return { ok: false, error: 'Formato de descarga inválido (usa xml o pdf).' };
+      if (!['xml', 'pdf', 'zip'].includes(format)) {
+        return { ok: false, error: 'Formato de descarga inválido (usa xml, pdf o zip).' };
       }
       if (!requestId) {
         return { ok: false, error: 'Falta identificador original de solicitud (request_id).' };
@@ -1189,7 +1189,7 @@ export function useContabilidad() {
         }
         const ctype = res.headers.get('content-type')?.split(';')[0].trim().toLowerCase();
         const validMime =
-          format === 'pdf'
+          format === 'zip' ? ctype === 'application/zip' : format === 'pdf'
             ? ctype === 'application/pdf'
             : ctype === 'application/xml' || ctype === 'text/xml';
         if (!validMime) {
@@ -1197,7 +1197,7 @@ export function useContabilidad() {
         }
         const bytes = await res.arrayBuffer();
         const blob = new Blob([bytes], {
-          type: format === 'xml' ? 'text/xml;charset=utf-8' : 'application/pdf',
+          type: format === 'xml' ? 'text/xml;charset=utf-8' : ctype,
         });
         const disp = res.headers.get('content-disposition') || '';
         const matchName = disp.match(/filename="([^"]+)"/i);

@@ -16,6 +16,7 @@
     "@supabase/ssr": "^0.8.0",
     "@supabase/supabase-js": "^2.97.0",
     "exceljs": "^4.4.0",
+    "fflate": "0.8.2",
     "file-saver": "^2.0.5",
     "html5-qrcode": "^2.3.8",
     "jsbarcode": "^3.12.3",
