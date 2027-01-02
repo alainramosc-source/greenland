@@ -23,7 +23,7 @@ export async function POST(req){
     input=JSON.parse(Buffer.concat(chunks).toString());
   }catch{return reply(400,{error:'JSON inválido'});}
   if(!/^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(input?.request_id)||
-    !['issue','status','pdf','xml','zip'].includes(input.action))return reply(422,{error:'Acción o identificador inválidos'});
+    !['issue','status','preview_global','pdf','xml','zip'].includes(input.action))return reply(422,{error:'Acción o identificador inválidos'});
   let actor;
   try{
     const db=await createClient();
@@ -53,15 +53,21 @@ export async function POST(req){
   if(input.action==='issue'&&input.confirm_test!==true)return reply(422,{error:'Confirma la emisión TEST'});
   const {payment_method,payment_form,use}=input;
   try{
-    const lookup=input.action==='status';
+    const lookup=input.action==='status'||input.action==='preview_global';
     const {data:job,error}=lookup?await db.rpc('billing_test_lookup',args):await db.rpc('billing_test_dispatch',{...args,p_options:{payment_method,payment_form,use}});
     if(error)return error.code==='P0001'||error.code==='P0002'?reply(409,{error:'Revisa reserva, serie y condiciones TEST'}):pending();
     if(lookup&&!job)return reply(404,{error:'Sin envío registrado para este usuario. Verifica la reserva antes de emitir.'});
     if(lookup&&job.send!==false)return pending();
-    const result=job.receipt?null:await pac.resolve(job);
-    if(!result&&!job.receipt)return pending();
+    const explain=message=>reply(202,{state:'uncertain',message});
+    if(input.action==='preview_global'){
+      if(job.receipt||!job.invoice?.global)return reply(409,{error:'Solo global pendiente'});
+      return explain(await pac.previewGlobal(job.invoice));
+    }
+    let reason;
+    const result=job.receipt?null:await pac.resolve(job,message=>{reason=message});
+    if(!result&&!job.receipt)return reason?explain(reason):pending();
     const {data,error:failed}=await db.rpc('billing_test_receipt',{...args,p_result:result});
-    if(failed||!data?.uuid)return pending();
+    if(failed||!data?.uuid)return explain('Se encontró un comprobante pero no se pudo confirmar su registro local. Conserva la reserva.');
     return reply(200,{state:'issued',test:true,uuid:data.uuid,series:data.series,folio:data.folio,
       customer_rfc:data.customer_rfc,customer_name:data.customer_name,gross:data.gross,confirmed_at:data.confirmed_at,pedimento_count:data.pedimento_count});
   }catch{return pending();}

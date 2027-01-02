@@ -74,3 +74,12 @@ test('ZIP refuses a mismatched XML instead of returning a partial archive',async
  global.fetch.mockResolvedValueOnce(new Response('<cfdi:Comprobante/>')).mockResolvedValueOnce(new Response('%PDF-1.4'));
  expect((await run({action:'zip'})).status).toBe(502);
 });
+
+test('global diagnostic can only preview a stored global, never dispatch it',async()=>{
+ rpc.mockResolvedValue({data:{send:false,invoice:{...invoice,global:{periodicity:'04'}}}});
+ global.fetch.mockResolvedValueOnce(Response.json({message:'Campo inválido'},{status:400}));
+ const response=await run({action:'preview_global'});
+ expect((await response.json()).message).toContain('Campo inválido');
+ expect(global.fetch.mock.calls[0][0]).toBe('https://www.facturapi.io/v2/invoices/preview/pdf');
+ expect(rpc.mock.calls.map(c=>c[0])).toEqual(['billing_test_lookup']);
+});

@@ -18,3 +18,6 @@ Propuesta pendiente de implementación para distribuidores. Separar solicitud in
 ## Alcance
 
 Solo Preview y greenland-test. El historial de prueba está limitado por usuario y empresa. Revisar la ficha de las cinco remisiones con sesión. La consulta de referencias distingue lo aplicado a cada pedido del importe completo del CFDI. Conservar paginación en servidor y totales completos. Pendientes de prueba o desarrollo la factura global con periodo correcto, autofactura, cancelaciones y complementos. Sin activación LIVE.
+## Terminal de Mostrador · decisión de Alain
+
+Banorte ya está contratada y Greenland tiene cuenta en ese banco. Pendiente confirmar modelo, modalidad de conexión y esquema de liquidación con el banco. Separar crédito (04) y débito (28) desde el cobro y conservar la referencia de autorización de la terminal. El banco de liquidación no convierte el cobro en transferencia. Conciliar importe bruto, comisiones y depósito por corte. No almacenar PAN completo, CVV ni NIP. No modificar POS de producción ni suponer conexión automática. Mantener separadas las reglas de distribuidores.

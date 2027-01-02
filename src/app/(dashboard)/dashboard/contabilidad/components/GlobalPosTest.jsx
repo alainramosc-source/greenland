@@ -70,7 +70,11 @@ export default function GlobalPosTest({scope,series,issue,download,onDone}){
    {job.phase==='preparing'?<button disabled={busy} className={btn} onClick={reserve}>Recuperar reserva con el mismo identificador</button>:job.phase==='reserved'?<>
     <label className="block"><input type="checkbox" checked={confirmed} onChange={e=>confirm(e.target.checked)}/> Confirmo emitir la global en Facturapi TEST, sin validez fiscal</label>
     <button className={btn} disabled={busy||!confirmed} onClick={()=>send(false)}>Emitir global TEST</button>
-   </>:<button className={btn} disabled={busy} onClick={()=>send(true)}>Consultar resultado</button>}
+   </>:<><button className={btn} disabled={busy} onClick={()=>send(true)}>Consultar resultado</button>
+    <button className={btn} disabled={busy} onClick={()=>run(async()=>{
+      const response=await issue({action:'preview_global',request_id:job.id});
+      setError(response.error||'Revisa el estado de la solicitud.');
+    })}>Validar borrador sin emitir</button></>}
   </div>}
   {receipt&&<div className="space-y-3"><p>Emitida TEST · {receipt.series}-{receipt.folio} · {receipt.uuid}</p>
    <button className={btn} onClick={()=>download(job.id,'zip',receipt.uuid)}>Descargar ZIP (XML + PDF)</button></div>}
