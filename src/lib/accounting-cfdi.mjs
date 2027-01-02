@@ -819,6 +819,7 @@ export const BILLING_PAYMENT_STATUS_META = {
 };
 
 export const BILLING_INVOICE_STATUS_META = {
+  external_invoiced: {code:'external_invoiced',label:'Externo · CONTPAQi',badge:'bg-indigo-50 text-indigo-800'},
   historical: { code: 'historical', label: 'Histórico (antes de corte)', badge: 'bg-purple-100 text-purple-900 border-purple-300' },
   preparing: { code: 'preparing', label: 'En preparación', badge: 'bg-slate-100 text-slate-700 border-slate-200' },
   review: { code: 'review', label: 'En revisión', badge: 'bg-rose-100 text-rose-900 border-rose-300' },
@@ -928,6 +929,10 @@ export function normalizeServerBillingOrigin(row = {}, warehousesById = {}) {
     source_type: row.source_type || 'order',
     pos_form: row.pos_form ?? null,
     channel: row.source_type === 'pos' ? 'pos' : 'orders',
+    invoice_request_status: row.invoice_request?.status,
+    clarification_reason: row.invoice_request?.reason,
+    clarification_owner: row.invoice_request?.owner,
+    invoice_request_revision: row.invoice_request?.revision || 0,
     order_id: row.source_id,
     source_id: row.source_id,
     order_folio: row.order_folio || String(row.source_id || '').slice(0, 8),

@@ -1,4 +1,5 @@
 'use client';
+import SourceRecords,{recordSource} from './SourceRecords';
 import CardSettlement from './CardSettlement';
 import LabCardTicket from './LabCardTicket';
 import GlobalPosTest from './GlobalPosTest';
@@ -1658,7 +1659,7 @@ export default function FacturacionCfdiTab({
           {[
             { id: 'remisiones', label: `Remisiones (${serverRemSummary?.total_count ?? (portalLab?0:billingCenter.remisiones.length)})`, icon: ClipboardList },
             { id: 'mostrador', label: `Mostrador (${serverPosSummary?.total_count ?? (portalLab?'…':billingCenter.posTickets.length)})`, icon: Store },
-            ...(portalLab && canCapture && actorId ? [{id:'global_pos',label:'Global POS TEST',icon:Store},{id:'card_match',label:'Conciliación TPV',icon:Store}] : []),
+            ...(portalLab && canCapture && actorId ? [{id:'global_pos',label:'Global POS TEST',icon:Store},{id:'external_pos',label:'Cotejo POS',icon:Store},{id:'card_match',label:'Conciliación TPV',icon:Store}] : []),
             { id: 'pro', label: `Consignación PRO (${billingCenter.proConsignment.length})`, icon: Warehouse },
             { id: 'nueva', label: 'Nueva Factura CFDI 4.0', icon: FilePlus2 },
             { id: 'historial', label: `Historial (${history.length})`, icon: History },
@@ -1701,6 +1702,11 @@ export default function FacturacionCfdiTab({
       {/* SUBVIEW 0: REMISIONES AUTOMÁTICAS DESDE PEDIDOS */}
       {subView === 'remisiones' && (
         <FacturacionRemisionesView portalLab={portalLab}
+          onSaveInvoiceRequest={portalLab && canCapture ? async (row,next)=>{
+            const result=await recordSource('order',row,next.revision||0,next);
+            if(result.ok)setServerRemisiones(prev=>prev?.map(r=>r.source_id===row.source_id?{...r,invoice_request_status:result.data.status,invoice_request_revision:result.data.revision,clarification_reason:result.data.reason,clarification_owner:result.data.owner}:r));
+            return result;
+          }:null}
           remisiones={serverRemisiones && !billingRpcPending ? serverRemisiones : portalLab ? [] : billingCenter.remisiones}
           clients={clients}
           serverMode={Boolean(serverRemisiones && !billingRpcPending)}
@@ -1743,6 +1749,10 @@ export default function FacturacionCfdiTab({
         />
       )}
 
+      {portalLab && canCapture && actorId && subView==='external_pos' &&
+        <SourceRecords key={issueScope} history={history} warehouses={warehousesById} load={onLoadBillingOrders}
+          onChange={()=>{setServerPosTickets(null);setServerPosSummary(null);setServerPosCursors([null])}}
+          onHistory={query=>{setHistPage(1);setHistType('ALL');setHistStatus('ALL');setHistSearch(query);setSubView('historial')}}/>}
       {portalLab && canCapture && actorId && subView==='card_match' && <CardSettlement key={issueScope} canApprove={canApprove}/>}
       {portalLab && canCapture && actorId && subView==='global_pos' && <GlobalPosTest key={issueScope} scope={issueScope}
           series={serverSeriesMode ? activeSeries.find(s=>s.type==='I') : null}

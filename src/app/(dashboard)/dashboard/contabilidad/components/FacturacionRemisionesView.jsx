@@ -845,15 +845,16 @@ export default function FacturacionRemisionesView({
                           {/* Solicitud de Factura y Aclaraciones (Pedidos · independiente de Cobranza y Saldo Facturable) */}
                           {(() => {
                             const reqState = invoiceRequestsByOrder[rem.order_id] || {
+                              revision: rem.invoice_request_revision||0,
                               status: rem.invoice_request_status || 'not_classified',
                               reason: rem.clarification_reason || '',
                               owner: rem.clarification_owner || '',
                             };
                             const alerts = detectOrderPaymentBillingAlerts(rem, reqState);
                             const updateReq = (patch) => {
-                              const next = { ...reqState, ...patch };
+                              const next = { ...reqState, ...patch, dirty:true, error:null };
                               setInvoiceRequestsByOrder((prev) => ({ ...prev, [rem.order_id]: next }));
-                              if (onSaveInvoiceRequest) onSaveInvoiceRequest(rem.order_id, next);
+
                             };
                             return (
                               <div className="p-3 rounded-xl bg-white border border-slate-200 space-y-2 text-xs">
@@ -865,7 +866,7 @@ export default function FacturacionRemisionesView({
                                       </p>
                                       {onSaveInvoiceRequest ? (
                                         <span className="px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-800 border border-emerald-200 text-[9px] font-extrabold">
-                                          Persistente
+                                          {reqState.dirty?'Cambios sin guardar':reqState.revision?'Guardado en TEST':'Sin registrar'}
                                         </span>
                                       ) : (
                                         <span className="px-1.5 py-0.5 rounded bg-amber-100 text-amber-900 border border-amber-300 text-[9px] font-extrabold">
@@ -880,7 +881,7 @@ export default function FacturacionRemisionesView({
                                   <select
                                     aria-label={`Estado de solicitud ${rem.order_folio}`}
                                     value={reqState.status}
-                                    onChange={(e) => updateReq({ status: e.target.value })}
+                                    disabled={!!reqState.busy} onChange={(e) => updateReq({ status: e.target.value })}
                                     className="px-2.5 py-1.5 rounded-xl border border-slate-200 bg-slate-50 text-xs font-bold text-slate-900"
                                   >
                                     {Object.values(DISTRIBUTOR_INVOICE_REQUEST_STATUS_META).map((m) => (
@@ -896,7 +897,7 @@ export default function FacturacionRemisionesView({
                                       type="text"
                                       aria-label={`Motivo aclaración ${rem.order_folio}`}
                                       value={reqState.reason}
-                                      onChange={(e) => updateReq({ reason: e.target.value })}
+                                      disabled={!!reqState.busy} onChange={(e) => updateReq({ reason: e.target.value })}
                                       placeholder="Motivo (ej. depósito de tercero, confirmar RFC receptor)..."
                                       className="px-2.5 py-1.5 rounded-xl border border-amber-300 bg-amber-50/40 text-xs"
                                     />
@@ -904,12 +905,21 @@ export default function FacturacionRemisionesView({
                                       type="text"
                                       aria-label={`Responsable aclaración ${rem.order_folio}`}
                                       value={reqState.owner}
-                                      onChange={(e) => updateReq({ owner: e.target.value })}
+                                      disabled={!!reqState.busy} onChange={(e) => updateReq({ owner: e.target.value })}
                                       placeholder="Responsable de seguimiento..."
                                       className="px-2.5 py-1.5 rounded-xl border border-amber-300 bg-amber-50/40 text-xs"
                                     />
                                   </div>
                                 )}
+                                {onSaveInvoiceRequest && reqState.dirty && <div>
+                                  <button type="button" className="bg-slate-900 text-white p-2 rounded-xl" disabled={reqState.busy} onClick={async()=>{
+                                    const id=rem.order_id;
+                                    setInvoiceRequestsByOrder(prev=>({...prev,[id]:{...reqState,busy:true}}));
+                                    const res=await onSaveInvoiceRequest(rem,reqState);
+                                    setInvoiceRequestsByOrder(prev=>({...prev,[id]:res.ok?res.data:{...reqState,busy:false,error:res.error}}));
+                                  }}>{reqState.busy?'Guardando…':'Guardar solicitud TEST'}</button>
+                                  {reqState.error&&<p role="alert">{reqState.error}</p>}
+                                </div>}
                                 {alerts.length > 0 && (
                                   <div className="p-2 rounded-lg bg-amber-50 border border-amber-200 text-amber-950 text-[11px] space-y-0.5">
                                     {alerts.map((al, i) => (

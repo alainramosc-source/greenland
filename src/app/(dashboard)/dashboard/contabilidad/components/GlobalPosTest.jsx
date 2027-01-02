@@ -4,7 +4,7 @@ import {deriveGlobalPeriodFromTickets} from '@/lib/accounting-cfdi.mjs';
 
 const money=n=>Number(n).toLocaleString('es-MX',{style:'currency',currency:'MXN'});
 const forms={'01':'01 · Efectivo','03':'03 · Transferencia','04':'04 · Tarjeta de crédito','28':'28 · Tarjeta de débito'};
-const reasons={eligible:'Incluido',invoiced:'Ya facturado',reserved:'Reservado',historical:'Histórico',partial:'Parcial'};
+const reasons={external_invoiced:'Facturado en CONTPAQi',review:'En revisión',eligible:'Incluido',invoiced:'Ya facturado',reserved:'Reservado',historical:'Histórico',partial:'Parcial'};
 const btn='rounded-xl bg-slate-900 px-4 py-2 text-white font-bold disabled:opacity-40';
 async function call(args){
  const {createClient}=await import('@/utils/supabase/client');
