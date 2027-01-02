@@ -1,4 +1,5 @@
 'use client';
+import GlobalPosTest from './GlobalPosTest';
 import React, { useState, useMemo, useEffect, useCallback } from 'react';
 import {
   AlertTriangle,
@@ -1591,7 +1592,7 @@ export default function FacturacionCfdiTab({
               <span className="text-[11px] font-bold text-indigo-800">Sin timbrado LIVE ni afectación a producción</span>
             </div>
             <p className="text-[11px] text-indigo-900 leading-relaxed">
-              Esta pantalla opera en ambiente aislado TEST. La emisión LIVE, factura global y autofactura permanecen deshabilitadas; producción e inventarios físicos no se modifican.
+              Esta pantalla opera en ambiente aislado TEST. La emisión LIVE y la autofactura permanecen deshabilitadas; producción e inventarios físicos no se modifican.
             </p>
           </div>
         </div>
@@ -1630,6 +1631,7 @@ export default function FacturacionCfdiTab({
           {[
             { id: 'remisiones', label: `Remisiones (${serverRemSummary?.total_count ?? (portalLab?0:billingCenter.remisiones.length)})`, icon: ClipboardList },
             { id: 'mostrador', label: `Mostrador (${serverPosSummary?.total_count ?? (portalLab?'…':billingCenter.posTickets.length)})`, icon: Store },
+            ...(portalLab && canCapture && actorId ? [{id:'global_pos',label:'Global POS TEST',icon:Store}] : []),
             { id: 'pro', label: `Consignación PRO (${billingCenter.proConsignment.length})`, icon: Warehouse },
             { id: 'nueva', label: 'Nueva Factura CFDI 4.0', icon: FilePlus2 },
             { id: 'historial', label: `Historial (${history.length})`, icon: History },
@@ -1712,9 +1714,14 @@ export default function FacturacionCfdiTab({
         />
       )}
 
+      {portalLab && canCapture && actorId && subView==='global_pos' && <GlobalPosTest key={issueScope} scope={issueScope}
+          series={serverSeriesMode ? activeSeries.find(s=>s.type==='I') : null}
+          issue={onIssueTestCfdi} download={handleDownloadTestFile}
+          onDone={(id,data)=>{setHistory(prev=>[{...data,id,request_id:id,issued_at:data.confirmed_at,total:data.gross,currency:"MXN",type:"I",status:"valid"},...prev.filter(h=>h.request_id!==id)]);setServerPosTickets(null);fetchServerSeriesPage({after:null});}}/>}
+
       {/* SUBVIEWS CANALES: MOSTRADOR / CONSIGNACIÓN PRO / COMPLEMENTOS PPD / NOTAS DE CRÉDITO */}
       {['mostrador', 'pro', 'complementos', 'notas_credito'].includes(subView) && (
-        <FacturacionCanalesView
+        <FacturacionCanalesView separateGlobal={portalLab}
           mode={subView}
           posTickets={serverPosTickets && !billingRpcPending ? serverPosTickets : portalLab ? [] : billingCenter.posTickets}
           posServerMode={Boolean(serverPosTickets && !billingRpcPending)}

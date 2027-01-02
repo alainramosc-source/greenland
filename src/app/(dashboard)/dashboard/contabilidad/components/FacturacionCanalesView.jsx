@@ -39,7 +39,7 @@ const fmtInt = (val) => {
  */
 export default function FacturacionCanalesView({
   mode = 'mostrador', // 'mostrador' | 'pro' | 'complementos' | 'notas_credito'
-  posTickets = [],
+  separateGlobal = false, posTickets = [],
   posServerMode = false,
   posLoading = false,
   posSummary = null,
@@ -160,7 +160,7 @@ export default function FacturacionCanalesView({
               </p>
             </div>
           </div>
-          <div className="flex flex-wrap items-center gap-2">
+          {separateGlobal ? <p>Para el cierre mensual abre <b>Global POS TEST</b>.</p> : <div className="flex flex-wrap items-center gap-2">
             <select
               aria-label="Mes Factura Global"
               value={globalMonth}
@@ -195,7 +195,7 @@ export default function FacturacionCanalesView({
               <Layers className="w-3.5 h-3.5" />
               <span>Factura Global ({selectedTickets.length} seleccionados)</span>
             </button>
-          </div>
+          </div>}
         </div>
 
         {globalError && (
@@ -261,7 +261,7 @@ export default function FacturacionCanalesView({
                       <tr key={tid} className="hover:bg-slate-50/60">
                         <td className="py-2.5 px-3">
                           <input
-                            type="checkbox"
+                            type="checkbox" hidden={separateGlobal}
                             aria-label={`Seleccionar ticket ${folio}`}
                             disabled={!selectable}
                             checked={selectedPosIds.has(tid)}
