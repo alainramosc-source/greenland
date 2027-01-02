@@ -52,5 +52,5 @@ test('two separate PPD payments settle balance, status never posts',async()=>{
   await expect(run(input)).rejects.toThrow();
  }
  expect(last_balance).toBe(0);
- expect(send.mock.calls.filter(([,o])=>o.method==='POST')).toHaveLength(2);
+ expect(send.mock.calls.filter(([,o])=>o.method==='POST'&&o.body.includes('external_id'))).toHaveLength(2);
 });

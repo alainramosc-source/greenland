@@ -24,7 +24,7 @@ export async function POST(req){
     input=JSON.parse(Buffer.concat(chunks).toString());
   }catch{return reply(400,{error:'JSON inválido'});}
   if(!/^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(input?.request_id)||
-    !['cancel_test','cancel_status','rep_balance','rep_issue','rep_status','issue','status','retry_global','preview_global','pdf','xml','zip'].includes(input.action))return reply(422,{error:'Acción o identificador inválidos'});
+    !['cancel_test','cancel_status','rep_balance','rep_issue','rep_status','rep_retry','issue','status','retry_global','preview_global','pdf','xml','zip'].includes(input.action))return reply(422,{error:'Acción o identificador inválidos'});
   let actor;
   try{
     const db=await createClient();
@@ -36,7 +36,7 @@ export async function POST(req){
     {auth:{persistSession:false,autoRefreshToken:false}});
   const pac=provider(process.env.FACTURAPI_TEST_KEY);
   const args={p_actor:actor,p_request:input.request_id};
-  if(['cancel_test','cancel_status','rep_balance','rep_issue','rep_status'].includes(input.action)){
+  if(['cancel_test','cancel_status','rep_balance','rep_issue','rep_status','rep_retry'].includes(input.action)){
     try{return reply(200,await afterIssue(db,args,input,process.env.FACTURAPI_TEST_KEY));}
     catch{return reply(409,{error:'Sin resultado confirmado TEST'});}
   }

@@ -31,6 +31,20 @@ export async function afterIssue(db,args,input,key,send=fetch){
     return saved.data;
   };
   const external='rep-'+op;
+  async function prepare(row,s){
+    const {uuid,amount,installment,last_balance,taxes}=s;
+    if(Number(amount)!==Number(row.amount)||s.currency!=='MXN')throw Error();
+    const doc={uuid,amount,installment,last_balance,taxes};
+    const payment={date:new Date(row.paid_at).toISOString(),payment_form:row.form,related_documents:[doc]};
+    let warning;
+    for(const data of [payment,[payment]]){
+      const body={type:'P',customer:job.invoice.customer,complements:[{type:'pago',data}]};
+      const preview=await call('/preview/pdf','POST',body,true);
+      if(!preview.warning)return {...body,external_id:external,idempotency_key:external};
+      warning=preview.warning;
+    }
+    return {warning};
+  }
   async function finish(rep,row){
     if(rep?.warning)return rep;
     if(rep?.type!=='P'||rep.livemode!==false||rep.status!=='valid'||rep.external_id!==external||
@@ -56,14 +70,19 @@ export async function afterIssue(db,args,input,key,send=fetch){
     const stored=await ledger({action:'finish',id:rep.id,uuid:rep.uuid});
     return {uuid:stored.uuid};
   }
-  if(input.action==='rep_status'){
+  if(['rep_status','rep_retry'].includes(input.action)){
     const row=await ledger({action:'read'});
     if(row.uuid)return {uuid:row.uuid};
     const result=await call('?external_id='+encodeURIComponent(external)+'&limit=2','GET',null,true);
     if(result.total_results===0){
       const s=await call('/payment-summary?amount='+row.amount);
       if(s.installment!==row.n||s.last_balance!==Number(row.prior)||s.uuid?.toLowerCase()!==uuid.toLowerCase())return {warning:'Saldo cambiado. No reenviar.'};
-      const draft=await call('/preview/pdf','POST',{type:'P',customer:job.invoice.customer,complements:[{type:'pago',data:[{date:row.paid_at,payment_form:row.form,related_documents:[s]}]}]},true);
+      const draft=await prepare(row,s);
+      if(input.action==='rep_retry'&&!draft.warning&&input.confirm_uuid===uuid){
+        const inv=verify(await call());
+        if(inv.status!=='valid'||inv.cancellation_status!=='none'||inv.payment_method!=='PPD')throw Error();
+        return finish(await call('','POST',draft,true),row);
+      }
       return {warning:draft.warning||'Sin REP encontrado. Borrador aceptado.'};
     }
     if(result.total_results!==1)throw Error();
@@ -81,9 +100,9 @@ export async function afterIssue(db,args,input,key,send=fetch){
       if(input.confirm_uuid!==uuid||input.n!==s.installment||input.prior!==s.last_balance||
         !['01','03','04','28'].includes(input.form)||!Number.isFinite(Date.parse(input.paid_at))||
         Date.parse(input.paid_at)>Date.now()||Date.parse(input.paid_at)<Date.parse(invoice.date))throw Error();
+      const body=await prepare({paid_at:input.paid_at,form:input.form,amount:a},s);
+      if(body.warning)return body;
       const row=await ledger({action:'reserve',amount:a,n:s.installment,prior:s.last_balance,form:input.form,paid_at:input.paid_at});
-      const body={type:'P',customer:job.invoice.customer,external_id:external,idempotency_key:external,
-        complements:[{type:'pago',data:[{date:row.paid_at,payment_form:row.form,related_documents:[s]}]}]};
       return finish(await call('','POST',body,true),row);
     }
     return {installment:s.installment,before:s.last_balance,after:Math.round((s.last_balance-a)*100)/100};
