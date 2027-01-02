@@ -1,0 +1,25 @@
+import React from 'react';
+import {render,screen,fireEvent} from '@testing-library/react';
+import LabCardTicket from './LabCardTicket';
+import PaymentPad from '../../venta-mostrador/components/PaymentPad';
+const mockRpc=jest.fn();
+jest.mock('@/utils/supabase/client',()=>({createClient:()=>({rpc:mockRpc})}));
+test.each([['Tarjeta de crédito','04'],['Tarjeta de débito','28']])('captura %s y conserva identificador tras pérdida de respuesta',async(method,form)=>{
+ const onSaved=jest.fn();
+ const pad=render(<PaymentPad setPaymentMethod={onSaved} saleTotal={58}/>);
+ fireEvent.click(screen.getByText(method));
+ expect(onSaved).toHaveBeenCalledWith(method);
+ pad.unmount();onSaved.mockClear();
+ mockRpc.mockReset().mockRejectedValueOnce(Error()).mockResolvedValueOnce({data:{folio:'TPV-TEST',form,total:58,product:'Mesa'}});
+ const first=render(<LabCardTicket scope={form} onSaved={onSaved}/>);
+ fireEvent.click(screen.getByText(method));
+ fireEvent.click(screen.getByText('Crear ticket TEST'));
+ await screen.findByText(/Sin confirmación/);
+ first.unmount();
+ render(<LabCardTicket scope={form} onSaved={onSaved}/>);
+ fireEvent.click(screen.getByText('Reintentar mismo ticket'));
+ await screen.findByText(/TPV-TEST/);
+ expect(mockRpc.mock.calls[0][1].p_method).toBe(method);
+ expect(mockRpc.mock.calls[1]).toEqual(mockRpc.mock.calls[0]);
+ expect(onSaved).toHaveBeenCalledTimes(1);
+});

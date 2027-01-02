@@ -123,6 +123,7 @@ describe('FacturacionCfdiTab (CFDI 4.0 TEST local design)', () => {
                 source_id: '00000000-0000-4000-8000-000000000001',
                 order_folio: 'T-LIVE-1',
                 day: '2026-12-06',
+                pos_form: '01',
                 commercial_name: 'Cliente Mostrador',
                 operational_status: 'completed',
                 payment_status: 'paid',
@@ -747,7 +748,7 @@ describe('FacturacionCfdiTab (CFDI 4.0 TEST local design)', () => {
     });
 
     render(
-      <FacturacionCfdiTab portalLab
+      <FacturacionCfdiTab
         actorId="00000000-0000-4000-8000-0000000000a1"
         organization={{ company: 'RFC-TEST-01', label: 'EMPRESA LAB' }}
         canCapture={true}
@@ -774,7 +775,15 @@ describe('FacturacionCfdiTab (CFDI 4.0 TEST local design)', () => {
       expect(screen.getByText(/Asignar pedimentos \(0\/100\)/i)).toBeTruthy();
       expect(screen.getByText(/SAT 56121403 · H87/i)).toBeTruthy();
     });
+
+    // Print preview shows tax-exclusive unit price ($100.00 MXN) coherent with $10,000.00 Importe and origin reference ORD-LAB-100
+    fireEvent.click(screen.getByText('Vista Previa CFDI'));
+    expect(screen.getByText(/P\. Unitario \(sin IVA\)/i)).toBeTruthy();
+    expect(screen.getByText(/100\.00 MXN/)).toBeTruthy();
+    expect(screen.getByText(/Ref: ORD-LAB-100/)).toBeTruthy();
+    expect(screen.getByText(/Referencias de origen \(control interno/i)).toBeTruthy();
   });
+
   test('Entrega 06 UX: Mostrador derives Jan 2027 Global period & locks individual POS payment, while Remisiones exposes independent distributor request workflow', async () => {
     const posId = '00000000-0000-4000-8000-0000000000p2';
     const onLoadBillingOrders = jest.fn(async ({ filters }) => {
@@ -817,7 +826,7 @@ describe('FacturacionCfdiTab (CFDI 4.0 TEST local design)', () => {
         source_id: posId,
         order_folio: 'POS-002',
         day: '2027-01-01',
-        pos_form: '03',
+        pos_form: '04',
         commercial_name: 'Mostrador',
         operational_status: 'completed',
         payment_status: 'paid',
@@ -860,13 +869,241 @@ describe('FacturacionCfdiTab (CFDI 4.0 TEST local design)', () => {
       expect(screen.getByLabelText('Año Factura Global').value).toBe('2027');
     });
 
-    // Individual POS ticket inherits PUE / 03 from pos_form and locks both dropdowns
+    // Individual POS ticket inherits PUE / 04 (credit card) from pos_form and locks both dropdowns
     fireEvent.click(screen.getByText('Facturar ticket'));
     await waitFor(() => {
       expect(screen.getByLabelText('Método de pago').value).toBe('PUE');
       expect(screen.getByLabelText('Método de pago').disabled).toBe(true);
-      expect(screen.getByLabelText('Forma de pago').value).toBe('03');
+      expect(screen.getByLabelText('Forma de pago').value).toBe('04');
       expect(screen.getByLabelText('Forma de pago').disabled).toBe(true);
     });
+  });
+
+  test('Entrega 07 UI: Mostrador Factura Global eligibility, full-period bulk selection, breakdown preview, bidirectional Historial navigation, and ZIP download from Remisiones', async () => {
+    const pos1Id = '00000000-0000-4000-8000-0000000000p1';
+    const pos2Id = '00000000-0000-4000-8000-0000000000p2';
+    const ordId = '00000000-0000-4000-8000-0000000000o9';
+    const reqZipId = '00000000-0000-4000-8000-0000000000r9';
+
+    const onLoadBillingOrders = jest.fn(async ({ filters }) => {
+      if (filters?.source_type === 'pos') {
+        return {
+          ok: true,
+          rpcMissing: false,
+          data: {
+            snapshot: 'snap-global-1',
+            next_cursor: 'cursor-page-2',
+            summary: {
+              total_count: 80,
+              eligible_count: 75,
+              currency: 'MXN',
+              pending_total: 15000,
+              pending_units: 75,
+              historical_count: 0,
+              review_count: 0,
+            },
+            items: [
+              {
+                source_type: 'pos',
+                source_id: pos1Id,
+                order_folio: 'POS-001',
+                day: '2027-01-01',
+                pos_form: '01',
+                commercial_name: 'Mostrador Efectivo',
+                operational_status: 'completed',
+                payment_status: 'paid',
+                billing_status: 'invoiced',
+                related_cfdi: { series: 'LAB', folio: 6 },
+                gross: 116,
+                currency: 'MXN',
+                version: 'v1',
+                pending_units: 0,
+                pending_total: 0,
+              },
+              {
+                source_type: 'pos',
+                source_id: pos2Id,
+                order_folio: 'POS-002',
+                day: '2027-01-01',
+                pos_form: '03',
+                commercial_name: 'Mostrador Transferencia',
+                operational_status: 'completed',
+                payment_status: 'paid',
+                billing_status: 'pending',
+                gross: 232,
+                currency: 'MXN',
+                version: 'v2',
+                pending_units: 2,
+                pending_total: 232,
+              },
+            ],
+          },
+        };
+      }
+      return {
+        ok: true,
+        rpcMissing: false,
+        data: {
+          snapshot: 'snap-rem-zip',
+          next_cursor: null,
+          summary: { total_count: 1, currency: 'MXN', pending_total: 0, pending_units: 0, historical_count: 0, review_count: 0 },
+          items: [
+            {
+              source_type: 'order',
+              source_id: ordId,
+              order_folio: 'ORD-ZIP-01',
+              day: '2027-01-01',
+              commercial_name: 'DISTRIBUIDOR DEMO ZIP',
+              operational_status: 'delivered',
+              payment_status: 'paid',
+              billing_status: 'invoiced',
+              gross: 11600,
+              currency: 'MXN',
+              version: 'vz1',
+              pending_units: 0,
+              pending_total: 0,
+              items: [],
+            },
+          ],
+        },
+      };
+    });
+
+    const onDownloadTestCfdiFile = jest.fn(async () => ({ ok: true, filename: 'TEST-demo.zip', error: null }));
+
+    render(
+      <FacturacionCfdiTab
+        canCapture={true}
+        onLoadBillingOrders={onLoadBillingOrders}
+        onDownloadTestCfdiFile={onDownloadTestCfdiFile}
+      />
+    );
+
+    // 1. Mostrador: shows POS-001 excluded (already invoiced) and POS-002 eligible
+    fireEvent.click(screen.getByText(/Mostrador \(/i));
+    await waitFor(() => {
+      expect(screen.getByText('POS-001')).toBeTruthy();
+      expect(screen.getByText('POS-002')).toBeTruthy();
+    });
+    expect(screen.getByLabelText('Seleccionar ticket POS-001').disabled).toBe(true);
+    expect(screen.getByText(/Excluido: Ya facturado individualmente/i)).toBeTruthy();
+    expect(screen.getByText(/Elegible Global/i)).toBeTruthy();
+
+    // 2. Full-period bulk selection selects all 75 server-eligible tickets across pages
+    fireEvent.click(screen.getByText(/Seleccionar todos los elegibles del periodo \(75\)/i));
+    expect(screen.getByText(/Desglose previo \(75\)/i)).toBeTruthy();
+
+    // Manually exclude POS-002 -> count drops from 75 to 74 across full period
+    fireEvent.click(screen.getByLabelText('Seleccionar ticket POS-002'));
+    expect(screen.getByText(/Desglose previo \(74\)/i)).toBeTruthy();
+
+    // Re-include POS-002 and open pre-issuance breakdown modal
+    fireEvent.click(screen.getByLabelText('Seleccionar ticket POS-002'));
+    fireEvent.click(screen.getByText(/Desglose previo \(75\)/i));
+    expect(screen.getByRole('dialog', { name: 'Desglose previo Factura Global' })).toBeTruthy();
+    expect(screen.getByText(/1\. Desglose por Forma de Pago SAT/i)).toBeTruthy();
+    expect(screen.getByText(/Selección de periodo completo activa \(75 tickets en servidor\)/i)).toBeTruthy();
+    fireEvent.click(screen.getByText('Cerrar'));
+
+    // 3. Bidirectional navigation: Mostrador invoiced ticket -> Ver CFDI LAB-6 -> Historial filtered by LAB-6
+    fireEvent.click(screen.getByText(/Ver CFDI LAB-6/i));
+    expect(screen.getByLabelText('Buscar en historial CFDI').value).toBe('LAB-6');
+
+    // Clear filter and expand synthetic Global CFDI FT-999 -> Ver en Mostrador jumps back with highlight
+    fireEvent.change(screen.getByLabelText('Buscar en historial CFDI'), { target: { value: '' } });
+    fireEvent.click(screen.getByText(/Ver tickets incluidos \(2\)/i));
+    expect(screen.getByText('POS-2026-0039')).toBeTruthy();
+    fireEvent.click(screen.getAllByText('Ver en Mostrador')[0]);
+    expect(screen.getByText(/Navegación desde Historial/i)).toBeTruthy();
+    expect(screen.getByText('POS-2026-0039')).toBeTruthy();
+
+    // 4. Remisiones: verify local persistence badge on Distributor Invoice Requests
+    fireEvent.click(screen.getByText(/Remisiones \(/i));
+    await waitFor(() => expect(screen.getByText('ORD-ZIP-01')).toBeTruthy());
+    expect(screen.getByText(/Solicitudes distribuidor: vista local/i)).toBeTruthy();
+    fireEvent.click(screen.getByText('Ficha'));
+    expect(screen.getByText(/Borrador local \(pendiente de persistencia SQL\)/i)).toBeTruthy();
+    expect(screen.getByText(/nunca se incorporan automáticamente a Factura Global/i)).toBeTruthy();
+
+    // Direct OrderReceipts ZIP test via FacturacionRemisionesView
+    const FacturacionRemisionesView = (await import('./FacturacionRemisionesView')).default;
+    const { unmount } = render(
+      <FacturacionRemisionesView
+        canCapture={true}
+        remisiones={[
+          {
+            order_id: ordId,
+            order_folio: 'ORD-ZIP-DIRECT',
+            date: '2027-01-01',
+            warehouse: 'Central',
+            commercial_client: 'CLIENTE ZIP',
+            fiscal_receptor_label: 'Receptor',
+            currency: 'MXN',
+            operational_status: 'delivered',
+            payment_status: 'paid',
+            billing_status: 'invoiced',
+            total_amount: 11600,
+            pending_total: 0,
+            paid_amount: 11600,
+            items: [],
+          },
+        ]}
+        onLoadOrderReceipts={jest.fn(async () => ({
+          total_count: 1,
+          next_cursor: null,
+          items: [
+            {
+              request_id: reqZipId,
+              uuid: '163ae468-39a6-41f6-b8a6-b4432bce77b5',
+              series: 'LAB',
+              folio: 2,
+              total: 11600,
+              applied: 11600,
+            },
+          ],
+        }))}
+        onDownloadTestCfdiFile={onDownloadTestCfdiFile}
+      />
+    );
+
+    const fichaBtns = screen.getAllByText('Ficha');
+    fireEvent.click(fichaBtns[fichaBtns.length - 1]);
+    await waitFor(() => expect(screen.getByText('ZIP (XML+PDF)')).toBeTruthy());
+    fireEvent.click(screen.getByText('ZIP (XML+PDF)'));
+    await waitFor(() => {
+      expect(onDownloadTestCfdiFile).toHaveBeenCalledWith(
+        reqZipId,
+        'zip',
+        '163ae468-39a6-41f6-b8a6-b4432bce77b5'
+      );
+    });
+    unmount();
+
+    // 5. separateGlobal=true avoids duplicating Global POS TEST UI inside Mostrador
+    const FacturacionCanalesView = (await import('./FacturacionCanalesView')).default;
+    const onOpenGlobalPos = jest.fn();
+    const { unmount: unmountCanales } = render(
+      <FacturacionCanalesView
+        mode="mostrador"
+        separateGlobal={true}
+        onOpenGlobalPos={onOpenGlobalPos}
+        posTickets={[
+          {
+            id: 'pos-sep-1',
+            folio: 'POS-SEP-01',
+            date: '2027-01-01',
+            pos_form: '28',
+            total: 232,
+            billing_status: 'pending',
+          },
+        ]}
+      />
+    );
+    expect(screen.getByText(/Para el cierre mensual abre/i)).toBeTruthy();
+    expect(screen.queryByLabelText('Mes Factura Global')).toBeNull();
+    expect(screen.queryByLabelText('Seleccionar ticket POS-SEP-01')).toBeNull();
+    fireEvent.click(screen.getByText('Abrir Global POS TEST'));
+    expect(onOpenGlobalPos).toHaveBeenCalledTimes(1);
+    unmountCanales();
   });
 });

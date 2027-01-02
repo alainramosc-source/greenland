@@ -3,6 +3,7 @@ import React, { useState, useMemo } from 'react';
 import Link from 'next/link';
 import {
   AlertTriangle,
+  Archive,
   Calendar,
   ChevronDown,
   ChevronLeft,
@@ -70,8 +71,10 @@ export default function FacturacionRemisionesView({
   onExpandRow,
   onLoadOrderReceipts = null,
   onSaveInvoiceRequest = null,
+  canCapture = false,
   canApprove = false,
   onSetBoundary,
+  onDownloadTestCfdiFile = null,
   onConvertToInvoice,
   onOpenHistoryFilter,
 }) {
@@ -136,6 +139,18 @@ export default function FacturacionRemisionesView({
   }, [remisiones, search, warehouseFilter, opFilter, payFilter, billFilter, requestFilter, invoiceRequestsByOrder]);
 
   const summary = useMemo(() => summarizeRemisionesQueue(filtered), [filtered]);
+  const requestCounts = useMemo(() => {
+    const counts = {
+      individual_requested: 0,
+      no_individual_request: 0,
+      clarification_pending: 0,
+    };
+    for (const r of remisiones || []) {
+      const st = invoiceRequestsByOrder[r.order_id]?.status || r.invoice_request_status || 'not_classified';
+      if (Object.hasOwn(counts, st)) counts[st] += 1;
+    }
+    return counts;
+  }, [remisiones, invoiceRequestsByOrder]);
   const totalPages = Math.max(1, Math.ceil(filtered.length / CFDI_PAGE_SIZE));
   const safePage = Math.min(page, totalPages);
   const visible = filtered.slice((safePage - 1) * CFDI_PAGE_SIZE, safePage * CFDI_PAGE_SIZE);
@@ -573,13 +588,35 @@ export default function FacturacionRemisionesView({
               }}
               className="px-2.5 py-1.5 rounded-xl border border-slate-200 bg-white text-xs font-bold sm:col-span-2 lg:col-span-2"
             >
-              <option value="ALL">Solicitud (esta página): Todas</option>
+              <option value="ALL">Solicitud distribuidor: Todas</option>
               {Object.values(DISTRIBUTOR_INVOICE_REQUEST_STATUS_META).map((m) => (
                 <option key={m.code} value={m.code}>
                   {m.label}
                 </option>
               ))}
             </select>
+            <div className="sm:col-span-2 lg:col-span-3 flex flex-wrap items-center justify-end gap-1.5 text-[10px]">
+              {!onSaveInvoiceRequest && (
+                <span className="px-2 py-0.5 rounded-full bg-amber-50 text-amber-900 border border-amber-200 font-bold">
+                  Solicitudes distribuidor: vista local (pendiente de persistencia SQL)
+                </span>
+              )}
+              {requestCounts.individual_requested > 0 && (
+                <span className="px-2 py-0.5 rounded-full bg-sky-100 text-sky-900 border border-sky-200 font-extrabold">
+                  Solicitadas: {requestCounts.individual_requested}
+                </span>
+              )}
+              {requestCounts.no_individual_request > 0 && (
+                <span className="px-2 py-0.5 rounded-full bg-slate-100 text-slate-800 border border-slate-300 font-extrabold">
+                  Sin solicitud: {requestCounts.no_individual_request}
+                </span>
+              )}
+              {requestCounts.clarification_pending > 0 && (
+                <span className="px-2 py-0.5 rounded-full bg-amber-100 text-amber-950 border border-amber-300 font-extrabold">
+                  Aclaración: {requestCounts.clarification_pending}
+                </span>
+              )}
+            </div>
           </form>
         </div>
 
@@ -756,7 +793,9 @@ export default function FacturacionRemisionesView({
                                   key={rem.order_id}
                                   orderId={rem.order_id}
                                   currency={rem.currency}
+                                  canCapture={canCapture}
                                   onLoadOrderReceipts={onLoadOrderReceipts}
+                                  onDownloadTestCfdiFile={onDownloadTestCfdiFile}
                                   onOpenHistoryFilter={onOpenHistoryFilter}
                                 />
                               ) : (
@@ -819,12 +858,23 @@ export default function FacturacionRemisionesView({
                             return (
                               <div className="p-3 rounded-xl bg-white border border-slate-200 space-y-2 text-xs">
                                 <div className="flex flex-wrap items-center justify-between gap-2">
-                                  <div>
-                                    <p className="text-[10px] font-extrabold uppercase text-slate-500">
-                                      Solicitud de factura · Simulación local, se pierde al salir de Remisiones
-                                    </p>
+                                  <div className="space-y-0.5">
+                                    <div className="flex flex-wrap items-center gap-1.5">
+                                      <p className="text-[10px] font-extrabold uppercase text-slate-500">
+                                        Solicitud de Factura y Aclaraciones (Pedidos · independiente de cobranza)
+                                      </p>
+                                      {onSaveInvoiceRequest ? (
+                                        <span className="px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-800 border border-emerald-200 text-[9px] font-extrabold">
+                                          Persistente
+                                        </span>
+                                      ) : (
+                                        <span className="px-1.5 py-0.5 rounded bg-amber-100 text-amber-900 border border-amber-300 text-[9px] font-extrabold">
+                                          Borrador local (pendiente de persistencia SQL)
+                                        </span>
+                                      )}
+                                    </div>
                                     <p className="text-[10px] text-slate-500">
-                                      Distribuidor, pagador y receptor fiscal pueden diferir. Sin asignación automática de Público en General ni RFC del depositante.
+                                      Distribuidor, pagador y receptor fiscal pueden diferir. Los pedidos sin solicitud individual <strong>nunca se incorporan automáticamente a Factura Global</strong> ni adoptan el RFC del depositante.
                                     </p>
                                   </div>
                                   <select
@@ -1012,10 +1062,19 @@ export default function FacturacionRemisionesView({
   );
 }
 
-function OrderReceipts({ orderId, currency, onLoadOrderReceipts = null, onOpenHistoryFilter = null }) {
+function OrderReceipts({
+  orderId,
+  currency,
+  canCapture = false,
+  onLoadOrderReceipts = null,
+  onDownloadTestCfdiFile = null,
+  onOpenHistoryFilter = null,
+}) {
   const [pages, setPages] = useState([null]);
   const [result, setResult] = useState(null);
   const [error, setError] = useState(false);
+  const [zipBusyId, setZipBusyId] = useState('');
+  const [zipError, setZipError] = useState('');
 
   React.useEffect(() => {
     let active = true;
@@ -1044,6 +1103,20 @@ function OrderReceipts({ orderId, currency, onLoadOrderReceipts = null, onOpenHi
       active = false;
     };
   }, [orderId, pages, onLoadOrderReceipts]);
+
+  const handleDownloadZip = async (receipt) => {
+    if (!onDownloadTestCfdiFile || !canCapture || !receipt?.request_id || zipBusyId) return;
+    setZipError('');
+    setZipBusyId(receipt.request_id);
+    try {
+      const res = await onDownloadTestCfdiFile(receipt.request_id, 'zip', receipt.uuid || `${receipt.series}-${receipt.folio}`);
+      if (!res?.ok) {
+        setZipError(res?.error || 'No se pudo descargar el ZIP (XML + PDF).');
+      }
+    } finally {
+      setZipBusyId('');
+    }
+  };
 
   if (error) {
     return (
@@ -1075,14 +1148,20 @@ function OrderReceipts({ orderId, currency, onLoadOrderReceipts = null, onOpenHi
           </span>
         )}
       </div>
+      {zipError && (
+        <p role="alert" className="text-[10px] font-bold text-rose-700 bg-rose-50 border border-rose-200 rounded-lg px-2 py-1">
+          {zipError}
+        </p>
+      )}
       {!result.total_count && (
         <p className="text-[11px] text-slate-500">Sin CFDI TEST visibles para tu usuario.</p>
       )}
       <div className="space-y-1.5">
         {result.items.map((c) => {
           const isConsolidated = Number(c.total) !== Number(c.applied);
+          const isDownloading = zipBusyId === c.request_id;
           return (
-            <div key={c.uuid} className="p-2 rounded-lg bg-emerald-50/70 border border-emerald-200 space-y-0.5">
+            <div key={c.uuid} className="p-2 rounded-lg bg-emerald-50/70 border border-emerald-200 space-y-1">
               <div className="flex items-center justify-between gap-1 flex-wrap">
                 <span className="font-mono text-[11px] font-black text-emerald-950">
                   {c.series}-{c.folio} · {fmtMoney(c.applied, currency)} aplicado a este pedido
@@ -1100,15 +1179,28 @@ function OrderReceipts({ orderId, currency, onLoadOrderReceipts = null, onOpenHi
               )}
               <div className="flex items-center justify-between gap-2 flex-wrap">
                 <p className="font-mono text-[10px] text-slate-600 break-all">{c.uuid}</p>
-                {onOpenHistoryFilter && (
-                  <button
-                    type="button"
-                    onClick={() => onOpenHistoryFilter(`${c.series}-${c.folio}`)}
-                    className="text-[10px] font-extrabold text-slate-700 hover:text-slate-950 underline bg-transparent border-none cursor-pointer p-0"
-                  >
-                    Ver en historial
-                  </button>
-                )}
+                <div className="inline-flex items-center gap-2">
+                  {canCapture && onDownloadTestCfdiFile && c.request_id && (
+                    <button
+                      type="button"
+                      disabled={Boolean(zipBusyId)}
+                      onClick={() => handleDownloadZip(c)}
+                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-indigo-900 hover:bg-indigo-800 text-white text-[10px] font-extrabold border-none cursor-pointer disabled:opacity-45"
+                    >
+                      <Archive className="w-3 h-3" />
+                      <span>{isDownloading ? 'Descargando ZIP...' : 'ZIP (XML+PDF)'}</span>
+                    </button>
+                  )}
+                  {onOpenHistoryFilter && (
+                    <button
+                      type="button"
+                      onClick={() => onOpenHistoryFilter(`${c.series}-${c.folio}`)}
+                      className="text-[10px] font-extrabold text-slate-700 hover:text-slate-950 underline bg-transparent border-none cursor-pointer p-0"
+                    >
+                      Ver en historial
+                    </button>
+                  )}
+                </div>
               </div>
             </div>
           );

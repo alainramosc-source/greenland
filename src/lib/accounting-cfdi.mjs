@@ -765,6 +765,28 @@ export function createSyntheticCfdiPreviewData() {
       status: 'canceled',
       pedimento_count: 1,
       environment: 'test',
+      is_global: true,
+      global_period: '2026-12',
+      included_tickets: [
+        {
+          id: 'pos-demo-hist-1',
+          folio: 'POS-2026-0039',
+          date: '2026-12-28',
+          payment_form: '01',
+          subtotal: 600.0,
+          iva: 96.0,
+          total: 696.0,
+        },
+        {
+          id: 'pos-demo-hist-2',
+          folio: 'POS-2026-0040',
+          date: '2026-12-29',
+          payment_form: '03',
+          subtotal: 400.0,
+          iva: 64.0,
+          total: 464.0,
+        },
+      ],
     },
   ];
 
@@ -925,7 +947,8 @@ export function normalizeServerBillingOrigin(row = {}, warehousesById = {}) {
     pending_total: row.pending_total === undefined ? null : row.pending_total === null ? null : Number(row.pending_total),
     pending_units: row.pending_units === undefined ? null : row.pending_units === null ? null : Number(row.pending_units),
     paid_amount: row.payment_status === 'paid' ? Number(row.gross ?? 0) : 0,
-    related_cfdis: [],
+    related_cfdi: row.related_cfdi || null,
+    related_cfdis: Array.isArray(row.related_cfdis) ? row.related_cfdis : [],
     items,
   };
 }
@@ -2679,4 +2702,324 @@ export function detectOrderPaymentBillingAlerts(rem = {}, requestInfo = null) {
     alerts.push('Solicitud individual en pedido sin cobro registrado: verifica si corresponde emitir como PPD (99) o esperar comprobante.');
   }
   return alerts;
+}
+
+// ============================================================================
+// Entrega 07 (Diseño UI) — Factura Global Mensual de Mostrador (POS)
+// Helpers puros de clasificación, selección de periodo completo (paginada) y
+// vista previa de desglose. NO fijan reglas fiscales definitivas hasta recibir
+// el contrato SQL de Factura Global.
+// ============================================================================
+
+// Allowed SAT payment forms for Mostrador (POS) tickets (Efectivo, Transferencia, Crédito, Débito).
+// Strictly generic SAT catalog codes — zero bank or terminal brand names hardcoded.
+export const POS_ALLOWED_PAYMENT_FORMS = ['01', '03', '04', '28'];
+
+export const POS_GLOBAL_EXCLUSION_REASONS = {
+  invoiced: {
+    code: 'invoiced',
+    label: 'Ya facturado individualmente',
+    badge: 'bg-emerald-100 text-emerald-800 border-emerald-200',
+  },
+  reserved: {
+    code: 'reserved',
+    label: 'Reservado (trámite / autofactura)',
+    badge: 'bg-indigo-100 text-indigo-900 border-indigo-200',
+  },
+  historical: {
+    code: 'historical',
+    label: 'Anterior a corte (histórico)',
+    badge: 'bg-purple-100 text-purple-900 border-purple-300',
+  },
+  review: {
+    code: 'review',
+    label: 'En revisión (importes o datos)',
+    badge: 'bg-rose-100 text-rose-900 border-rose-300',
+  },
+  canceled: {
+    code: 'canceled',
+    label: 'Ticket cancelado',
+    badge: 'bg-rose-100 text-rose-800 border-rose-200',
+  },
+  outside_period: {
+    code: 'outside_period',
+    label: 'Fuera del periodo seleccionado',
+    badge: 'bg-slate-100 text-slate-700 border-slate-300',
+  },
+  payment_review: {
+    code: 'payment_review',
+    label: 'Forma de pago pendiente de confirmar (en revisión)',
+    badge: 'bg-amber-100 text-amber-950 border-amber-300',
+  },
+  unknown_payment: {
+    code: 'unknown_payment',
+    label: 'Forma de pago sin identificar',
+    badge: 'bg-amber-100 text-amber-950 border-amber-300',
+  },
+  no_pending_balance: {
+    code: 'no_pending_balance',
+    label: 'Sin saldo facturable pendiente',
+    badge: 'bg-slate-100 text-slate-600 border-slate-200',
+  },
+};
+
+const PAYMENT_FORM_LABEL_MAP = Object.fromEntries(CFDI_PAYMENT_FORMS.map((f) => [f.code, f.label]));
+
+/**
+ * Classifies Mostrador (POS) tickets for a selected YYYY-MM monthly Global period
+ * into eligible vs excluded with explicit reason codes and summary counts.
+ */
+export function classifyPosTicketsForGlobal(tickets = [], { year = null, month = null } = {}) {
+  const targetYear = year ? String(year).trim().padStart(4, '0') : '';
+  const targetMonth = month ? String(month).trim().padStart(2, '0') : '';
+  const targetPeriod = /^\d{4}$/.test(targetYear) && /^\d{2}$/.test(targetMonth) ? `${targetYear}-${targetMonth}` : null;
+
+  const rows = [];
+  const eligible = [];
+  const excluded = [];
+  const exclusionCountsByReason = {};
+  let eligibleTotal = 0;
+  let excludedTotal = 0;
+
+  for (const t of tickets || []) {
+    const ticketId = t.id || t.source_id;
+    const status = String(t.billing_status || 'pending').toLowerCase();
+    const opStatus = String(t.operational_status || '').toLowerCase();
+    const ym = extractTicketYearMonth(t);
+    const ticketPeriod = ym ? `${ym.year}-${ym.month}` : null;
+    const amount = roundMoney(t.pending_total ?? t.total ?? t.total_amount ?? t.gross ?? 0);
+
+    const rawPosForm = t.pos_form;
+    const rawPayForm = t.payment_form;
+    const normalizedForm = String(rawPosForm ?? rawPayForm ?? '').trim();
+    // Confirmed rule: a payment form pending hydration (null/undefined) MUST stay
+    // in review (`payment_review`) until confirmed. Only SAT codes 01/03/04/28 are valid POS forms.
+    const isExplicitUnknownPayment =
+      t.payment_form_unknown === true ||
+      normalizedForm.toUpperCase() === 'UNKNOWN' ||
+      rawPosForm === '' ||
+      rawPayForm === '' ||
+      (normalizedForm !== '' && !POS_ALLOWED_PAYMENT_FORMS.includes(normalizedForm));
+    const isPaymentPendingHydration = !isExplicitUnknownPayment && !normalizedForm;
+
+    let reason = null;
+    if (opStatus === 'canceled' || status === 'canceled') {
+      reason = 'canceled';
+    } else if (status === 'invoiced') {
+      reason = 'invoiced';
+    } else if (status === 'reserved') {
+      reason = 'reserved';
+    } else if (status === 'historical' || status === 'unreconciled') {
+      reason = 'historical';
+    } else if (status === 'review' || status === 'preparing') {
+      reason = 'review';
+    } else if (targetPeriod && ticketPeriod && ticketPeriod !== targetPeriod) {
+      reason = 'outside_period';
+    } else if (isExplicitUnknownPayment) {
+      reason = 'unknown_payment';
+    } else if (isPaymentPendingHydration) {
+      reason = 'payment_review';
+    } else if (t.pending_units !== undefined && t.pending_units !== null && Number(t.pending_units) <= 0) {
+      reason = 'no_pending_balance';
+    }
+
+    const reasonMeta = reason ? POS_GLOBAL_EXCLUSION_REASONS[reason] : null;
+    const entry = {
+      ticket: t,
+      ticketId,
+      ticketPeriod,
+      eligible: !reason,
+      exclusion_reason: reason,
+      exclusion_label:
+        reason === 'outside_period' && ticketPeriod
+          ? `${reasonMeta.label} (${ticketPeriod})`
+          : reasonMeta?.label || null,
+      exclusion_meta: reasonMeta,
+      amount,
+    };
+
+    rows.push(entry);
+    if (entry.eligible) {
+      eligible.push(entry);
+      eligibleTotal = roundMoney(eligibleTotal + amount);
+    } else {
+      excluded.push(entry);
+      excludedTotal = roundMoney(excludedTotal + roundMoney(t.total ?? t.total_amount ?? t.gross ?? 0));
+      exclusionCountsByReason[reason] = (exclusionCountsByReason[reason] || 0) + 1;
+    }
+  }
+
+  return {
+    targetPeriod,
+    rows,
+    eligible,
+    excluded,
+    exclusionCountsByReason,
+    eligibleCount: eligible.length,
+    excludedCount: excluded.length,
+    eligibleTotal,
+    excludedTotal,
+  };
+}
+
+/**
+ * Computes full-period bulk selection metrics independent of the currently visible
+ * server page (supports `scope: 'all_period'` with per-ticket `excludedIds` across pages).
+ */
+export function computeGlobalSelectionSummary(
+  selectionState = { scope: 'manual', includedIds: new Set(), excludedIds: new Set() },
+  classifiedPageRows = [],
+  serverPeriodSummary = null
+) {
+  const scope = selectionState?.scope === 'all_period' ? 'all_period' : 'manual';
+  const includedIds = selectionState?.includedIds instanceof Set ? selectionState.includedIds : new Set();
+  const excludedIds = selectionState?.excludedIds instanceof Set ? selectionState.excludedIds : new Set();
+
+  const pageEligible = (classifiedPageRows || []).filter((r) => r.eligible);
+  const pageEligibleCount = pageEligible.length;
+
+  let periodEligibleCount = pageEligibleCount;
+  if (serverPeriodSummary) {
+    if (Number.isFinite(Number(serverPeriodSummary.eligible_count))) {
+      periodEligibleCount = Math.max(0, Number(serverPeriodSummary.eligible_count));
+    } else if (Number.isFinite(Number(serverPeriodSummary.pending_count))) {
+      periodEligibleCount = Math.max(0, Number(serverPeriodSummary.pending_count));
+    }
+  }
+
+  const isTicketSelected = (ticketId, isEligible) => {
+    if (!isEligible) return false;
+    if (scope === 'all_period') return !excludedIds.has(ticketId);
+    return includedIds.has(ticketId);
+  };
+
+  const pageSelectedCount = pageEligible.filter((r) => isTicketSelected(r.ticketId, true)).length;
+  const selectedCount =
+    scope === 'all_period'
+      ? Math.max(0, periodEligibleCount - excludedIds.size)
+      : includedIds.size;
+
+  return {
+    scope,
+    selectedCount,
+    pageSelectedCount,
+    pageEligibleCount,
+    periodEligibleCount,
+    manualExcludedCount: excludedIds.size,
+    spansUnloadedPages: scope === 'all_period' ? periodEligibleCount > pageEligibleCount : selectedCount > pageSelectedCount,
+    isTicketSelected,
+  };
+}
+
+/**
+ * Builds a UI-only pre-issuance breakdown for Monthly Factura Global by ticket and
+ * by SAT payment form (01 Efectivo, 03 Transferencia, etc.).
+ * Clearly flagged `previewOnly: true` — final fiscal consolidation & rounding are
+ * delegated to Codex's upcoming Factura Global SQL contract.
+ */
+export function buildGlobalInvoicePreviewBreakdown(selectedTickets = [], options = {}) {
+  const {
+    year = '',
+    month = '',
+    scope = 'manual',
+    periodEligibleCount = null,
+    excludedCount = 0,
+    serverPendingTotal = null,
+  } = options || {};
+
+  const rows = [];
+  const formBuckets = new Map();
+  let totalSubtotal = 0;
+  let totalIva = 0;
+  let totalGross = 0;
+
+  for (const t of selectedTickets || []) {
+    const gross = roundMoney(t.pending_total ?? t.total ?? t.total_amount ?? t.gross ?? 0);
+    let subtotal;
+    let iva;
+    let taxEstimated = false;
+
+    if (
+      t.subtotal !== undefined &&
+      t.subtotal !== null &&
+      t.iva !== undefined &&
+      t.iva !== null &&
+      Math.abs(roundMoney(Number(t.subtotal) + Number(t.iva)) - gross) <= 0.02
+    ) {
+      subtotal = roundMoney(t.subtotal);
+      iva = roundMoney(t.iva);
+    } else {
+      subtotal = roundMoney(gross / 1.16);
+      iva = roundMoney(gross - subtotal);
+      taxEstimated = true;
+    }
+
+    const rawForm = String(t.pos_form ?? t.payment_form ?? '').trim();
+    const formCode = rawForm || 'UNSPECIFIED';
+    const formLabel = PAYMENT_FORM_LABEL_MAP[formCode] || (rawForm ? `Forma ${rawForm}` : 'Por confirmar desde servidor');
+
+    const row = {
+      id: t.id || t.source_id,
+      folio: t.folio || t.order_folio,
+      date: t.date || t.day || '—',
+      payment_form: formCode,
+      payment_form_label: formLabel,
+      units: t.units ?? t.pending_units ?? null,
+      subtotal,
+      iva,
+      total: gross,
+      taxEstimated,
+    };
+    rows.push(row);
+
+    totalSubtotal = roundMoney(totalSubtotal + subtotal);
+    totalIva = roundMoney(totalIva + iva);
+    totalGross = roundMoney(totalGross + gross);
+
+    if (!formBuckets.has(formCode)) {
+      formBuckets.set(formCode, {
+        form: formCode,
+        label: formLabel,
+        ticketCount: 0,
+        subtotal: 0,
+        iva: 0,
+        total: 0,
+      });
+    }
+    const b = formBuckets.get(formCode);
+    b.ticketCount += 1;
+    b.subtotal = roundMoney(b.subtotal + subtotal);
+    b.iva = roundMoney(b.iva + iva);
+    b.total = roundMoney(b.total + gross);
+  }
+
+  const byPaymentForm = Array.from(formBuckets.values()).sort((a, b) => {
+    if (a.form === 'UNSPECIFIED') return 1;
+    if (b.form === 'UNSPECIFIED') return -1;
+    return a.form.localeCompare(b.form);
+  });
+
+  const effectivePeriodCount =
+    scope === 'all_period' && Number.isFinite(Number(periodEligibleCount))
+      ? Math.max(0, Number(periodEligibleCount) - Number(excludedCount || 0))
+      : rows.length;
+
+  return {
+    previewOnly: true,
+    period: year && month ? `${String(year).padStart(4, '0')}-${String(month).padStart(2, '0')}` : '',
+    scope,
+    selectedPeriodCount: effectivePeriodCount,
+    loadedTicketCount: rows.length,
+    excludedCount: Number(excludedCount || 0),
+    isPartialPagePreview: scope === 'all_period' && effectivePeriodCount > rows.length,
+    serverPendingTotal: serverPendingTotal != null ? roundMoney(serverPendingTotal) : null,
+    rows,
+    byPaymentForm,
+    totals: {
+      ticketCount: rows.length,
+      subtotal: totalSubtotal,
+      iva: totalIva,
+      total: totalGross,
+    },
+  };
 }

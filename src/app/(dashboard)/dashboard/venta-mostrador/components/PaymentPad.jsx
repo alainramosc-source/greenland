@@ -1,4 +1,5 @@
 'use client';
+import CardMethods, {cards} from './CardMethods';
 import React from 'react';
 import {
   CreditCard, DollarSign, User, FileText, Check, Loader2, RotateCcw, AlertTriangle, ArrowRight
@@ -68,7 +69,7 @@ export default function PaymentPad({
       {/* Payment Method Selector */}
       <div>
         <label className="block text-xs font-bold text-slate-700 mb-2">
-          Método de Pago *
+          Forma de pago *
         </label>
         <div className="grid grid-cols-2 gap-2">
           <button
@@ -96,7 +97,9 @@ export default function PaymentPad({
             <CreditCard size={20} />
             <span>Transferencia</span>
           </button>
+          <CardMethods value={paymentMethod} onChange={setPaymentMethod} disabled={submitting}/>
         </div>
+        {cards.includes(paymentMethod) && <p className="mt-2 text-xs text-slate-600">Registra solo pagos aprobados en la terminal. Verifica el tipo de tarjeta en el comprobante. No captures datos de la tarjeta.</p>}
       </div>
 
       {/* Cash Received & Presets (Only when Efectivo selected) */}

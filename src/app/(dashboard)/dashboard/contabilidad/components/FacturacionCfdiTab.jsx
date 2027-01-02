@@ -1,12 +1,16 @@
 'use client';
+import LabCardTicket from './LabCardTicket';
 import GlobalPosTest from './GlobalPosTest';
 import React, { useState, useMemo, useEffect, useCallback } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
+  ChevronUp,
   ClipboardList,
+  ExternalLink,
   Eye,
   FileCheck2,
   FileCode2,
@@ -16,6 +20,7 @@ import {
   FlaskConical,
   Hash,
   History,
+  Layers,
   Link2,
   Lock,
   Package,
@@ -38,6 +43,7 @@ import {
   CFDI_TYPES,
   CFDI_PAYMENT_METHODS,
   CFDI_PAYMENT_FORMS,
+  POS_ALLOWED_PAYMENT_FORMS,
   CFDI_USES,
   CFDI_TAX_REGIMES,
   CFDI_TAX_OBJECTS,
@@ -153,6 +159,7 @@ export default function FacturacionCfdiTab({
   const [subView, setSubView] = useState('nueva'); // 'remisiones' | 'mostrador' | 'pro' | 'nueva' | 'historial' | 'complementos' | 'notas_credito' | 'productos' | 'clientes' | 'series'
   const [clients, setClients] = useState(() => seed.clients);
   const [seriesList, setSeriesList] = useState(() => seed.series);
+  const [historyRevision,refreshHistory]=useState(0);
   const [history, setHistory] = useState(()=>portalLab?[]:seed.history);
   useEffect(()=>{
     if(!portalLab)return;
@@ -165,10 +172,10 @@ export default function FacturacionCfdiTab({
         if(error||!active)return;
         rows.push(...data.items);cursor=data.next_cursor;
       }while(cursor);
-      setHistory(prev=>[...prev,...rows.filter(row=>!prev.some(p=>p.request_id===row.request_id))]);
+      setHistory(rows.map(row=>({...row,id:row.request_id,environment:"test"})));
     })();
     return ()=>{active=false};
-  },[]);
+  },[portalLab,historyRevision,actorId]);
   const [products] = useState(() => seed.products);
   const [availablePoolsBySku] = useState(() => seed.availablePoolsBySku);
   const [draftOriginMeta, setDraftOriginMeta] = useState(null); // { channel, folios, commercialClients, mode, sources, globalInfo }
@@ -191,6 +198,8 @@ export default function FacturacionCfdiTab({
   const [serverPosSnapshot, setServerPosSnapshot] = useState(null);
   const [serverPosLoading, setServerPosLoading] = useState(false);
   const [serverPosNotice, setServerPosNotice] = useState(null);
+  const [expandedGlobalHistoryId, setExpandedGlobalHistoryId] = useState(null);
+  const [highlightedPosTicketFolio, setHighlightedPosTicketFolio] = useState('');
 
   const fetchServerChannelPage = useCallback(
     async (sourceType, after = null, expectedSnapshot = null, extraFilters = null) => {
@@ -751,6 +760,7 @@ export default function FacturacionCfdiTab({
         error: null,
       });
       // Append to local visible history with original request_id so XML/PDF buttons work from Historial too
+      refreshHistory(v=>v+1);
       setHistory((prev) => {
         if (prev.some((h) => h.request_id === requestId || h.uuid === data.uuid)) return prev;
         return [
@@ -1061,7 +1071,7 @@ export default function FacturacionCfdiTab({
     const ticketPayment = !asGlobal && hydrated.length === 1 && !hydrated[0].synthetic;
     if (ticketPayment) {
       setPaymentMethod('PUE');
-      setPaymentForm(['01','03','04','28'].includes(hydrated[0].pos_form) ? hydrated[0].pos_form : '');
+      setPaymentForm(POS_ALLOWED_PAYMENT_FORMS.includes(hydrated[0].pos_form) ? hydrated[0].pos_form : '');
     }
     const pseudoRemisiones = hydrated.map((t) => ({
       synthetic: t.synthetic,
@@ -1554,9 +1564,25 @@ export default function FacturacionCfdiTab({
   }, [clients, clientSearch]);
 
   // Filtered & paginated history (totals computed over full filtered dataset)
+  function resetPosList() {
+    setHighlightedPosTicketFolio('');
+    if (portalLab) {
+      setServerPosCursors([null]);
+      fetchServerChannelPage('pos');
+    }
+  }
+  const linkedPosTickets = useMemo(() => {
+    const byId = new Map();
+    for (const receipt of history) {
+      for (const ticket of receipt.included_tickets || []) byId.set(ticket.id, receipt);
+    }
+    return (serverPosTickets || []).map(t => ({...t, related_cfdi: byId.get(t.source_id) || t.related_cfdi}));
+  }, [history, serverPosTickets]);
   const filteredHistory = useMemo(() => {
     const q = histSearch.trim().toUpperCase();
+    const exact = q && history.some(h=>(h.series+'-'+h.folio).toUpperCase()===q);
     return history.filter((r) => {
+      if(exact && (r.series+'-'+r.folio).toUpperCase()!==q)return false;
       if (histStatus !== 'ALL' && r.status !== histStatus) return false;
       if (histType !== 'ALL' && r.type !== histType) return false;
       if (q) {
@@ -1704,8 +1730,10 @@ export default function FacturacionCfdiTab({
             fetchServerChannelPage('order', null, null, nextFilters || {});
           }}
           onExpandRow={handleLoadServerOrderDetail}
+          canCapture={canCapture}
           canApprove={canApprove}
           onSetBoundary={onSetBillingBoundary ? handleSetBoundaryAndReload : null}
+          onDownloadTestCfdiFile={onDownloadTestCfdiFile}
           onConvertToInvoice={handleConvertRemisiones}
           onOpenHistoryFilter={(folio) => {
             setHistStatus('ALL'); setHistType('ALL'); setHistSearch(folio);
@@ -1717,13 +1745,17 @@ export default function FacturacionCfdiTab({
       {portalLab && canCapture && actorId && subView==='global_pos' && <GlobalPosTest key={issueScope} scope={issueScope}
           series={serverSeriesMode ? activeSeries.find(s=>s.type==='I') : null}
           issue={onIssueTestCfdi} download={handleDownloadTestFile}
-          onDone={(id,data)=>{setHistory(prev=>[{...data,id,request_id:id,issued_at:data.confirmed_at,total:data.gross,currency:"MXN",type:"I",status:"valid"},...prev.filter(h=>h.request_id!==id)]);setServerPosTickets(null);fetchServerSeriesPage({after:null});}}/>}
+          onDone={(id,data)=>{refreshHistory(v=>v+1);setHistory(prev=>[{...data,id,request_id:id,issued_at:data.confirmed_at,total:data.gross,currency:"MXN",type:"I",status:"valid"},...prev.filter(h=>h.request_id!==id)]);setServerPosTickets(null);fetchServerSeriesPage({after:null});}}/>}
 
+      {portalLab && canCapture && actorId && subView==='mostrador' &&
+        <LabCardTicket key={issueScope} scope={issueScope} onSaved={resetPosList}/>}
       {/* SUBVIEWS CANALES: MOSTRADOR / CONSIGNACIÓN PRO / COMPLEMENTOS PPD / NOTAS DE CRÉDITO */}
       {['mostrador', 'pro', 'complementos', 'notas_credito'].includes(subView) && (
-        <FacturacionCanalesView separateGlobal={portalLab}
+        <FacturacionCanalesView
+          separateGlobal={portalLab}
+          onOpenGlobalPos={portalLab && canCapture && actorId ? () => setSubView('global_pos') : null}
           mode={subView}
-          posTickets={serverPosTickets && !billingRpcPending ? serverPosTickets : portalLab ? [] : billingCenter.posTickets}
+          posTickets={serverPosTickets && !billingRpcPending ? linkedPosTickets : portalLab ? [] : billingCenter.posTickets}
           posServerMode={Boolean(serverPosTickets && !billingRpcPending)}
           posLoading={serverPosLoading}
           posSummary={serverPosSummary}
@@ -1746,6 +1778,12 @@ export default function FacturacionCfdiTab({
             setServerPosCursors((prev) => [...prev, serverPosNextCursor]);
             fetchServerChannelPage('pos', serverPosNextCursor, serverPosSnapshot);
           }}
+          onOpenHistoryFilter={(query) => {
+            setHistPage(1);setHistType('ALL');setHistStatus('ALL');setHistSearch(query);
+            setSubView('historial');
+          }}
+          highlightedTicketFolio={highlightedPosTicketFolio}
+          onClearHighlightedTicket={resetPosList}
           proConsignment={billingCenter.proConsignment}
           ppdPendingRep={billingCenter.ppdPendingRep}
           onConvertPosTickets={handleConvertPosTickets}
@@ -1860,7 +1898,7 @@ export default function FacturacionCfdiTab({
 
               <div>
                 <label className="block text-[10px] font-extrabold uppercase text-slate-500 mb-1">
-                  Método de Pago
+                  Método de Pago {draftOriginMeta?.ticketPayment && '· Del ticket'}
                 </label>
                 <select
                   aria-label="Método de pago"
@@ -1879,7 +1917,7 @@ export default function FacturacionCfdiTab({
 
               <div>
                 <label className="block text-[10px] font-extrabold uppercase text-slate-500 mb-1">
-                  Forma de Pago {draftOriginMeta?.ticketPayment && (paymentForm ? "· Del ticket" : "· Revisar cobro en Mostrador")}
+                  Forma de Pago {draftOriginMeta?.ticketPayment && (paymentForm ? '· Del ticket' : '· Revisar cobro en Mostrador')}
                 </label>
                 <select
                   aria-label="Forma de pago"
@@ -2301,14 +2339,14 @@ export default function FacturacionCfdiTab({
                                 onClick={() =>
                                   handleDownloadTestFile(issueState.receipt.request_id, 'zip', issueState.receipt.uuid)
                                 }
-                                className="px-3 py-1.5 rounded-xl bg-slate-900 hover:bg-[#598203] text-white font-extrabold border-none cursor-pointer disabled:opacity-45"
+                                className="px-3 py-1.5 rounded-xl bg-indigo-900 hover:bg-indigo-800 text-white font-extrabold border-none cursor-pointer disabled:opacity-45"
                               >
                                 {downloadBusyKey === `${issueState.receipt.request_id}:zip`
-                                  ? 'Descargando PDF...'
+                                  ? 'Descargando ZIP...'
                                   : 'Descargar ZIP (XML + PDF)'}
                               </button>
                               <span className="text-[10px] text-emerald-800">
-                                Si Chrome solicita confirmación al bajar el <code>.xml</code>, elige <strong>Conservar</strong>.
+                                El ZIP incluye XML + PDF en un solo archivo. Si Chrome pregunta al bajar el <code>.xml</code> suelto, elige <strong>Conservar</strong>.
                               </span>
                             </div>
                           )}
@@ -2566,64 +2604,156 @@ export default function FacturacionCfdiTab({
                 <tbody className="divide-y divide-slate-100">
                   {visibleHistory.map((r) => {
                     const meta = CFDI_STATUS_META[r.status] || CFDI_STATUS_META.draft;
+                    const includedTickets = Array.isArray(r.included_tickets) ? r.included_tickets : [];
+                    const isGlobalCfdi = Boolean(r.is_global ?? (includedTickets.length > 0));
+                    const isGlobalExpanded = expandedGlobalHistoryId === r.id;
                     return (
-                      <tr key={r.id} className="hover:bg-slate-50/60">
-                        <td className="py-2.5 px-3 font-mono font-black text-slate-900 whitespace-nowrap">
-                          {r.series}-{r.folio}{' '}
-                          <span className="px-1.5 py-0.5 rounded bg-slate-100 text-slate-600 text-[10px]">{r.type}</span>
-                          {r.environment === 'test' && (
-                            <span className="ml-1 px-1.5 py-0.5 rounded bg-indigo-100 text-indigo-900 text-[9px] font-black">
-                              TEST
-                            </span>
-                          )}
-                        </td>
-                        <td className="py-2.5 px-3 font-mono text-[11px] text-slate-600">{r.uuid || 'Sin timbrar'}</td>
-                        <td className="py-2.5 px-3">
-                          <p className="font-bold text-slate-900">{r.customer_name}</p>
-                          <p className="font-mono text-[10px] text-slate-500">{r.customer_rfc}</p>
-                        </td>
-                        <td className="py-2.5 px-3 text-right font-mono font-black text-slate-900 whitespace-nowrap">
-                          {fmtMoney(r.total, r.currency)}
-                        </td>
-                        <td className="py-2.5 px-3 font-mono text-slate-700">{r.pedimento_count} ped.</td>
-                        <td className="py-2.5 px-3 whitespace-nowrap">
-                          <span className={`px-2 py-0.5 rounded-full text-[10px] font-extrabold border ${meta.badge}`}>
-                            {meta.label}
-                          </span>
-                        </td>
-                        <td className="py-2.5 px-3 text-right whitespace-nowrap">
-                          {r.request_id && canCapture && onDownloadTestCfdiFile ? (
-                            <div className="inline-flex items-center gap-1">
-                              <button
-                                type="button"
-                                disabled={Boolean(downloadBusyKey)}
-                                onClick={() => handleDownloadTestFile(r.request_id, 'xml', r.uuid)}
-                                className="px-2 py-1 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-[10px] font-bold border-none cursor-pointer disabled:opacity-45"
-                              >
-                                XML
-                              </button>
-                              <button
-                                type="button"
-                                disabled={Boolean(downloadBusyKey)}
-                                onClick={() => handleDownloadTestFile(r.request_id, 'pdf', r.uuid)}
-                                className="px-2 py-1 rounded-lg bg-[#6a9a04] hover:bg-[#598203] text-white text-[10px] font-bold border-none cursor-pointer disabled:opacity-45"
-                              >
-                                PDF
-                              </button>
-                              <button
-                                type="button"
-                                disabled={Boolean(downloadBusyKey)}
-                                onClick={() => handleDownloadTestFile(r.request_id, 'zip', r.uuid)}
-                                className="px-2 py-1 rounded-lg bg-slate-900 hover:bg-[#598203] text-white text-[10px] font-bold border-none cursor-pointer disabled:opacity-45"
-                              >
-                                ZIP
-                              </button>
+                      <React.Fragment key={r.id}>
+                        <tr className="hover:bg-slate-50/60">
+                          <td className="py-2.5 px-3 font-mono font-black text-slate-900 whitespace-nowrap">
+                            <div>
+                              {r.series}-{r.folio}{' '}
+                              <span className="px-1.5 py-0.5 rounded bg-slate-100 text-slate-600 text-[10px]">{r.type}</span>
+                              {r.environment === 'test' && (
+                                <span className="ml-1 px-1.5 py-0.5 rounded bg-indigo-100 text-indigo-900 text-[9px] font-black">
+                                  TEST
+                                </span>
+                              )}
+                              {isGlobalCfdi && (
+                                <span className="ml-1 px-1.5 py-0.5 rounded bg-amber-100 text-amber-950 text-[9px] font-black">
+                                  GLOBAL{r.global_period ? ` ${r.global_period}` : ''}
+                                </span>
+                              )}
                             </div>
-                          ) : (
-                            <span className="text-[10px] text-slate-400">—</span>
-                          )}
-                        </td>
-                      </tr>
+                            {isGlobalCfdi && includedTickets.length > 0 && (
+                              <button
+                                type="button"
+                                onClick={() => setExpandedGlobalHistoryId(isGlobalExpanded ? null : r.id)}
+                                className="mt-1 inline-flex items-center gap-1 text-[10px] font-sans font-extrabold text-indigo-800 hover:text-indigo-950 bg-indigo-50 hover:bg-indigo-100 px-2 py-0.5 rounded-lg border border-indigo-200 cursor-pointer"
+                              >
+                                {isGlobalExpanded ? <ChevronUp className="w-3 h-3" /> : <ChevronDown className="w-3 h-3" />}
+                                <span>
+                                  {isGlobalExpanded ? 'Ocultar' : 'Ver'} tickets incluidos ({includedTickets.length})
+                                </span>
+                              </button>
+                            )}
+                          </td>
+                          <td className="py-2.5 px-3 font-mono text-[11px] text-slate-600">{r.uuid || 'Sin timbrar'}</td>
+                          <td className="py-2.5 px-3">
+                            <p className="font-bold text-slate-900">{r.customer_name}</p>
+                            <p className="font-mono text-[10px] text-slate-500">{r.customer_rfc}</p>
+                          </td>
+                          <td className="py-2.5 px-3 text-right font-mono font-black text-slate-900 whitespace-nowrap">
+                            {fmtMoney(r.total, r.currency)}
+                          </td>
+                          <td className="py-2.5 px-3 font-mono text-slate-700">{r.pedimento_count} ped.</td>
+                          <td className="py-2.5 px-3 whitespace-nowrap">
+                            <span className={`px-2 py-0.5 rounded-full text-[10px] font-extrabold border ${meta.badge}`}>
+                              {meta.label}
+                            </span>
+                          </td>
+                          <td className="py-2.5 px-3 text-right whitespace-nowrap">
+                            {r.request_id && canCapture && onDownloadTestCfdiFile ? (
+                              <div className="inline-flex items-center gap-1">
+                                <button
+                                  type="button"
+                                  disabled={Boolean(downloadBusyKey)}
+                                  onClick={() => handleDownloadTestFile(r.request_id, 'xml', r.uuid)}
+                                  className="px-2 py-1 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-[10px] font-bold border-none cursor-pointer disabled:opacity-45"
+                                >
+                                  XML
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={Boolean(downloadBusyKey)}
+                                  onClick={() => handleDownloadTestFile(r.request_id, 'pdf', r.uuid)}
+                                  className="px-2 py-1 rounded-lg bg-[#6a9a04] hover:bg-[#598203] text-white text-[10px] font-bold border-none cursor-pointer disabled:opacity-45"
+                                >
+                                  PDF
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={Boolean(downloadBusyKey)}
+                                  onClick={() => handleDownloadTestFile(r.request_id, 'zip', r.uuid)}
+                                  className="px-2 py-1 rounded-lg bg-indigo-900 hover:bg-indigo-800 text-white text-[10px] font-bold border-none cursor-pointer disabled:opacity-45"
+                                >
+                                  ZIP
+                                </button>
+                              </div>
+                            ) : (
+                              <span className="text-[10px] text-slate-400">—</span>
+                            )}
+                          </td>
+                        </tr>
+                        {isGlobalCfdi && isGlobalExpanded && includedTickets.length > 0 && (
+                          <tr className="bg-indigo-50/40">
+                            <td colSpan={7} className="p-3.5 border-t border-indigo-200">
+                              <div className="space-y-2">
+                                <div className="flex flex-wrap items-center justify-between gap-2">
+                                  <p className="text-[10px] font-extrabold uppercase tracking-wider text-indigo-900 flex items-center gap-1.5">
+                                    <Layers className="w-3.5 h-3.5" />
+                                    <span>
+                                      Trazabilidad bidireccional · Tickets incluidos en {r.series}-{r.folio} ({includedTickets.length})
+                                    </span>
+                                  </p>
+                                  {r.global_period && (
+                                    <span className="font-mono text-[10px] font-bold text-indigo-800">
+                                      Periodo Global: {r.global_period}
+                                    </span>
+                                  )}
+                                </div>
+                                <div className="overflow-x-auto bg-white border border-indigo-200 rounded-xl">
+                                  <table className="w-full text-[11px] text-left border-collapse">
+                                    <thead>
+                                      <tr className="bg-indigo-50/70 border-b border-indigo-200 text-[10px] font-extrabold uppercase text-indigo-800">
+                                        <th className="py-1.5 px-3">Ticket POS</th>
+                                        <th className="py-1.5 px-3">Fecha</th>
+                                        <th className="py-1.5 px-3">Forma Pago</th>
+                                        <th className="py-1.5 px-3 text-right">Subtotal</th>
+                                        <th className="py-1.5 px-3 text-right">IVA</th>
+                                        <th className="py-1.5 px-3 text-right">Total</th>
+                                        <th className="py-1.5 px-3 text-right">Navegar</th>
+                                      </tr>
+                                    </thead>
+                                    <tbody className="divide-y divide-slate-100">
+                                      {includedTickets.map((tk, idx) => (
+                                        <tr key={tk.id || tk.folio || idx}>
+                                          <td className="py-1.5 px-3 font-mono font-black text-slate-900">{tk.folio}</td>
+                                          <td className="py-1.5 px-3 font-mono text-slate-600">{tk.date || tk.day || '—'}</td>
+                                          <td className="py-1.5 px-3 font-mono text-slate-700">
+                                            {tk.payment_form ? `Forma ${tk.payment_form}` : '—'}
+                                          </td>
+                                          <td className="py-1.5 px-3 text-right font-mono">{fmtMoney(tk.subtotal, r.currency)}</td>
+                                          <td className="py-1.5 px-3 text-right font-mono">{fmtMoney(tk.iva, r.currency)}</td>
+                                          <td className="py-1.5 px-3 text-right font-mono font-black text-slate-900">
+                                            {fmtMoney(tk.total, r.currency)}
+                                          </td>
+                                          <td className="py-1.5 px-3 text-right">
+                                            <button
+                                              type="button"
+                                              onClick={() => {
+                                                setHighlightedPosTicketFolio(tk.folio);
+                                                if (portalLab) {
+                                                  setServerPosCursors([null]);
+                                                  fetchServerChannelPage('pos',null,null,{search:tk.folio});
+                                                }
+                                                setSubView('mostrador');
+                                              }}
+                                              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-[10px] font-bold border-none cursor-pointer"
+                                            >
+                                              <ExternalLink className="w-3 h-3" /> Ver en Mostrador
+                                            </button>
+                                          </td>
+                                        </tr>
+                                      ))}
+                                    </tbody>
+                                  </table>
+                                </div>
+                              </div>
+                            </td>
+                          </tr>
+                        )}
+                      </React.Fragment>
                     );
                   })}
                 </tbody>

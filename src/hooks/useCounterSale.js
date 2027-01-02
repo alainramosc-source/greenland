@@ -425,8 +425,8 @@ export function useCounterSale() {
       alert('Selecciona una bodega.');
       return;
     }
-    if (!paymentMethod) {
-      alert('Selecciona el método de pago (Efectivo o Transferencia).');
+    if (!['Efectivo', 'Transferencia', 'Tarjeta de crédito', 'Tarjeta de débito'].includes(paymentMethod)) {
+      alert('Selecciona la forma de pago del ticket.');
       return;
     }
     if (paymentMethod === 'Efectivo') {

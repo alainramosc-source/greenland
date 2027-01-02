@@ -18,7 +18,7 @@ const fmtShort = (n) => {
 };
 
 const COLORS = ['#6a9a04', '#2563eb', '#f59e0b', '#ef4444', '#8b5cf6', '#ec4899', '#14b8a6', '#f97316', '#06b6d4', '#84cc16'];
-const PAYMENT_COLORS = { Efectivo: '#10b981', Transferencia: '#3b82f6', efectivo: '#10b981', transferencia: '#3b82f6' };
+const PAYMENT_COLORS = { 'Tarjeta de crédito': '#7c3aed', 'Tarjeta de débito': '#0891b2', Efectivo: '#10b981', Transferencia: '#3b82f6', efectivo: '#10b981', transferencia: '#3b82f6' };
 
 export default function RetailStatsTab() {
   const supabase = createClient();

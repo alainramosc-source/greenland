@@ -38,6 +38,9 @@ import {
   buildTestIssueBody,
   deriveGlobalPeriodFromTickets,
   detectOrderPaymentBillingAlerts,
+  classifyPosTicketsForGlobal,
+  computeGlobalSelectionSummary,
+  buildGlobalInvoicePreviewBreakdown,
 } from './accounting-cfdi.mjs';
 
 describe('accounting-cfdi pure logic', () => {
@@ -568,6 +571,60 @@ describe('accounting-cfdi pure logic', () => {
     );
     expect(clarifAlerts[0]).toMatch(/Depósito de tercero/);
     expect(clarifAlerts[0]).toMatch(/Contabilidad/);
+  });
+
+  test('Entrega 07 UI helpers: classifies POS tickets for Global period (01/03/04/28, payment_review on null), computes full-period bulk selection across pages, and builds payment-form breakdown', () => {
+    const tickets = [
+      { id: 't-1', folio: 'POS-001', day: '2027-01-01', billing_status: 'invoiced', pos_form: '01', total: 116 },
+      { id: 't-2', folio: 'POS-002', day: '2027-01-01', billing_status: 'pending', pos_form: '01', total: 232, pending_total: 232, pending_units: 2 },
+      { id: 't-3', folio: 'POS-003', day: '2027-01-02', billing_status: 'pending', pos_form: '03', total: 116, pending_total: 116, pending_units: 1 },
+      { id: 't-3c', folio: 'POS-003C', day: '2027-01-02', billing_status: 'pending', pos_form: '04', total: 116, pending_total: 116, pending_units: 1 },
+      { id: 't-3d', folio: 'POS-003D', day: '2027-01-02', billing_status: 'pending', pos_form: '28', total: 116, pending_total: 116, pending_units: 1 },
+      { id: 't-4', folio: 'POS-004', day: '2026-12-30', billing_status: 'pending', pos_form: '01', total: 116, pending_total: 116, pending_units: 1 },
+      { id: 't-5', folio: 'POS-005', day: '2027-01-02', billing_status: 'reserved', pos_form: '01', total: 116 },
+      { id: 't-6', folio: 'POS-006', day: '2027-01-02', billing_status: 'pending', pos_form: '', total: 116, pending_total: 116, pending_units: 1 },
+      { id: 't-7', folio: 'POS-007', day: '2027-01-02', billing_status: 'pending', pos_form: null, total: 116, pending_total: 116, pending_units: 1 },
+    ];
+
+    const classified = classifyPosTicketsForGlobal(tickets, { year: '2027', month: '01' });
+    expect(classified.eligibleCount).toBe(4);
+    expect(classified.excludedCount).toBe(5);
+    expect(classified.eligible.map((e) => e.ticketId)).toEqual(['t-2', 't-3', 't-3c', 't-3d']);
+    expect(classified.exclusionCountsByReason).toEqual({
+      invoiced: 1,
+      outside_period: 1,
+      reserved: 1,
+      unknown_payment: 1,
+      payment_review: 1,
+    });
+
+    // Full-period bulk selection spans 120 server-eligible tickets with 2 manual exclusions
+    const sel = computeGlobalSelectionSummary(
+      { scope: 'all_period', includedIds: new Set(), excludedIds: new Set(['t-3', 't-other-page']) },
+      classified.rows,
+      { eligible_count: 120 }
+    );
+    expect(sel.selectedCount).toBe(118);
+    expect(sel.periodEligibleCount).toBe(120);
+    expect(sel.pageSelectedCount).toBe(3);
+    expect(sel.spansUnloadedPages).toBe(true);
+    expect(sel.isTicketSelected('t-2', true)).toBe(true);
+    expect(sel.isTicketSelected('t-3', true)).toBe(false);
+    expect(sel.isTicketSelected('t-1', false)).toBe(false);
+    expect(sel.isTicketSelected('t-7', false)).toBe(false);
+
+    // Breakdown groups by payment form (01, 03, 04, 28) and separates subtotal / IVA / total
+    const breakdown = buildGlobalInvoicePreviewBreakdown([tickets[1], tickets[2], tickets[3], tickets[4]], {
+      year: '2027',
+      month: '01',
+      scope: 'manual',
+    });
+    expect(breakdown.previewOnly).toBe(true);
+    expect(breakdown.period).toBe('2027-01');
+    expect(breakdown.byPaymentForm).toHaveLength(4);
+    expect(breakdown.byPaymentForm.map((p) => p.form)).toEqual(['01', '03', '04', '28']);
+    expect(breakdown.byPaymentForm[0]).toMatchObject({ form: '01', ticketCount: 1, subtotal: 200, iva: 32, total: 232 });
+    expect(breakdown.totals).toEqual({ ticketCount: 4, subtotal: 500, iva: 80, total: 580 });
   });
 });
 
