@@ -41,11 +41,11 @@ export default function PedimentosConsulta({canCapture,onRunCustomsDiagnostic}){
   }
   return <section className="space-y-4 text-slate-800">
     <div className="flex flex-wrap gap-2 items-center">
-      {['Recepciones','Conciliar XLS'].map(v=><button key={v} type="button" onClick={()=>setView(v)}
+      {['Recepciones','Conciliar XLS / CSV'].map(v=><button key={v} type="button" onClick={()=>setView(v)}
         className={'rounded-full px-4 py-2 text-xs font-bold '+(view===v?'bg-slate-900 text-white':'bg-white border')}>{v}</button>)}
       <span className="ml-auto text-xs font-bold text-emerald-800">Solo consulta</span>
     </div>
-    {view==='Conciliar XLS'?<CustomsReconcileView {...diagnostic} loading={busy} canCapture={canCapture} onRunDiagnostic={run} onClearDiagnostic={()=>setDiagnostic(null)}/>:
+    {view==='Conciliar XLS / CSV'?<CustomsReconcileView {...diagnostic} loading={busy} canCapture={canCapture} onRunDiagnostic={run} onClearDiagnostic={()=>setDiagnostic(null)}/>:
     <div className="rounded-2xl border bg-white/90 p-5 space-y-4">
       <div className="flex items-center justify-between gap-2">
         <h2 className="font-bold">Recepciones por pedimento</h2>

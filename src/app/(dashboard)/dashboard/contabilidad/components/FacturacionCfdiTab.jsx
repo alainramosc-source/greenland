@@ -681,6 +681,18 @@ export default function FacturacionCfdiTab({
       return;
     }
 
+    const missingSatLine = lines.find((ln) => !/^\d{8}$/.test(String(ln.product_key || '').trim()));
+    if (missingSatLine) {
+      setPendingPrepare({
+        requestId: null,
+        payload: null,
+        uncertain: false,
+        error: `Falta clave SAT válida (8 dígitos) para ${missingSatLine.sku || missingSatLine.description || 'un concepto'}. Configúrala en Productos Fiscales antes de preparar la reserva.`,
+        result: null,
+      });
+      return;
+    }
+
     const attached = attachCustomsToBillingPrepareSources(draftOriginMeta.sources, lines, knownPoolsById);
     if (!attached.valid) {
       setPendingPrepare({

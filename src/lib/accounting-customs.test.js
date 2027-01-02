@@ -16,6 +16,8 @@ import {
   validateCustomsDiagnosticFile,
   validateCustomsCutoffDay,
   translateReconcileReason,
+  classifyCustomsOpeningPool,
+  parseCustomsReconciliationCsv,
   CUSTOMS_DIAGNOSTIC_MAX_BYTES,
 } from './accounting-customs.mjs';
 
@@ -270,4 +272,66 @@ test('validateCustomsCutoffDay validates calendar dates and summary tracks recei
   expect(exactSummary.pendingCount).toBe(2);
   expect(exactSummary.numberOrSplitPendingCount).toBe(1);
   expect(exactSummary.alreadyClaimedPendingCount).toBe(1);
+});
+
+test('Block 6: parses synthetic 12-column opening CSV, separates all 5 documentary views, preserves shared-family balance without multiplying by variants, and keeps all pools blocked', () => {
+  const syntheticCsv = [
+    '"Pedimento","Código origen","Unidad","Clasificación","Compra ERP","Recibido portal","Disponible ERP","Por verificar fuera ERP","SKU recepción","Operación","Observación","Estado"',
+    '"26 16 0001 6000001","FAM-SYN","PZA","Compra cotejada","1000","1000","500","","VAR-ROJO / VAR-AZUL / VAR-GRIS","Op-S1","Coincidencia de cantidades","Sin activar"',
+    '"26 51 0002 6000002","ITEM-ADU","PZA","Compra cotejada","300","300","250","","ITEM-ADU","Op-S2","Cotejar aduana","Sin activar"',
+    '"25 16 0001 5000003","ITEM-HIST","PZA","Sin recepción asociada","400","","120","","","","Sin coincidencia por SKU en recepción","Sin activar"',
+    '"26 16 0001 6000004","ITEM-EXTRA","PZA","Recepción fuera del ERP","","600","","600","ITEM-EXTRA","Op-S3","Confirmar otros descargos","Sin activar"',
+    '"26 16 0001 6000005","ITEM-LINK","SET","Operación por vincular","","4","","4","","Op-S4","Pendiente de vincular con carga inicial","Sin activar"',
+  ].join('\n');
+
+  const parsed = parseCustomsReconciliationCsv(syntheticCsv, { fileName: 'Cotejo_Sintetico.csv' });
+  expect(parsed.ok).toBe(true);
+  expect(parsed.diagnostic.stage).toBe('opening_csv_preview');
+  expect(parsed.diagnostic.pools).toHaveLength(4);
+  expect(parsed.diagnostic.pending).toHaveLength(1);
+  expect(parsed.diagnostic.officeIssues).toHaveLength(1);
+  expect(parsed.diagnostic.pools.every((p) => p.state === 'blocked')).toBe(true);
+
+  // Shared-family pool has 3 variants (VAR-ROJO, VAR-AZUL, VAR-GRIS) but counts 500 ONCE (NOT 1,500!)
+  const famPool = parsed.diagnostic.pools.find((p) => p.code === 'FAM-SYN');
+  expect(famPool.skus).toEqual(['VAR-ROJO', 'VAR-AZUL', 'VAR-GRIS']);
+  expect(famPool.qty).toBe(500);
+  expect(classifyCustomsOpeningPool(famPool)).toMatchObject({
+    primaryCategory: 'matched_purchase',
+    isErpBalance: true,
+    isSharedFamily: true,
+    variantCount: 3,
+    needsClarification: false,
+  });
+
+  const summary = summarizeReconciliationDiagnostic(parsed.diagnostic);
+  expect(summary.isOpeningCsvPreview).toBe(true);
+  // Saldos ERP = FAM-SYN (500) + ITEM-ADU (250) + ITEM-HIST (120) = 870 PZA (never multiplied by 3 variants!)
+  expect(summary.byOpeningCategory.erpBalance.pairs).toBe(3);
+  expect(summary.byOpeningCategory.erpBalance.sharedFamilyPairs).toBe(1);
+  expect(summary.byOpeningCategory.erpBalance.qtyByUnit).toEqual({ PZA: 870 });
+  // Compras cotejadas = FAM-SYN (500) + ITEM-ADU (250) = 750 PZA
+  expect(summary.byOpeningCategory.matchedPurchase.pairs).toBe(2);
+  expect(summary.byOpeningCategory.matchedPurchase.qtyByUnit).toEqual({ PZA: 750 });
+  // Recepciones adicionales = ITEM-EXTRA (600)
+  expect(summary.byOpeningCategory.additionalReceipt.pairs).toBe(1);
+  expect(summary.byOpeningCategory.additionalReceipt.qtyByUnit).toEqual({ PZA: 600 });
+  // Sin recepción asociada = ITEM-HIST (120)
+  expect(summary.byOpeningCategory.withoutReceipt.pairs).toBe(1);
+  expect(summary.byOpeningCategory.withoutReceipt.qtyByUnit).toEqual({ PZA: 120 });
+  // Pendientes de aclaración = ITEM-ADU (office_mismatch) + ITEM-LINK (pending queue) = 2
+  expect(summary.byOpeningCategory.pendingClarification.pairs).toBe(1);
+  expect(summary.byOpeningCategory.pendingClarification.pendingItems).toBe(1);
+  expect(summary.byOpeningCategory.pendingClarification.totalItems).toBe(2);
+  expect(summary.byOpeningCategory.pendingClarification.officeMismatchPairs).toBe(1);
+});
+
+test('cotejo rechaza saldos repetidos o cantidades alteradas',async()=>{
+ const {parseCustomsReconciliationCsv:parse}=await import('./accounting-customs.mjs');
+ const header='Pedimento,Código origen,Unidad,Clasificación,Compra ERP,Recibido portal,Disponible ERP,Por verificar fuera ERP,SKU recepción,Operación,Observación,Estado';
+ const row='26 16 0001 6000004,ITEM,PZA,Compra cotejada,10,10,8,,ITEM,OP,,Sin activar';
+ const csv=[header,row].join('\n');
+ expect(parse(csv).ok).toBe(true);
+ expect(parse(csv+'\n'+row).ok).toBe(false);
+ for(const value of ['-1','2.5','a','1e2'])expect(parse(csv.replace(',8,',','+value+',')).ok).toBe(false);
 });

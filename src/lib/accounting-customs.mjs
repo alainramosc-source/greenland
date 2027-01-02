@@ -627,6 +627,359 @@ export function translateReconcileReason(reason) {
   return RECONCILE_REASON_META[reason]?.label || reason;
 }
 
+export const CUSTOMS_OPENING_CATEGORY_META = {
+  erp_balance: {
+    key: 'erp_balance',
+    label: 'Saldos ERP',
+    shortLabel: 'Saldo ERP',
+    description: 'Partidas originadas en reporte histórico ERP (saldo único por par/familia)',
+    badge: 'bg-indigo-50 text-indigo-900 border-indigo-200',
+  },
+  matched_purchase: {
+    key: 'matched_purchase',
+    label: 'Compras cotejadas',
+    shortLabel: 'Compra cotejada',
+    description: 'Partidas ERP con recepción cotejada en portal',
+    badge: 'bg-emerald-50 text-emerald-900 border-emerald-200',
+  },
+  additional_receipt: {
+    key: 'additional_receipt',
+    label: 'Recepciones adicionales',
+    shortLabel: 'Recepción adicional',
+    description: 'Recepciones fuera del ERP por verificar antes de apertura',
+    badge: 'bg-sky-50 text-sky-900 border-sky-200',
+  },
+  without_receipt: {
+    key: 'without_receipt',
+    label: 'Sin recepción asociada',
+    shortLabel: 'Sin recepción asociada',
+    description: 'Saldos históricos ERP sin recepción equivalente registrada en portal',
+    badge: 'bg-slate-100 text-slate-800 border-slate-300',
+  },
+  pending_clarification: {
+    key: 'pending_clarification',
+    label: 'Pendientes de aclaración',
+    shortLabel: 'Pendiente de aclaración',
+    description: 'Discrepancia de aduana, verificación con originales, uso desconocido o vínculo pendiente',
+    badge: 'bg-amber-50 text-amber-950 border-amber-300',
+  },
+};
+
+function stripAccentsLowerText(val) {
+  return String(val || '')
+    .trim()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase();
+}
+
+const CLARIFICATION_REASONS = new Set([
+  'office_mismatch',
+  'office_unverified',
+  'split_required',
+  'already_in_erp',
+  'unit_mismatch',
+  'purchase_mismatch',
+  'code_missing',
+  'usage_unknown',
+  'historical_sku_and_opening_required',
+  'already_claimed',
+  'date_required',
+  'sku_required',
+  'number_or_split_required',
+  'quantity_required',
+]);
+
+/**
+ * Classifies a documentary opening pool/row into the 5 Block 6 review views:
+ * - Saldos ERP (`isErpBalance`)
+ * - Compras cotejadas (`matched_purchase`)
+ * - Recepciones adicionales (`additional_receipt`)
+ * - Partidas sin recepción asociada (`without_receipt`)
+ * - Documentos pendientes de aclaración (`needsClarification` / `pending_clarification`)
+ *
+ * Shared-family rule: a pool with multiple variant SKUs (`skus.length > 1`)
+ * counts its quantity ONCE per `(number, code)` pool and NEVER multiplies by variants.
+ */
+export function classifyCustomsOpeningPool(pool = {}) {
+  const reasons = Array.isArray(pool.reasons) ? pool.reasons : [];
+  const rawClass = stripAccentsLowerText(pool.classification || pool.clasificacion || '');
+  const rawObs = stripAccentsLowerText(pool.observation || pool.observacion || '');
+  const skus = Array.isArray(pool.skus) ? pool.skus.filter(Boolean) : [];
+
+  const hasClarificationReason = reasons.some((r) => CLARIFICATION_REASONS.has(r));
+  const hasClarificationObs =
+    rawObs.includes('cotejar aduana') ||
+    rawObs.includes('verificar con originales') ||
+    rawObs.includes('verificar producto') ||
+    rawObs.includes('pendiente') ||
+    rawClass.includes('por vincular') ||
+    rawClass.includes('aclaracion');
+  const needsClarification =
+    hasClarificationReason ||
+    hasClarificationObs ||
+    pool.qty === null ||
+    pool.qty === undefined;
+
+  const isAdditionalReceipt =
+    pool.source === 'receipt' ||
+    rawClass.includes('fuera del erp') ||
+    rawClass.includes('recepcion adicional');
+
+  const isPendingLink =
+    rawClass.includes('por vincular') ||
+    reasons.includes('historical_sku_and_opening_required');
+
+  const isErpBalance = !isAdditionalReceipt && !isPendingLink && (pool.source === 'erp' || pool.purchased != null || pool.availableErp != null);
+
+  const isWithoutReceipt =
+    rawClass.includes('sin recepcion') ||
+    reasons.includes('erp_only') ||
+    reasons.includes('no_exact_match') ||
+    (isErpBalance && (pool.received === null || pool.received === undefined) && !rawClass.includes('compra cotejada'));
+
+  const isMatchedPurchase =
+    !isAdditionalReceipt &&
+    !isPendingLink &&
+    !isWithoutReceipt &&
+    (rawClass.includes('compra cotejada') || (isErpBalance && pool.received !== null && pool.received !== undefined));
+
+  let primaryCategory = 'pending_clarification';
+  if (isPendingLink) {
+    primaryCategory = 'pending_clarification';
+  } else if (isAdditionalReceipt) {
+    primaryCategory = 'additional_receipt';
+  } else if (isMatchedPurchase) {
+    primaryCategory = 'matched_purchase';
+  } else if (isWithoutReceipt) {
+    primaryCategory = 'without_receipt';
+  }
+
+  return {
+    primaryCategory,
+    isErpBalance,
+    isMatchedPurchase,
+    isAdditionalReceipt,
+    isWithoutReceipt,
+    needsClarification,
+    isSharedFamily: skus.length > 1,
+    variantCount: skus.length,
+    meta: CUSTOMS_OPENING_CATEGORY_META[primaryCategory],
+  };
+}
+
+function parseCsvRowsRfc4180(text) {
+  const clean = String(text || '').replace(/^\uFEFF/, '');
+  const rows = [];
+  let row = [];
+  let field = '';
+  let inQuotes = false;
+
+  for (let i = 0; i < clean.length; i += 1) {
+    const ch = clean[i];
+    if (inQuotes) {
+      if (ch === '"') {
+        if (clean[i + 1] === '"') {
+          field += '"';
+          i += 1;
+        } else {
+          inQuotes = false;
+        }
+      } else {
+        field += ch;
+      }
+    } else if (ch === '"') {
+      inQuotes = true;
+    } else if (ch === ',') {
+      row.push(field);
+      field = '';
+    } else if (ch === '\r') {
+      if (clean[i + 1] === '\n') i += 1;
+      row.push(field);
+      rows.push(row);
+      row = [];
+      field = '';
+    } else if (ch === '\n') {
+      row.push(field);
+      rows.push(row);
+      row = [];
+      field = '';
+    } else {
+      field += ch;
+    }
+  }
+  if (field.length > 0 || row.length > 0) {
+    row.push(field);
+    rows.push(row);
+  }
+  return rows.filter((r) => r.some((cell) => String(cell || '').trim() !== ''));
+}
+
+function parseOptionalNonNegInt(raw) {
+  const s = String(raw ?? '').trim().replace(/,/g, '');
+  if (!s) return null;
+  const n = Number(s);
+  if (!Number.isFinite(n) || n < 0) return null;
+  return Math.round(n);
+}
+
+/**
+ * Parses a local documentary opening reconciliation CSV (read-only preview, never activates balances).
+ * Supports the 12-column schema:
+ * Pedimento, Código origen, Unidad, Clasificación, Compra ERP, Recibido portal,
+ * Disponible ERP, Por verificar fuera ERP, SKU recepción, Operación, Observación, Estado.
+ *
+ * Shared-family guarantee: rows with multiple SKUs in `SKU recepción` stay a SINGLE pool
+ * with shared quantity (never duplicated per variant).
+ */
+export function parseCustomsReconciliationCsv(csvText, { fileName = 'conciliacion.csv' } = {}) {
+  const rawRows = parseCsvRowsRfc4180(csvText);
+  if (rawRows.length < 2) {
+    return {
+      ok: false,
+      error: 'El archivo CSV está vacío o no contiene filas de datos.',
+      diagnostic: null,
+    };
+  }
+
+  const headers = rawRows[0].map((h) => stripAccentsLowerText(h));
+  const colIdx = (candidates) =>
+    headers.findIndex((h) => candidates.some((c) => h === c || h.includes(c)));
+
+  const idxPedimento = colIdx(['pedimento']);
+  const idxCodigo = colIdx(['codigo origen', 'codigo']);
+  const idxUnidad = colIdx(['unidad']);
+  const idxClasif = colIdx(['clasificacion']);
+  const idxCompraErp = colIdx(['compra erp']);
+  const idxRecibido = colIdx(['recibido portal', 'recibido']);
+  const idxDispErp = colIdx(['disponible erp']);
+  const idxFueraErp = colIdx(['por verificar fuera erp', 'fuera erp']);
+  const idxSkuRec = colIdx(['sku recepcion', 'sku']);
+  const idxOperacion = colIdx(['operacion']);
+  const idxObs = colIdx(['observacion']);
+  const idxEstado = colIdx(['estado']);
+
+  if (idxPedimento < 0 || idxCodigo < 0 || idxClasif < 0) {
+    return {
+      ok: false,
+      error: 'El CSV no contiene las columnas mínimas esperadas (Pedimento, Código origen, Clasificación).',
+      diagnostic: null,
+    };
+  }
+
+  const pools = [];
+  const pending = [];
+  const officeIssues = [];
+  const seen = new Set();
+
+  for (let r = 1; r < rawRows.length; r += 1) {
+    const cols = rawRows[r];
+    const get = (idx) => (idx >= 0 ? String(cols[idx] ?? '').trim() : '');
+
+    const rawPed = get(idxPedimento);
+    const number = normalizeCustomsNumber(rawPed);
+    const invalid = error => ({ok:false, error: 'Fila ' + (r+1) + ' · ' + error, diagnostic:null});
+    if (!number || !get(idxCodigo) || !get(idxUnidad) || !get(idxClasif) || cols.length !== headers.length)
+      return invalid('Revisa pedimento, código, unidad y clasificación.');
+    const key = number + '|' + normalizeSkuToken(get(idxCodigo));
+    if (seen.has(key)) return invalid('Pedimento y código repetidos. Revisa el saldo antes de continuar.');
+    seen.add(key);
+    for (const idx of [idxCompraErp, idxRecibido, idxDispErp, idxFueraErp]) {
+      const value = get(idx);
+      if (value && (!/^(?:[0-9]+|[0-9]{1,3}(?:,[0-9]{3})+)$/.test(value) ||
+          !Number.isSafeInteger(parseOptionalNonNegInt(value))))
+        return invalid('Las cantidades deben ser enteras y no negativas.');
+    }
+    const code = normalizeSkuToken(get(idxCodigo)) || `ROW-${r}`;
+    const unit = normalizeSkuToken(get(idxUnidad)) || 'PZA';
+    const classification = get(idxClasif);
+    const classNorm = stripAccentsLowerText(classification);
+    const purchased = parseOptionalNonNegInt(get(idxCompraErp));
+    const received = parseOptionalNonNegInt(get(idxRecibido));
+    const availableErp = parseOptionalNonNegInt(get(idxDispErp));
+    const outsideErp = parseOptionalNonNegInt(get(idxFueraErp));
+    const skuRecRaw = get(idxSkuRec);
+    const operation = get(idxOperacion);
+    const observation = get(idxObs);
+    const obsNorm = stripAccentsLowerText(observation);
+    const statusLabel = get(idxEstado) || 'Sin activar';
+
+    const skus = parseSkuListInput(skuRecRaw.replace(/\//g, ','));
+
+    // Rows explicitly marked as pending historical linking go into the separate pending queue
+    if (classNorm.includes('por vincular')) {
+      pending.push({
+        id: `csv-pending-${r}`,
+        number: normalizeCustomsNumber(rawPed) || rawPed,
+        operation_number: operation || null,
+        sku: skus[0] || code,
+        qty: availableErp ?? outsideErp ?? received ?? purchased ?? 0,
+        unit,
+        classification,
+        evidence: observation || classification,
+        reason: 'historical_sku_and_opening_required',
+      });
+      continue;
+    }
+
+    const isAdditional = classNorm.includes('fuera del erp') || classNorm.includes('recepcion adicional');
+    const isWithoutReceipt = classNorm.includes('sin recepcion');
+
+    const reasons = [];
+    if (obsNorm.includes('cotejar aduana')) {
+      reasons.push('office_mismatch');
+      const decoded = decodeCustomsPedimento(number);
+      officeIssues.push({
+        number,
+        code,
+        warehouse: operation || 'CSV Cotejo',
+        label: observation,
+        expected: decoded?.officeCode || null,
+        reported: 'Por verificar',
+        reason: 'office_mismatch',
+      });
+    }
+    if (isWithoutReceipt) reasons.push('erp_only');
+    if (isAdditional) reasons.push('verify_other_movements');
+    if (obsNorm.includes('verificar con originales')) reasons.push('split_required');
+
+    const qty = isAdditional ? outsideErp ?? received : availableErp;
+
+    pools.push({
+      number,
+      code,
+      unit,
+      qty,
+      state: 'blocked', // Strictly blocked in read-only reconciliation preview
+      statusLabel,
+      source: isAdditional ? 'receipt' : 'erp',
+      classification,
+      observation,
+      operation: operation || null,
+      purchased,
+      received,
+      availableErp,
+      outsideErp,
+      skus,
+      reasons,
+      evidence: observation || null,
+    });
+  }
+
+  return {
+    ok: true,
+    error: null,
+    diagnostic: {
+      stage: 'opening_csv_preview',
+      fileName,
+      blockCount: rawRows.length - 1,
+      officeIssues,
+      pools,
+      pending,
+    },
+  };
+}
+
 /**
  * Formats a documentary reconciliation quantity strictly distinguishing:
  * - null / undefined -> "Desconocido" (NEVER converted to 0)
@@ -739,13 +1092,66 @@ export function summarizeReconciliationDiagnostic(diagnostic = {}) {
     pendingReasonCounts.set(r, (pendingReasonCounts.get(r) || 0) + 1);
   }
 
+  // 5-view Block 6 Documentary Opening Classification (shared-family pools counted ONCE, never per variant)
+  const makeCatBucket = () => ({
+    pairs: 0,
+    positivePairs: 0,
+    exhaustedPairs: 0,
+    unknownPairs: 0,
+    sharedFamilyPairs: 0,
+    qtyByUnit: {},
+  });
+  const addToCat = (bucket, p, isSharedFamily) => {
+    bucket.pairs += 1;
+    if (isSharedFamily) bucket.sharedFamilyPairs += 1;
+    const u = String(p.unit || 'SIN_UNIDAD').toUpperCase();
+    if (p.qty === null || p.qty === undefined) {
+      bucket.unknownPairs += 1;
+    } else if (Number(p.qty) === 0) {
+      bucket.exhaustedPairs += 1;
+    } else {
+      bucket.positivePairs += 1;
+      bucket.qtyByUnit[u] = (bucket.qtyByUnit[u] || 0) + Number(p.qty);
+    }
+  };
+
+  const erpBalance = makeCatBucket();
+  const matchedPurchase = makeCatBucket();
+  const additionalReceipt = makeCatBucket();
+  const withoutReceipt = makeCatBucket();
+  const pendingClarificationPools = makeCatBucket();
+
+  for (const p of pools) {
+    const cls = classifyCustomsOpeningPool(p);
+    if (cls.isErpBalance) addToCat(erpBalance, p, cls.isSharedFamily);
+    if (cls.primaryCategory === 'matched_purchase') addToCat(matchedPurchase, p, cls.isSharedFamily);
+    if (cls.primaryCategory === 'additional_receipt') addToCat(additionalReceipt, p, cls.isSharedFamily);
+    if (cls.primaryCategory === 'without_receipt') addToCat(withoutReceipt, p, cls.isSharedFamily);
+    if (cls.needsClarification) addToCat(pendingClarificationPools, p, cls.isSharedFamily);
+  }
+
+  const byOpeningCategory = {
+    erpBalance,
+    matchedPurchase,
+    additionalReceipt,
+    withoutReceipt,
+    pendingClarification: {
+      ...pendingClarificationPools,
+      pendingItems: pending.length,
+      totalItems: pendingClarificationPools.pairs + pending.length,
+      officeMismatchPairs: officeIssuePairs,
+    },
+  };
+
   return {
     stage,
     day,
     snapshot,
     lineCount,
-    isErpOnlyPreview: stage === 'erp_only_preview' || (stage !== 'receipt_exact_preview' && pools.length > 0 && receiptsPendingPairs === pools.length),
+    isErpOnlyPreview: stage === 'erp_only_preview' || (stage !== 'receipt_exact_preview' && stage !== 'opening_csv_preview' && pools.length > 0 && receiptsPendingPairs === pools.length),
     isReceiptExactPreview: stage === 'receipt_exact_preview',
+    isOpeningCsvPreview: stage === 'opening_csv_preview',
+    byOpeningCategory,
     byNumber: {
       totalUniqueNumbers: uniqueNumbers.size,
       numbersWithOfficeIssue: numbersWithOfficeIssue.size,

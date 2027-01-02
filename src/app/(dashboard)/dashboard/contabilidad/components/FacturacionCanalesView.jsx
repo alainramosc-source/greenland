@@ -560,7 +560,7 @@ export default function FacturacionCanalesView({
                     const folio = t.folio || t.order_folio;
                     const status = t.billing_status || 'pending';
                     const meta = BILLING_INVOICE_STATUS_META[status] || BILLING_INVOICE_STATUS_META.pending;
-                    const individualSelectable = status === 'pending';
+                    const individualSelectable = status === 'pending' && entry.exclusion_reason !== 'external_invoiced' && !String(t.external_folio || '').trim() && !t.external_invoiced;
                     const globalChecked = selectionSummary.isTicketSelected(tid, entry.eligible);
                     const isHighlighted = normalizedHighlight && String(folio || '').toUpperCase() === normalizedHighlight;
                     const linkedCfdi =

@@ -18,7 +18,10 @@ import {
 } from 'lucide-react';
 import {
   CUSTOMS_PAGE_SIZE,
+  CUSTOMS_OPENING_CATEGORY_META,
   RECONCILE_REASON_META,
+  classifyCustomsOpeningPool,
+  parseCustomsReconciliationCsv,
   formatSatPedimento,
   decodeCustomsPedimento,
   formatDocumentaryQty,
@@ -46,10 +49,16 @@ export default function CustomsReconcileView({
   onClearDiagnostic = null,
 }) {
   const [sourceFilter, setSourceFilter] = useState('ALL'); // 'ALL' | 'erp' | 'receipt'
+  const [openingCategoryFilter, setOpeningCategoryFilter] = useState('ALL'); // 'ALL' | 'erp_balance' | 'matched_purchase' | 'additional_receipt' | 'without_receipt' | 'pending_clarification'
   const [reasonFilter, setReasonFilter] = useState('ALL'); // 'ALL' | 'WITH_ISSUES' | 'CLEAN' | <reason>
   const [qtyFilter, setQtyFilter] = useState('ALL'); // 'ALL' | 'POSITIVE' | 'ZERO' | 'UNKNOWN'
   const [searchText, setSearchText] = useState('');
   const [page, setPage] = useState(1);
+
+  // Local read-only CSV reconciliation preview (never calls SQL or activates balances)
+  const [csvPreviewDiagnostic, setCsvPreviewDiagnostic] = useState(null);
+  const [csvPreviewFileName, setCsvPreviewFileName] = useState('');
+  const csvInputRef = useRef(null);
 
   // Pending queue filters & visual pagination (50 rows/page)
   const [pendingReasonFilter, setPendingReasonFilter] = useState('ALL');
@@ -67,12 +76,21 @@ export default function CustomsReconcileView({
   useEffect(() => {
     setPage(1);
     setPendingPage(1);
+    setOpeningCategoryFilter('ALL');
+    if (diagnostic) {
+      setCsvPreviewDiagnostic(null);
+      setCsvPreviewFileName('');
+    }
   }, [diagnostic]);
 
-  const summary = useMemo(() => summarizeReconciliationDiagnostic(diagnostic), [diagnostic]);
-  const pools = Array.isArray(diagnostic?.pools) ? diagnostic.pools : [];
-  const pending = Array.isArray(diagnostic?.pending) ? diagnostic.pending : [];
-  const officeIssues = Array.isArray(diagnostic?.officeIssues) ? diagnostic.officeIssues : [];
+  const activeDiagnostic = csvPreviewDiagnostic || diagnostic;
+  const activeFileName = csvPreviewDiagnostic ? csvPreviewFileName : fileName;
+  const activeIsSynthetic = csvPreviewDiagnostic ? false : isSynthetic;
+
+  const summary = useMemo(() => summarizeReconciliationDiagnostic(activeDiagnostic), [activeDiagnostic]);
+  const pools = Array.isArray(activeDiagnostic?.pools) ? activeDiagnostic.pools : [];
+  const pending = Array.isArray(activeDiagnostic?.pending) ? activeDiagnostic.pending : [];
+  const officeIssues = Array.isArray(activeDiagnostic?.officeIssues) ? activeDiagnostic.officeIssues : [];
   const sharedFamilyPools = useMemo(
     () => pools.filter((p) => Array.isArray(p.skus) && p.skus.length > 1),
     [pools]
@@ -82,6 +100,14 @@ export default function CustomsReconcileView({
     const q = searchText.trim().toUpperCase();
     return pools.filter((p) => {
       if (sourceFilter !== 'ALL' && p.source !== sourceFilter) return false;
+      if (openingCategoryFilter !== 'ALL') {
+        const cls = classifyCustomsOpeningPool(p);
+        if (openingCategoryFilter === 'erp_balance' && !cls.isErpBalance) return false;
+        if (openingCategoryFilter === 'matched_purchase' && cls.primaryCategory !== 'matched_purchase') return false;
+        if (openingCategoryFilter === 'additional_receipt' && cls.primaryCategory !== 'additional_receipt') return false;
+        if (openingCategoryFilter === 'without_receipt' && cls.primaryCategory !== 'without_receipt') return false;
+        if (openingCategoryFilter === 'pending_clarification' && !cls.needsClarification) return false;
+      }
       const reasons = Array.isArray(p.reasons) ? p.reasons : [];
       if (reasonFilter === 'WITH_ISSUES' && reasons.length === 0) return false;
       if (reasonFilter === 'CLEAN' && reasons.length > 0) return false;
@@ -99,13 +125,15 @@ export default function CustomsReconcileView({
       if (q) {
         const matchNumber = String(p.number || '').includes(q.replace(/\s+/g, ''));
         const matchCode = String(p.code || '').toUpperCase().includes(q);
+        const matchOp = String(p.operation || '').toUpperCase().includes(q);
+        const matchObs = String(p.observation || '').toUpperCase().includes(q);
         const matchSku = (p.skus || []).some((s) => String(s).toUpperCase().includes(q));
         const matchProposal = (p.proposal?.skus || []).some((s) => String(s).toUpperCase().includes(q));
-        if (!matchNumber && !matchCode && !matchSku && !matchProposal) return false;
+        if (!matchNumber && !matchCode && !matchOp && !matchObs && !matchSku && !matchProposal) return false;
       }
       return true;
     });
-  }, [pools, sourceFilter, reasonFilter, qtyFilter, searchText]);
+  }, [pools, sourceFilter, openingCategoryFilter, reasonFilter, qtyFilter, searchText]);
 
   const totalPages = Math.max(1, Math.ceil(filteredPools.length / CUSTOMS_PAGE_SIZE));
   const safePage = Math.min(page, totalPages);
@@ -210,8 +238,43 @@ export default function CustomsReconcileView({
     fileInputRef.current?.click();
   };
 
+  const handleCsvPreviewChange = async (e) => {
+    const file = e.target.files?.[0] || null;
+    e.target.value = '';
+    setLocalFileError(null);
+    if (!file) return;
+    setCsvPreviewDiagnostic(null);
+    setCsvPreviewFileName('');
+    if (file.size > 5 * 1024 * 1024) return setLocalFileError('El archivo CSV supera 5 MB.');
+    if (!String(file.name || '').toLowerCase().endsWith('.csv')) {
+      setLocalFileError('Para vista previa documental selecciona un archivo .csv de cotejo o revisión.');
+      return;
+    }
+    try {
+      const text = await file.text();
+      const parsed = parseCustomsReconciliationCsv(text, { fileName: file.name });
+      if (!parsed.ok) {
+        setLocalFileError(parsed.error);
+        return;
+      }
+      setCsvPreviewDiagnostic(parsed.diagnostic);
+      setCsvPreviewFileName(file.name);
+      setOpeningCategoryFilter('ALL');
+      setPage(1);
+      setPendingPage(1);
+    } catch (err) {
+      setLocalFileError(err?.message || 'No se pudo leer el archivo CSV.');
+    }
+  };
+
   const displayError = localFileError || error?.message || null;
   const displayErrorStatus = !localFileError && error?.status ? error.status : null;
+
+  const formatUnitQtySummary = (qtyByUnit = {}) => {
+    const entries = Object.entries(qtyByUnit).filter(([, q]) => Number(q) > 0);
+    if (entries.length === 0) return '0 uds.';
+    return entries.map(([u, q]) => `${fmtInt(q)} ${u}`).join(' · ');
+  };
 
   return (
     <div className="space-y-5">
@@ -229,13 +292,16 @@ export default function CustomsReconcileView({
               </p>
             </div>
           </div>
-          {onClearDiagnostic && diagnostic && !isSynthetic && (
+          {((onClearDiagnostic && diagnostic && !isSynthetic) || csvPreviewDiagnostic) && (
             <button
               type="button"
               onClick={() => {
                 setLocalFileError(null);
                 setSelectedFile(null);
-                onClearDiagnostic();
+                setCsvPreviewDiagnostic(null);
+                setCsvPreviewFileName('');
+                setOpeningCategoryFilter('ALL');
+                if (onClearDiagnostic) onClearDiagnostic();
               }}
               className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-[11px] font-bold border-none cursor-pointer"
             >
@@ -336,9 +402,25 @@ export default function CustomsReconcileView({
                   <GitCompare className="w-3.5 h-3.5" />
                   <span>Cruzar con recepciones al corte</span>
                 </button>
+                <input
+                  ref={csvInputRef}
+                  type="file"
+                  aria-label="Seleccionar archivo CSV de cotejo documental"
+                  accept=".csv,text/csv"
+                  onChange={handleCsvPreviewChange}
+                  className="hidden"
+                />
+                <button
+                  type="button"
+                  onClick={() => csvInputRef.current?.click()}
+                  className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-white hover:bg-slate-100 text-slate-800 font-bold text-xs border border-slate-300 cursor-pointer"
+                >
+                  <FileSpreadsheet className="w-3.5 h-3.5 text-emerald-700" />
+                  <span>Revisar CSV de cotejo (solo lectura)</span>
+                </button>
               </div>
               <p className="text-[10px] text-slate-500">
-                Consulta recepciones completadas con <code>reception_date &lt;= fecha</code> en servidor (<code>?cutoff=AAAA-MM-DD</code>). No habilita guardado ni activación.
+                Consulta recepciones completadas con <code>reception_date &lt;= fecha</code> en servidor (<code>?cutoff=AAAA-MM-DD</code>) o carga localmente un CSV de cotejo/revisión para inspeccionar clasificaciones sin activar saldos.
               </p>
             </div>
           </div>
@@ -363,48 +445,63 @@ export default function CustomsReconcileView({
           </div>
         )}
 
-        {diagnostic && !isSynthetic && (
+        {activeDiagnostic && !activeIsSynthetic && (
           <div className="flex flex-wrap items-center gap-3 text-[11px] text-slate-600 pt-1">
-            {fileName && (
+            {activeFileName && (
               <span>
-                Archivo: <strong className="font-mono text-slate-900">{fileName}</strong>
+                Archivo: <strong className="font-mono text-slate-900">{activeFileName}</strong>
               </span>
             )}
-            {diagnostic.sha256 && (
-              <span title={diagnostic.sha256}>
+            {activeDiagnostic.sha256 && (
+              <span title={activeDiagnostic.sha256}>
                 SHA-256:{' '}
                 <strong className="font-mono text-slate-900">
-                  {diagnostic.sha256.slice(0, 12)}…{diagnostic.sha256.slice(-8)}
+                  {activeDiagnostic.sha256.slice(0, 12)}…{activeDiagnostic.sha256.slice(-8)}
                 </strong>
               </span>
             )}
-            {Number.isSafeInteger(diagnostic.blockCount) && (
+            {Number.isSafeInteger(activeDiagnostic.blockCount) && (
               <span>
-                Bloques leídos: <strong className="font-mono text-slate-900">{fmtInt(diagnostic.blockCount)}</strong>
+                Bloques leídos: <strong className="font-mono text-slate-900">{fmtInt(activeDiagnostic.blockCount)}</strong>
               </span>
             )}
-            {Number.isSafeInteger(diagnostic.lineCount) && (
+            {Number.isSafeInteger(activeDiagnostic.lineCount) && (
               <span>
                 Partidas recepción evaluadas:{' '}
-                <strong className="font-mono text-slate-900">{fmtInt(diagnostic.lineCount)}</strong>
+                <strong className="font-mono text-slate-900">{fmtInt(activeDiagnostic.lineCount)}</strong>
               </span>
             )}
           </div>
         )}
       </div>
 
-      {!diagnostic ? (
+      {!activeDiagnostic ? (
         <div className="bg-white/85 border border-dashed border-slate-300 rounded-2xl p-8 text-center space-y-2 text-xs text-slate-600">
           <GitCompare className="w-7 h-7 text-slate-400 mx-auto" />
           <p className="font-black text-slate-800">Sin diagnóstico de conciliación cargado todavía</p>
           <p className="max-w-lg mx-auto text-slate-500">
-            Carga el archivo binario <code>.xls</code> de CONTPAQi arriba para ejecutar la prevalidación (<code>Solo CONTPAQi · falta cruzar recepciones</code>) o elige una fecha de corte para el cruce exacto con recepciones del servidor.
+            Carga el archivo binario <code>.xls</code> de CONTPAQi arriba para ejecutar la prevalidación (<code>Solo CONTPAQi · falta cruzar recepciones</code>), elige una fecha de corte para el cruce exacto o revisa localmente un CSV de cotejo documental.
           </p>
         </div>
       ) : (
         <>
-          {/* Explicit Stage Banner: Solo CONTPAQi vs Exact Receipt Preview */}
-          {summary.isReceiptExactPreview ? (
+          {/* Explicit Stage Banner: CSV Preview vs Exact Receipt Preview vs Solo CONTPAQi */}
+          {summary.isOpeningCsvPreview ? (
+            <div className="p-3.5 rounded-2xl bg-emerald-50 border border-emerald-300 text-xs text-emerald-950 flex items-start gap-2.5">
+              <FileSpreadsheet className="w-4 h-4 text-emerald-700 shrink-0 mt-0.5" />
+              <div className="space-y-1">
+                <div className="flex items-center gap-2 flex-wrap">
+                  <span className="px-2 py-0.5 rounded-full bg-emerald-900 text-white text-[10px] font-black uppercase tracking-wider">
+                    Revisión Documental de Apertura (CSV local · Sin activar)
+                  </span>
+                  <span className="font-mono text-[10px] text-emerald-800">stage: opening_csv_preview</span>
+                </div>
+                <p className="text-[11px] text-emerald-900 leading-relaxed">
+                  Vista local de solo lectura para distinguir saldos ERP, compras cotejadas, recepciones adicionales, partidas sin recepción asociada y documentos pendientes de aclaración. Los saldos por familia se contabilizan una sola vez sin duplicarse por variante y ningún saldo queda activado.
+                </p>
+              </div>
+            </div>
+          ) : summary.isReceiptExactPreview ? (
             <div className="p-3.5 rounded-2xl bg-indigo-50 border border-indigo-300 text-xs text-indigo-950 flex items-start gap-2.5">
               <GitCompare className="w-4 h-4 text-indigo-700 shrink-0 mt-0.5" />
               <div className="space-y-1">
@@ -440,7 +537,7 @@ export default function CustomsReconcileView({
                       Solo CONTPAQi · falta cruzar recepciones
                     </span>
                     <span className="font-mono text-[10px] text-sky-800">
-                      stage: {diagnostic.stage || 'erp_only_preview'}
+                      stage: {activeDiagnostic.stage || 'erp_only_preview'}
                     </span>
                   </div>
                   <p className="text-[11px] text-sky-900 leading-relaxed">
@@ -450,6 +547,105 @@ export default function CustomsReconcileView({
               </div>
             )
           )}
+
+          {/* Block 6 — 5-Category Documentary Opening Classification Strip (interactive filter, never duplicates family variants) */}
+          <div className="bg-white/90 border border-slate-200 rounded-2xl p-4 shadow-xs space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h3 className="text-xs font-extrabold uppercase tracking-wider text-slate-700">
+                  Vistas de Conciliación Documental de Apertura (Bloqueadas · Sin activar)
+                </h3>
+                <p className="text-[11px] text-slate-500">
+                  Distingue saldos ERP, compras cotejadas, recepciones adicionales, partidas sin recepción asociada y documentos pendientes de aclaración. Los saldos por familia se cuentan una sola vez sin duplicar por variante.
+                </p>
+              </div>
+              {openingCategoryFilter !== 'ALL' && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setOpeningCategoryFilter('ALL');
+                    setPage(1);
+                  }}
+                  className="px-2.5 py-1 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 text-[11px] font-bold border-none cursor-pointer"
+                >
+                  Mostrar todas las categorías
+                </button>
+              )}
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2.5">
+              {[
+                {
+                  key: 'erp_balance',
+                  meta: CUSTOMS_OPENING_CATEGORY_META.erp_balance,
+                  count: summary.byOpeningCategory.erpBalance.pairs,
+                  sub: formatUnitQtySummary(summary.byOpeningCategory.erpBalance.qtyByUnit),
+                  extra:
+                    summary.byOpeningCategory.erpBalance.sharedFamilyPairs > 0
+                      ? `${summary.byOpeningCategory.erpBalance.sharedFamilyPairs} familia(s) compartidas`
+                      : `${summary.byOpeningCategory.erpBalance.positivePairs} con saldo > 0`,
+                },
+                {
+                  key: 'matched_purchase',
+                  meta: CUSTOMS_OPENING_CATEGORY_META.matched_purchase,
+                  count: summary.byOpeningCategory.matchedPurchase.pairs,
+                  sub: formatUnitQtySummary(summary.byOpeningCategory.matchedPurchase.qtyByUnit),
+                  extra: `${summary.byOpeningCategory.matchedPurchase.positivePairs} con saldo > 0`,
+                },
+                {
+                  key: 'additional_receipt',
+                  meta: CUSTOMS_OPENING_CATEGORY_META.additional_receipt,
+                  count: summary.byOpeningCategory.additionalReceipt.pairs,
+                  sub: formatUnitQtySummary(summary.byOpeningCategory.additionalReceipt.qtyByUnit),
+                  extra: `${summary.byOpeningCategory.additionalReceipt.unknownPairs} por confirmar`,
+                },
+                {
+                  key: 'without_receipt',
+                  meta: CUSTOMS_OPENING_CATEGORY_META.without_receipt,
+                  count: summary.byOpeningCategory.withoutReceipt.pairs,
+                  sub: formatUnitQtySummary(summary.byOpeningCategory.withoutReceipt.qtyByUnit),
+                  extra: `${summary.byOpeningCategory.withoutReceipt.positivePairs} con saldo > 0`,
+                },
+                {
+                  key: 'pending_clarification',
+                  meta: CUSTOMS_OPENING_CATEGORY_META.pending_clarification,
+                  count: summary.byOpeningCategory.pendingClarification.totalItems,
+                  sub: `${summary.byOpeningCategory.pendingClarification.pairs} par(es) · ${summary.byOpeningCategory.pendingClarification.pendingItems} pendiente(s)`,
+                  extra: `${summary.byOpeningCategory.pendingClarification.officeMismatchPairs} aduana(s) por cotejar`,
+                },
+              ].map((card) => {
+                const active = openingCategoryFilter === card.key;
+                return (
+                  <button
+                    key={card.key}
+                    type="button"
+                    aria-pressed={active}
+                    onClick={() => {
+                      setOpeningCategoryFilter((prev) => (prev === card.key ? 'ALL' : card.key));
+                      setPage(1);
+                    }}
+                    className={`text-left p-3 rounded-xl border transition-all cursor-pointer space-y-1 ${
+                      active
+                        ? 'bg-slate-900 text-white border-slate-900 shadow-sm'
+                        : 'bg-slate-50/70 hover:bg-white text-slate-800 border-slate-200'
+                    }`}
+                  >
+                    <p
+                      className={`text-[10px] font-extrabold uppercase tracking-wider ${
+                        active ? 'text-slate-300' : 'text-slate-500'
+                      }`}
+                    >
+                      {card.meta.label}
+                    </p>
+                    <p className="text-lg font-black font-mono">{fmtInt(card.count)}</p>
+                    <p className={`text-[11px] font-mono font-bold ${active ? 'text-emerald-300' : 'text-slate-700'}`}>
+                      {card.sub}
+                    </p>
+                    <p className={`text-[10px] ${active ? 'text-slate-300' : 'text-slate-500'}`}>{card.extra}</p>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
 
           {/* Strict Diagnostic Notice */}
           <div className="p-3.5 rounded-2xl bg-amber-50 border border-amber-300 text-xs text-amber-950 flex items-start gap-2.5">
@@ -863,7 +1059,7 @@ export default function CustomsReconcileView({
                 </div>
               </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2">
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2">
                 <input
                   type="text"
                   aria-label="Buscar en conciliación"
@@ -872,9 +1068,25 @@ export default function CustomsReconcileView({
                     setSearchText(e.target.value);
                     setPage(1);
                   }}
-                  placeholder="Buscar pedimento, código o SKU..."
+                  placeholder="Buscar pedimento, código, op. o SKU..."
                   className="px-2.5 py-1.5 rounded-xl border border-slate-200 font-mono text-xs"
                 />
+                <select
+                  aria-label="Filtrar clasificación documental"
+                  value={openingCategoryFilter}
+                  onChange={(e) => {
+                    setOpeningCategoryFilter(e.target.value);
+                    setPage(1);
+                  }}
+                  className="px-2.5 py-1.5 rounded-xl border border-slate-200 bg-white text-xs font-bold"
+                >
+                  <option value="ALL">Vista: Todas ({pools.length})</option>
+                  <option value="erp_balance">Saldos ERP ({summary.byOpeningCategory.erpBalance.pairs})</option>
+                  <option value="matched_purchase">Compras cotejadas ({summary.byOpeningCategory.matchedPurchase.pairs})</option>
+                  <option value="additional_receipt">Recepciones adicionales ({summary.byOpeningCategory.additionalReceipt.pairs})</option>
+                  <option value="without_receipt">Sin recepción asociada ({summary.byOpeningCategory.withoutReceipt.pairs})</option>
+                  <option value="pending_clarification">Pendientes de aclaración ({summary.byOpeningCategory.pendingClarification.pairs})</option>
+                </select>
                 <select
                   aria-label="Filtrar origen"
                   value={sourceFilter}
@@ -946,6 +1158,7 @@ export default function CustomsReconcileView({
                       const isUnknown = p.qty === null || p.qty === undefined;
                       const isZero = !isUnknown && Number(p.qty) === 0;
                       const reasons = Array.isArray(p.reasons) ? p.reasons : [];
+                      const openingCls = classifyCustomsOpeningPool(p);
 
                       return (
                         <tr key={`${p.number}-${p.code}`} className="hover:bg-slate-50/60">
@@ -958,20 +1171,35 @@ export default function CustomsReconcileView({
                                 Aduana {decoded.officeCode} · {decoded.officeLabel}
                               </p>
                             )}
+                            {p.operation && (
+                              <p className="text-[10px] font-mono font-bold text-indigo-700">{p.operation}</p>
+                            )}
                           </td>
-                          <td className="py-2.5 px-3 whitespace-nowrap">
+                          <td className="py-2.5 px-3 whitespace-nowrap space-y-1">
                             <p className="font-mono font-bold text-slate-900">{p.code}</p>
-                            <span
-                              className={`inline-block mt-0.5 px-1.5 py-0.5 rounded text-[10px] font-extrabold ${
-                                p.source === 'erp'
-                                  ? 'bg-indigo-50 text-indigo-800'
-                                  : 'bg-teal-50 text-teal-800'
-                              }`}
-                            >
-                              {p.source === 'erp' ? 'ERP' : 'Recepción'} · {p.unit}
-                            </span>
+                            <div className="flex flex-wrap items-center gap-1">
+                              <span
+                                className={`inline-block px-1.5 py-0.5 rounded text-[10px] font-extrabold ${
+                                  p.source === 'erp'
+                                    ? 'bg-indigo-50 text-indigo-800'
+                                    : 'bg-teal-50 text-teal-800'
+                                }`}
+                              >
+                                {p.source === 'erp' ? 'ERP' : 'Recepción'} · {p.unit}
+                              </span>
+                              <span
+                                className={`inline-block px-1.5 py-0.5 rounded border text-[10px] font-extrabold ${openingCls.meta.badge}`}
+                              >
+                                {openingCls.meta.shortLabel}
+                              </span>
+                            </div>
                           </td>
                           <td className="py-2.5 px-3 space-y-1">
+                            {openingCls.isSharedFamily && (
+                              <span className="inline-block px-1.5 py-0.5 rounded bg-purple-50 text-purple-900 border border-purple-200 text-[9px] font-extrabold">
+                                Saldo compartido ({openingCls.variantCount} variantes · sin duplicar)
+                              </span>
+                            )}
                             <div className="flex flex-wrap gap-1">
                               {(p.skus || []).length === 0 ? (
                                 <span className="text-[10px] text-slate-400 italic">Sin SKU vinculado</span>

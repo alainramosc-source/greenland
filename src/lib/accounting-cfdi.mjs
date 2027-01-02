@@ -947,7 +947,9 @@ export function normalizeServerBillingOrigin(row = {}, warehousesById = {}) {
     version: row.version || null,
     operational_status: row.operational_status || 'preparing',
     payment_status: row.payment_status || 'unpaid',
-    billing_status: status === 'issued' ? 'invoiced' : status,
+    billing_status: status === 'issued' ? 'invoiced' : status === 'external_contpaqi' ||
+      (status === 'pending' && (row.external_invoiced === true || String(row.external_folio || '').trim()))
+      ? 'external_invoiced' : status,
     total_amount: Number(row.gross ?? 0),
     pending_total: row.pending_total === undefined ? null : row.pending_total === null ? null : Number(row.pending_total),
     pending_units: row.pending_units === undefined ? null : row.pending_units === null ? null : Number(row.pending_units),
@@ -2721,6 +2723,7 @@ export function detectOrderPaymentBillingAlerts(rem = {}, requestInfo = null) {
 export const POS_ALLOWED_PAYMENT_FORMS = ['01', '03', '04', '28'];
 
 export const POS_GLOBAL_EXCLUSION_REASONS = {
+  external_invoiced: {code:'external_invoiced', label:'Facturado externamente (CONTPAQi)', badge:'bg-indigo-50 text-indigo-800'},
   invoiced: {
     code: 'invoiced',
     label: 'Ya facturado individualmente',
@@ -2810,6 +2813,9 @@ export function classifyPosTicketsForGlobal(tickets = [], { year = null, month =
     let reason = null;
     if (opStatus === 'canceled' || status === 'canceled') {
       reason = 'canceled';
+    } else if (status === 'external_invoiced' || status === 'external_contpaqi' ||
+      t.external_invoiced === true || String(t.external_folio || '').trim()) {
+      reason = 'external_invoiced';
     } else if (status === 'invoiced') {
       reason = 'invoiced';
     } else if (status === 'reserved') {
