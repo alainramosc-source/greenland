@@ -3,10 +3,10 @@ export async function afterIssue(db,args,input,key,send=fetch){
   const {data:job,error}=await db.rpc('billing_test_lookup',args);
   const {id,uuid}=job?.receipt||{};
   if(error||!uuid||!id||!/^[-\w]+$/.test(id))throw Error();
-  const call=async(suffix='',method='GET')=>{
-    const response=await send('https://www.facturapi.io/v2/invoices/'+id+suffix,{
+  const call=async(suffix='',method='GET',body=null,root=false)=>{
+    const response=await send('https://www.facturapi.io/v2/invoices'+(root?'':'/'+id)+suffix,{
       method,redirect:'error',cache:'no-store',signal:AbortSignal.timeout(14000),
-      headers:{Authorization:'Bearer '+key}
+      headers:{Authorization:'Bearer '+key,...(body?{'Content-Type':'application/json'}:{})},...(body?{body:JSON.stringify(body)}:{})
     });
     if(!response.ok)throw Error();
     return response.json();
@@ -15,14 +15,49 @@ export async function afterIssue(db,args,input,key,send=fetch){
     if(x.id!==id||x.livemode!==false||x.type!=='I'||x.uuid?.toLowerCase()!==uuid.toLowerCase())throw Error();
     return x;
   };
+  const op=input.op;
+  const ledger=async data=>{
+    if(!/^[a-f0-9-]{36}$/i.test(op))throw Error();
+    const saved=await db.rpc('lab_rep_job',{...args,p_op:op,p_data:data});
+    if(saved.error||!saved.data)throw Error();
+    return saved.data;
+  };
+  const external='rep-'+op;
+  async function finish(rep,row){
+    if(rep?.type!=='P'||rep.livemode!==false||rep.status!=='valid'||rep.external_id!==external||
+       rep.customer?.tax_id!==job.invoice.customer.tax_id||!rep.id||!rep.uuid)throw Error();
+    const p=rep.complements?.find(c=>c.type==='pago')?.data;
+    const payment=Array.isArray(p)?p[0]:p;
+    const doc=payment?.related_documents?.[0];
+    if(doc?.uuid?.toLowerCase()!==uuid.toLowerCase()||Number(doc.amount)!==Number(row.amount)||
+      Number(doc.installment)!==row.n||payment.payment_form!==row.form)throw Error();
+    const stored=await ledger({action:'finish',id:rep.id,uuid:rep.uuid});
+    return {uuid:stored.uuid};
+  }
+  if(input.action==='rep_status'){
+    const row=await ledger({action:'read'});
+    if(row.uuid)return {uuid:row.uuid};
+    const result=await call('?external_id='+encodeURIComponent(external)+'&limit=2','GET',null,true);
+    if(result.total_results!==1)throw Error();
+    return finish(result.data[0],row);
+  }
   let invoice=verify(await call());
-  if(input.action==='rep_balance'){
+  if(['rep_balance','rep_issue'].includes(input.action)){
     const a=Number(input.amount);
     if(invoice.status!=='valid'||invoice.cancellation_status!=='none'||invoice.currency!=='MXN'||
       invoice.payment_method!=='PPD'||job.invoice.payment_method!=='PPD'||!/^\d{1,10}(\.\d{1,2})?$/.test(String(input.amount))||!(a>0))throw Error();
     const s=await call('/payment-summary?amount='+a);
     if(s.currency!=='MXN'||s.uuid?.toLowerCase()!==uuid.toLowerCase()||s.amount!==a||
        !Number.isFinite(s.last_balance)||a>s.last_balance||!Number.isInteger(s.installment)||s.installment<1)throw Error();
+    if(input.action==='rep_issue'){
+      if(input.confirm_uuid!==uuid||input.n!==s.installment||input.prior!==s.last_balance||
+        !['01','03','04','28'].includes(input.form)||!Number.isFinite(Date.parse(input.paid_at))||
+        Date.parse(input.paid_at)>Date.now()||Date.parse(input.paid_at)<Date.parse(invoice.date))throw Error();
+      const row=await ledger({action:'reserve',amount:a,n:s.installment,prior:s.last_balance,form:input.form,paid_at:input.paid_at});
+      const body={type:'P',customer:job.invoice.customer,external_id:external,idempotency_key:external,
+        complements:[{type:'pago',data:[{date:row.paid_at,payment_form:row.form,related_documents:[s]}]}]};
+      return finish(await call('','POST',body,true),row);
+    }
     return {installment:s.installment,before:s.last_balance,after:Math.round((s.last_balance-a)*100)/100};
   }
   if(input.action==='cancel_test'){

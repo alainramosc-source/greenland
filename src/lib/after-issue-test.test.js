@@ -29,3 +29,28 @@ test('PPD only and no overpayment',async()=>{
  await expect(x.run({...a,amount:101})).rejects.toThrow();
  x.invoice.livemode=true;await expect(x.run(a)).rejects.toThrow();
 });
+test('two separate PPD payments settle balance, status never posts',async()=>{
+ const orig={id:'i',uuid:'abc',payment_method:'PPD',status:'valid',type:'I',currency:'MXN',livemode:false,cancellation_status:'none'};
+ const customer={tax_id:'demo'};
+ let n=1,last_balance=100,row;
+ const db={rpc:async(name,args)=>{
+   const p=args.p_data;
+   if(!p)return {data:{receipt:orig,invoice:{...orig,customer}}};
+   if(p.action==='reserve')row={...p};
+   if(p.action==='finish'){row.uuid=p.uuid;last_balance-=row.amount;n++;}
+   return {data:row};
+ }};
+ const send=jest.fn(async(url,opt)=>({ok:true,json:async()=>opt.body?
+  {...JSON.parse(opt.body),status:'valid',id:'test',livemode:false,uuid:'payment'+n}:
+  url.includes('payment-summary')?{uuid:'abc',currency:'MXN',installment:n,last_balance,amount:Number(url.split('=')[1])}:orig}));
+ for(const amount of [40,60]){
+  const input={amount,n,prior:last_balance,form:'03',paid_at:new Date().toISOString(),op:String(n).repeat(36),action:'rep_issue',confirm_uuid:'abc'};
+  const run=x=>afterIssue(db,{},x,'sk_test_demo',send);
+  const result=await run(input);
+  expect(result.uuid).toBeTruthy();
+  expect(await run({...input,action:'rep_status'})).toEqual(result);
+  await expect(run(input)).rejects.toThrow();
+ }
+ expect(last_balance).toBe(0);
+ expect(send.mock.calls.filter(([,o])=>o.method==='POST')).toHaveLength(2);
+});

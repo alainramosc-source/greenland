@@ -3606,25 +3606,38 @@ function TestFollowup({row,refresh}){
   const [amount,setAmount]=useState('');
   const [message,setMessage]=useState('');
   const [reason,setReason]=useState('');
-  async function run(action){
+  const [quote,setQuote]=useState(null);
+  const [form,setForm]=useState('');
+  const [date,setDate]=useState('');
+  const payments=row.payments||[];
+  const pending=payments.some(p=>!p.uuid);
+  const remaining=Math.round((Number(row.total)-payments.filter(p=>p.uuid).reduce((s,p)=>s+Number(p.amount),0))*100)/100;
+  async function run(action,op){
+    if(action==='rep_issue'&&!window.confirm('¿Emitir REP TEST por MXN '+amount+' para '+row.series+'-'+row.folio+'?'))return;
     if(busy)return;
-    if(action==='cancel_test'&&!window.confirm('¿Cancelar en Facturapi TEST '+row.series+'-'+row.folio+' con motivo '+reason+'? Los saldos seguirán bloqueados.'))return;
+    if(action==='cancel_test'&&!window.confirm('¿Cancelar en Facturapi TEST '+row.series+'-'+row.folio+' con motivo '+reason+'? Los saldos se liberan al confirmarse.'))return;
     setBusy(true);setMessage('');
     try{
       const res=await fetch('/api/contabilidad/facturapi/test/emision',{method:'POST',headers:{'Content-Type':'application/json'},
-        body:JSON.stringify({action,request_id:row.request_id,amount,motive:reason,confirm_uuid:action==='cancel_test'?row.uuid:undefined})});
+        body:JSON.stringify({action,request_id:row.request_id,amount,motive:reason,form,paid_at:date?new Date(date).toISOString():undefined,n:quote?.installment,prior:quote?.before,op:op||quote?.op,confirm_uuid:['rep_issue','cancel_test'].includes(action)?row.uuid:undefined})});
       if(res.status!==200)throw Error();
       const x=await res.json();
+      if(action==='rep_balance')setQuote({...x,op:crypto.randomUUID()});
+      if(x.uuid){setMessage('REP TEST '+x.uuid);setQuote(null);setAmount('');return;}
       setMessage(action==='rep_balance'?'Parcialidad '+x.installment+' · Anterior $'+x.before.toFixed(2)+' · Restante $'+x.after.toFixed(2)+' MXN · Sin emitir':({
         pending:'Pendiente de aceptación',rejected:'Rechazada',expired:'Vencida',canceled:'Cancelado en TEST',unknown:'Sin cancelación confirmada'
       })[x.state]);
-    }catch{setMessage(action==='rep_balance'?'Verifica importe y saldo PPD.':'Sin confirmación. Consulta el estado antes de continuar.');}
+    }catch{setQuote(null);setMessage(action==='rep_balance'?'Verifica importe y saldo PPD.':'Sin confirmación. Consulta el estado antes de continuar.');}
     finally{setBusy(false);refresh(v=>v+1);}
   }
-  if(row.status==='canceled')return <small>Cancelado TEST · Saldos retenidos</small>;
+  if(row.status==='canceled')return <small>Cancelado TEST · Liberación confirmada</small>;
   return <details className="text-xs text-left whitespace-normal p-2"><summary>Seguimiento TEST</summary>
-    {row.payment_method==='PPD'&&<div><input aria-label="Abono MXN" placeholder="Abono MXN" disabled={busy} value={amount} onChange={e=>{setAmount(e.target.value);setMessage('')}}/>
-      <button disabled={busy||!amount} onClick={()=>run('rep_balance')}>Consultar parcialidad sin emitir</button></div>}
+    {row.payment_method==='PPD'&&<div className="grid gap-2"><b>Saldo local {remaining.toFixed(2)} MXN</b>{payments.map(p=><div key={p.op}>Parcialidad {p.n} · {p.amount} · {p.uuid||<button disabled={busy} onClick={()=>run('rep_status',p.op)}>Recuperar REP</button>}</div>)}{!pending&&remaining>0&&<><input aria-label="Abono MXN" placeholder="Abono MXN" disabled={busy} value={amount} onChange={e=>{setQuote(null);setAmount(e.target.value);setMessage('')}}/>
+      <button disabled={busy||!amount} onClick={()=>run('rep_balance')}>Consultar parcialidad sin emitir</button>
+      {quote&&<><select aria-label="Forma de pago REP" value={form} onChange={e=>setForm(e.target.value)}><option value="">Forma de pago</option><option value="01">Efectivo</option><option value="03">Transferencia</option><option value="04">Crédito</option><option value="28">Débito</option></select>
+      <label>Fecha y hora local del pago<input type="datetime-local" value={date} onChange={e=>setDate(e.target.value)}/></label>
+      <button disabled={busy||!date||!form} onClick={()=>run('rep_issue')}>Emitir complemento TEST</button></>}
+      </>}</div>}
     {row.payment_method==='PUE'&&!row.is_global&&!row.cancel_state&&<div>
       <select aria-label="Motivo TEST" value={reason} disabled={busy} onChange={e=>setReason(e.target.value)}>
         <option value="">Selecciona motivo</option><option value="02">02 · Error sin relación</option><option value="03">03 · Operación no realizada</option>
