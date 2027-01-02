@@ -344,6 +344,7 @@ describe('accounting-cfdi pure logic', () => {
 
     // Client save sets empty email and profile_id to explicit null
     const cli = buildBillingClientSaveRow({
+      default_use: 'G03',
       rfc: 'aaa010101aaa',
       legal_name: 'CLIENTE DEMO',
       tax_regime: '601',
@@ -352,6 +353,7 @@ describe('accounting-cfdi pure logic', () => {
       profile_id: '',
     });
     expect(cli.valid).toBe(true);
+    expect(cli.row.default_use).toBe('G03');
     expect(cli.row.email).toBeNull();
     expect(cli.row.profile_id).toBeNull();
 

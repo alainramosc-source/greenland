@@ -1983,6 +1983,7 @@ export function buildBillingClientSaveRow(input = {}) {
       legal_name: check.cleaned.legal_name,
       tax_regime: check.cleaned.tax_system,
       zip_code: check.cleaned.zip,
+      default_use: check.cleaned.default_use,
       email: check.cleaned.email ? check.cleaned.email : null,
       revision,
     },

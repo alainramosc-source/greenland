@@ -1,14 +1,27 @@
 'use client';
-import React,{useEffect,useMemo,useState} from 'react';
-import {createClient} from '@/utils/supabase/client';
-import {fetchInquiry,inquiryParts} from '@/lib/customs-inquiry.mjs';
-import {parseCustomsNumber} from '@/lib/customs-number.mjs';
+import React, { useEffect, useMemo, useState, useCallback } from 'react';
+import * as XLSX from 'xlsx';
+import { createClient } from '@/utils/supabase/client';
+import { fetchInquiry, inquiryParts } from '@/lib/customs-inquiry.mjs';
+import { parseCustomsNumber } from '@/lib/customs-number.mjs';
+import {
+  CUSTOMS_OPENING_FETCH_PAGE_SIZE,
+  CUSTOMS_OPENING_UI_PAGE_SIZE,
+  buildCustomsOpeningExcelSheets,
+  fetchAllCustomsOpeningPages,
+  filterCustomsOpeningPools,
+  resolvePoolDescription,
+  summarizeCustomsOpeningByUnit,
+} from '@/lib/customs-opening-view.mjs';
+import { decodeCustomsPedimento } from '@/lib/accounting-customs.mjs';
+import { todayMX } from '@/utils/formatters';
 import CustomsReconcileView from './CustomsReconcileView';
 
-const fmt=n=>Number(n).toLocaleString('es-MX');
-const norm=s=>String(s??'').toUpperCase().replace(/\s/g,'');
-const size=50;
-export default function PedimentosConsulta({canCapture,onRunCustomsDiagnostic,startWithReconciliation=false}){
+const fmt = (n) => Number(n ?? 0).toLocaleString('es-MX');
+const norm = (s) => String(s ?? '').toUpperCase().replace(/\s/g, '');
+const size = 50;
+
+export default function PedimentosConsulta({canCapture,onRunCustomsDiagnostic,startWithReconciliation=false,productsBySku=null}){
   const [view,setView]=useState(startWithReconciliation ? 'Conciliar XLS / CSV' : 'Recepciones');
   const [data,setData]=useState(null), [error,setError]=useState('');
   const [refresh,setRefresh]=useState(0), [page,setPage]=useState(0), [search,setSearch]=useState('');
@@ -50,7 +63,7 @@ export default function PedimentosConsulta({canCapture,onRunCustomsDiagnostic,st
         className={'rounded-full px-4 py-2 text-xs font-bold '+(view===v?'bg-slate-900 text-white':'bg-white border')}>{v}</button>)}
       <span className="ml-auto text-xs font-bold text-emerald-800">Solo consulta</span>
     </div>
-    {view==='Apertura TEST'?<OpeningBalances/>:view==='Conciliar XLS / CSV'?<CustomsReconcileView localOnly={startWithReconciliation} {...diagnostic} loading={busy} canCapture={canCapture} onRunDiagnostic={run} onClearDiagnostic={()=>setDiagnostic(null)}/>:
+    {view==='Apertura TEST'?<OpeningBalances productsBySku={productsBySku}/>:view==='Conciliar XLS / CSV'?<CustomsReconcileView localOnly={startWithReconciliation} {...diagnostic} loading={busy} canCapture={canCapture} onRunDiagnostic={run} onClearDiagnostic={()=>setDiagnostic(null)}/>:
     <div className="rounded-2xl border bg-white/90 p-5 space-y-4">
       <div className="flex items-center justify-between gap-2">
         <h2 className="font-bold">Recepciones por pedimento</h2>
@@ -81,41 +94,364 @@ export default function PedimentosConsulta({canCapture,onRunCustomsDiagnostic,st
   </section>;
 }
 
-function OpeningBalances(){
-  const [query,setQuery]=useState('');
-  const [request,setRequest]=useState({filter:'',pages:[0]});
-  const [result,setResult]=useState(null);
-  const [failed,setFailed]=useState(false);
-  const {pages,filter,rev}=request;
-  useEffect(()=>{
-    let current=true;
-    setResult(null);setFailed(false);
-    async function read(){
-      const args={p_after:pages.at(-1),p_limit:50,p_rev:rev??null};
-      if(filter)args[/^[0-9]{15}$/.test(filter)?'p_number':'p_sku']=filter;
-      const {data,error}=await createClient().rpc('customs_read',args);
-      if(error||!Array.isArray(data?.items))throw Error();
-      if(current)setResult(data);
+export function OpeningBalances({ productsBySku: externalProductsBySku = null }) {
+  const [query, setQuery] = useState('');
+  const [availabilityFilter, setAvailabilityFilter] = useState('ALL'); // 'ALL' | 'AVAILABLE' | 'EXHAUSTED' | 'RESERVED' | 'BILLED'
+  const [unitFilter, setUnitFilter] = useState('ALL');
+  const [sharedOnly, setSharedOnly] = useState(false);
+  const [page, setPage] = useState(1);
+  const [refreshTick, setRefreshTick] = useState(0);
+
+  const [openingData, setOpeningData] = useState(null);
+  const [loading, setLoading] = useState(true);
+  const [exporting, setExporting] = useState(false);
+  const [exportFeedback, setExportFeedback] = useState('');
+  const [loadedProductsBySku, setLoadedProductsBySku] = useState({});
+
+  const effectiveProductsBySku = externalProductsBySku || loadedProductsBySku;
+
+  const loadFullOpening = useCallback(async () => {
+    setLoading(true);
+    setExportFeedback('');
+    const client = createClient();
+
+    // Fetch all pages of the pinned revision using cursor pagination (limit 100 per contract)
+    const res = await fetchAllCustomsOpeningPages(
+      (args) => client.rpc('customs_read', args),
+      { pageSize: CUSTOMS_OPENING_FETCH_PAGE_SIZE }
+    );
+
+    // Optional read-only description map from products catalog (non-blocking)
+    if (!externalProductsBySku) {
+      try {
+        const map={},seen=new Set();
+        let after=null;
+        do{
+          if(seen.has(after))throw Error();
+          seen.add(after);
+          const {data,error}=await client.rpc('billing_catalog',{p_kind:'products',p_filters:{},p_after:after,p_limit:100});
+          if(error||!Array.isArray(data?.items))throw Error();
+          for(const p of data.items)map[String(p.sku).trim().toUpperCase()]={name:p.name};
+          after=data.next_cursor;
+        }while(after);
+        setLoadedProductsBySku(map);
+      } catch {
+        setLoadedProductsBySku({});
+        setExportFeedback('No fue posible cargar las descripciones. Consulta por SKU o pedimento.');
+      }
     }
-    read().catch(()=>{if(current)setFailed(true)});
-    return ()=>{current=false};
-  },[request]);
-  return <div className="rounded-2xl border bg-white p-5 space-y-4 text-sm">
-    <h2 className="font-bold text-lg">Saldos documentales · Apertura TEST</h2>
-    <p>Consulta guardada en el laboratorio. Las unidades se muestran por separado. Para facturar se requiere además el producto con su ficha fiscal.</p>
-    <form className="flex flex-wrap gap-2" onSubmit={e=>{e.preventDefault();setRequest({filter:norm(query),pages:[0]})}}>
-      <input className="border rounded-xl px-3 py-2 w-72" aria-label="SKU o pedimento completo" placeholder="SKU o pedimento completo" value={query} onChange={e=>setQuery(e.target.value)}/>
-      <button className="bg-slate-900 text-white rounded-xl px-4">Buscar</button>
-      <button type="button" className="border rounded-xl px-4" onClick={()=>{setQuery('');setRequest({filter:'',pages:[0]})}}>Ver todos</button>
-    </form>
-    {failed?<p role="alert">No se pudo consultar la apertura. Vuelve a buscar.</p>:!result?<p>Consultando saldos…</p>:<>
-      <p className="font-bold">Revisión {result.rev} · {result.active?'Activa en TEST':'Sin activar'} · Corte {new Date(result.cutoff).toLocaleDateString('es-MX',{timeZone:'America/Monterrey'})}</p>
-      {result.totals.map(t=><div key={t.unit} className="rounded-xl bg-emerald-50 p-3"><strong>{fmt(t.available)} {t.unit} disponibles</strong> · {fmt(t.reserved)} reservadas · {fmt(t.billed)} facturadas · {fmt(t.pools)} partidas</div>)}
-      {!result.items.length?<p>Sin coincidencias.</p>:<div className="overflow-auto"><table className="w-full text-left text-xs">
-        <thead><tr>{['Pedimento','Código','SKU asociados','Inicial','Reserva','Facturado','Disponible'].map(h=><th className="p-2" key={h}>{h}</th>)}</tr></thead>
-        <tbody>{result.items.map(p=><tr key={p.id} className="border-t"><td className="p-2 font-mono whitespace-pre">{parseCustomsNumber(p.number).formatted}</td><td>{p.code}</td><td>{p.skus.join(' / ')}</td><td>{fmt(p.qty)}</td><td>{fmt(p.reserved)}</td><td>{fmt(p.billed)}</td><td className="font-bold">{fmt(p.available)} {p.unit}</td></tr>)}</tbody>
-      </table></div>}
-      <div className="flex gap-4"><button className="disabled:opacity-40" disabled={pages.length===1} onClick={()=>setRequest({filter,rev:result.rev,pages:pages.slice(0,-1)})}>Anterior</button>Página {pages.length}<button className="disabled:opacity-40" disabled={!result.next_cursor} onClick={()=>setRequest({filter,rev:result.rev,pages:[...pages,result.next_cursor]})}>Siguiente</button></div>
-    </>}
-  </div>
+    setOpeningData(res.countMatchesTotals===false?{...res,incomplete:true,error:"El total recibido cambió. Actualiza el corte."}:res);
+    setPage(1);
+    setLoading(false);
+  }, [externalProductsBySku]);
+
+  useEffect(() => {
+    let active = true;
+    (async () => {
+      if (active) await loadFullOpening();
+    })();
+    return () => {
+      active = false;
+    };
+  }, [loadFullOpening, refreshTick]);
+
+  const allItems = useMemo(() => (Array.isArray(openingData?.items) ? openingData.items : []), [openingData]);
+  const unitSummariesAll = useMemo(
+    () => summarizeCustomsOpeningByUnit(allItems, openingData?.totals || null),
+    [allItems, openingData]
+  );
+
+  const filteredItems = useMemo(
+    () =>
+      filterCustomsOpeningPools(allItems, {
+        query,
+        availability: availabilityFilter,
+        unit: unitFilter,
+        sharedOnly,
+        productsBySku: effectiveProductsBySku,
+      }),
+    [allItems, query, availabilityFilter, unitFilter, sharedOnly, effectiveProductsBySku]
+  );
+
+  const totalPages = Math.max(1, Math.ceil(filteredItems.length / CUSTOMS_OPENING_UI_PAGE_SIZE));
+  const safePage = Math.min(page, totalPages);
+  const visibleItems = filteredItems.slice(
+    (safePage - 1) * CUSTOMS_OPENING_UI_PAGE_SIZE,
+    safePage * CUSTOMS_OPENING_UI_PAGE_SIZE
+  );
+
+  const handleExportExcel = () => {
+    if (!openingData) return;
+    setExporting(true);
+    setExportFeedback('');
+    try {
+      const targetItems = filteredItems;
+      const { summaryRows, detailRows } = buildCustomsOpeningExcelSheets(targetItems, {
+        rev: openingData.rev,
+        active: openingData.active,
+        cutoff: openingData.cutoff,
+        incomplete: openingData.incomplete,
+        productsBySku: effectiveProductsBySku,
+      });
+
+      const wb = XLSX.utils.book_new();
+      XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(summaryRows), 'Resumen por Unidad');
+      XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(detailRows), 'Detalle Apertura Documental');
+      XLSX.writeFile(wb, `apertura_documental_rev${openingData.rev || 0}_${todayMX()}.xlsx`);
+      setExportFeedback(
+        openingData.incomplete
+          ? `Excel generado con advertencia INCOMPLETO (${detailRows.length} partidas cargadas).`
+          : `Excel completo exportado (${detailRows.length} partidas · PZA y SET separados).`
+      );
+    } catch (err) {
+      setExportFeedback(`No se pudo exportar Excel: ${err?.message || 'error inesperado'}`);
+    } finally {
+      setExporting(false);
+    }
+  };
+
+  return (
+    <div className="rounded-2xl border bg-white p-5 space-y-4 text-sm">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div>
+          <h2 className="font-bold text-lg text-slate-900">Saldos documentales · Apertura TEST</h2>
+          <p className="text-xs text-slate-600">
+            Consulta paginada sobre <code>customs_read</code>. Las unidades (PZA y SET) se muestran estrictamente por separado. Inventario físico y saldo documental son independientes.
+          </p>
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            disabled={loading}
+            onClick={() => setRefreshTick((n) => n + 1)}
+            className="rounded-xl border border-slate-200 px-3 py-1.5 text-xs font-bold text-slate-700 bg-white hover:bg-slate-50 cursor-pointer disabled:opacity-40"
+          >
+            Actualizar
+          </button>
+          <button
+            type="button"
+            disabled={loading || exporting || !openingData || filteredItems.length === 0}
+            onClick={handleExportExcel}
+            className="rounded-xl bg-slate-900 hover:bg-slate-800 text-white px-3.5 py-1.5 text-xs font-extrabold border-none cursor-pointer disabled:opacity-40"
+          >
+            {exporting ? 'Exportando…' : `Exportar Excel completo (${fmt(filteredItems.length)})`}
+          </button>
+        </div>
+      </div>
+
+      {exportFeedback && (
+        <p className="text-xs font-bold text-emerald-800 bg-emerald-50 border border-emerald-200 rounded-xl px-3 py-2">
+          {exportFeedback}
+        </p>
+      )}
+
+      {loading ? (
+        <p className="text-xs text-slate-500">Consultando todas las páginas de la apertura documental…</p>
+      ) : !openingData ? (
+        <p role="alert" className="text-xs text-rose-700 font-bold">
+          No se pudo consultar la apertura. Vuelve a intentar.
+        </p>
+      ) : (
+        <>
+          {openingData.incomplete && (
+            <div
+              role="alert"
+              className="p-3 rounded-xl bg-rose-50 border border-rose-300 text-rose-900 text-xs font-bold"
+            >
+              Consulta incompleta (no definitiva): {openingData.error || 'Falló la lectura de una página del corte.'}
+            </div>
+          )}
+
+          <div className="flex flex-wrap items-center gap-2 text-xs">
+            <span className="font-black text-slate-900">
+              Revisión {openingData.rev} · {openingData.active ? 'Activa en TEST' : 'Bloqueada'}
+            </span>
+            {openingData.cutoff && (
+              <span className="px-2 py-0.5 rounded-full bg-slate-100 text-slate-700 font-mono">
+                Corte {new Date(openingData.cutoff).toLocaleDateString('es-MX', { timeZone: 'America/Monterrey' })}
+              </span>
+            )}
+            <span className="text-slate-500">
+              ({openingData.pagesLoaded} página(s) leídas · {fmt(allItems.length)} partidas)
+            </span>
+          </div>
+
+          {/* Strictly Separated Per-Unit Indicators (PZA vs SET — NEVER blended!) */}
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+            {unitSummariesAll.map((u) => (
+              <div
+                key={u.unit}
+                className="rounded-xl bg-emerald-50/70 border border-emerald-200 p-3.5 space-y-2 text-xs"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="px-2 py-0.5 rounded-full bg-slate-900 text-white font-mono text-[10px] font-black">
+                    Unidad: {u.unit}
+                  </span>
+                  <span className="text-[11px] font-bold text-slate-600">
+                    {fmt(u.pools)} partidas ({fmt(u.availablePools)} con saldo · {fmt(u.exhaustedPools)} agotadas)
+                  </span>
+                </div>
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 font-mono">
+                  <div className="bg-white rounded-lg p-2 border border-emerald-100">
+                    <span className="block font-sans text-[10px] font-bold text-slate-500">Saldo inicial</span>
+                    <strong className="text-slate-900">{fmt(u.initial)} {u.unit}</strong>
+                  </div>
+                  <div className="bg-white rounded-lg p-2 border border-emerald-100">
+                    <span className="block font-sans text-[10px] font-bold text-amber-700">Reservado</span>
+                    <strong className="text-amber-800">{fmt(u.reserved)} {u.unit}</strong>
+                  </div>
+                  <div className="bg-white rounded-lg p-2 border border-emerald-100">
+                    <span className="block font-sans text-[10px] font-bold text-indigo-700">Facturado</span>
+                    <strong className="text-indigo-800">{fmt(u.billed)} {u.unit}</strong>
+                  </div>
+                  <div className="bg-white rounded-lg p-2 border border-emerald-200">
+                    <span className="block font-sans text-[10px] font-bold text-emerald-700">Disponible</span>
+                    <strong className="text-emerald-900">{fmt(u.available)} {u.unit}</strong>
+                  </div>
+                </div>
+              </div>
+            ))}
+          </div>
+
+          {/* Search & Filter Controls */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2 text-xs">
+            <input
+              type="search"
+              aria-label="Buscar por SKU, descripción, pedimento o familia"
+              placeholder="Buscar SKU, descripción, pedimento o familia..."
+              value={query}
+              onChange={(e) => {
+                setQuery(e.target.value);
+                setPage(1);
+              }}
+              className="lg:col-span-2 border border-slate-200 rounded-xl px-3 py-2 text-xs"
+            />
+            <select
+              aria-label="Filtrar disponibilidad documental"
+              value={availabilityFilter}
+              onChange={(e) => {
+                setAvailabilityFilter(e.target.value);
+                setPage(1);
+              }}
+              className="border border-slate-200 rounded-xl px-2.5 py-2 bg-white font-bold text-xs"
+            >
+              <option value="ALL">Saldo: Todos ({fmt(allItems.length)})</option>
+              <option value="AVAILABLE">Solo disponibles (&gt; 0)</option>
+              <option value="EXHAUSTED">Solo agotados (0)</option>
+              <option value="RESERVED">Con reserva (&gt; 0)</option>
+              <option value="BILLED">Con facturado (&gt; 0)</option>
+            </select>
+            <select
+              aria-label="Filtrar unidad documental"
+              value={unitFilter}
+              onChange={(e) => {
+                setUnitFilter(e.target.value);
+                setPage(1);
+              }}
+              className="border border-slate-200 rounded-xl px-2.5 py-2 bg-white font-bold text-xs"
+            >
+              <option value="ALL">Unidades: Todas (separadas)</option>
+              {unitSummariesAll.map((u) => (
+                <option key={u.unit} value={u.unit}>
+                  Solo {u.unit} ({fmt(u.pools)})
+                </option>
+              ))}
+            </select>
+            <label className="inline-flex items-center gap-2 px-3 py-2 rounded-xl border border-slate-200 bg-slate-50 font-bold text-slate-700 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={sharedOnly}
+                onChange={(e) => {
+                  setSharedOnly(e.target.checked);
+                  setPage(1);
+                }}
+              />
+              <span>Solo familias compartidas</span>
+            </label>
+          </div>
+
+          {!visibleItems.length ? (
+            <p className="text-xs text-slate-500 py-6 text-center">Sin coincidencias para los filtros seleccionados.</p>
+          ) : (
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-xs border-collapse">
+                <thead>
+                  <tr className="border-b border-slate-200 bg-slate-50 text-[10px] font-extrabold uppercase text-slate-500">
+                    {['Pedimento / Aduana', 'Familia / Código', 'SKUs / Descripción', 'Inicial', 'Reservado', 'Facturado', 'Disponible'].map((h) => (
+                      <th className="p-2" key={h}>
+                        {h}
+                      </th>
+                    ))}
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {visibleItems.map((p) => {
+                    const decoded = decodeCustomsPedimento(p.number);
+                    const desc = resolvePoolDescription(p, effectiveProductsBySku);
+                    const skus = Array.isArray(p.skus) ? p.skus : [];
+                    return (
+                      <tr key={p.id} className="hover:bg-slate-50/70">
+                        <td className="p-2 whitespace-nowrap">
+                          <p className="font-mono font-bold whitespace-pre text-slate-900">
+                            {parseCustomsNumber(p.number).formatted}
+                          </p>
+                          {decoded && (
+                            <p className="text-[10px] text-slate-500">
+                              Aduana {decoded.officeCode} · {decoded.officeLabel}
+                            </p>
+                          )}
+                        </td>
+                        <td className="p-2 font-mono font-bold text-slate-800 whitespace-nowrap">
+                          <p>{p.code}</p>
+                          {skus.length > 1 && (
+                            <span className="inline-block px-1.5 py-0.5 rounded bg-purple-50 text-purple-900 border border-purple-200 text-[9px] font-extrabold">
+                              Familia ({skus.length} var.)
+                            </span>
+                          )}
+                        </td>
+                        <td className="p-2">
+                          <p className="font-mono text-[11px] font-bold text-slate-700">{skus.join(' / ') || '—'}</p>
+                          {desc && <p className="text-[10px] text-slate-500">{desc}</p>}
+                        </td>
+                        <td className="p-2 font-mono">{fmt(p.qty)}</td>
+                        <td className="p-2 font-mono text-amber-800">{fmt(p.reserved)}</td>
+                        <td className="p-2 font-mono text-indigo-800">{fmt(p.billed)}</td>
+                        <td className="p-2 font-mono font-black text-slate-900 whitespace-nowrap">
+                          {fmt(p.available)} {p.unit}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          )}
+
+          <div className="flex flex-wrap items-center justify-between gap-2 text-xs pt-2 border-t border-slate-100">
+            <span className="text-slate-600 font-bold">
+              {fmt(filteredItems.length)} partidas filtradas · Página {safePage} de {totalPages}
+            </span>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                className="px-3 py-1 rounded-lg bg-slate-100 font-bold disabled:opacity-40 cursor-pointer border-none"
+                disabled={safePage <= 1}
+                onClick={() => setPage((p) => Math.max(1, p - 1))}
+              >
+                Anterior
+              </button>
+              <button
+                type="button"
+                className="px-3 py-1 rounded-lg bg-slate-900 text-white font-bold disabled:opacity-40 cursor-pointer border-none"
+                disabled={safePage >= totalPages}
+                onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
+              >
+                Siguiente
+              </button>
+            </div>
+          </div>
+        </>
+      )}
+    </div>
+  );
 }

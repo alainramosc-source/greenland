@@ -3,6 +3,11 @@ import SourceRecords,{recordSource} from './SourceRecords';
 import CardSettlement from './CardSettlement';
 import LabCardTicket from './LabCardTicket';
 import GlobalPosTest from './GlobalPosTest';
+import AuditoriaProductosFiscalesView from './AuditoriaProductosFiscalesView';
+import ClientesFiscalesDirectorioPanel from './ClientesFiscalesDirectorioPanel';
+import CfdiCancelacionModal from './CfdiCancelacionModal';
+import ComplementosPpdView from './ComplementosPpdView';
+import {fetchAllCustomsOpeningPages} from '@/lib/customs-opening-view.mjs';
 import React, { useState, useMemo, useEffect, useCallback } from 'react';
 import {
   AlertTriangle,
@@ -159,6 +164,7 @@ export default function FacturacionCfdiTab({
   const billingCenter = useMemo(() => createSyntheticBillingCenterData(), []);
 
   const [subView, setSubView] = useState('nueva'); // 'remisiones' | 'mostrador' | 'pro' | 'nueva' | 'historial' | 'complementos' | 'notas_credito' | 'productos' | 'clientes' | 'series'
+  const [cancelTarget,setCancelTarget]=useState(null);
   const [clients, setClients] = useState(() => seed.clients);
   const [seriesList, setSeriesList] = useState(() => seed.series);
   const [historyRevision,refreshHistory]=useState(0);
@@ -1678,6 +1684,11 @@ export default function FacturacionCfdiTab({
             { id: 'complementos', label: `Complementos PPD (${billingCenter.ppdPendingRep.length})`, icon: Receipt },
             { id: 'notas_credito', label: 'Notas de Crédito', icon: FileMinus2 },
             { id: 'productos', label: 'Productos Fiscales', icon: Package },
+            ...(portalLab && canCapture ? [
+              {id:'audit',label:'Auditoría SAT',icon:Package},
+              {id:'directory',label:'Directorio y XML',icon:Users},
+              {id:'rep_preview',label:'Simular complemento PPD',icon:Receipt},
+            ]:[]),
             { id: 'clientes', label: `Clientes Fiscales (${serverClientsTotal ?? clients.length})`, icon: Users },
             { id: 'series', label: `Series y Folios (${serverSeriesTotal ?? seriesList.length})`, icon: Hash },
           ].filter(t=>!portalLab||!['pro','complementos','notas_credito'].includes(t.id)).map((tab) => {
@@ -2703,6 +2714,7 @@ export default function FacturacionCfdiTab({
                                 >
                                   ZIP
                                 </button>
+                                {portalLab && canCapture && r.uuid && <button type="button" className="border rounded-lg px-2 text-xs" onClick={()=>setCancelTarget(r)}>Simular cancelación</button>}
                               </div>
                             ) : (
                               <span className="text-[10px] text-slate-400">—</span>
@@ -2788,6 +2800,18 @@ export default function FacturacionCfdiTab({
       )}
 
       {/* SUBVIEW 2B: PRODUCTOS FISCALES (FUENTE ÚNICA + IMPORTADOR SAT) */}
+      {portalLab && canCapture && subView==='rep_preview' && <section><p className="p-3 bg-amber-50">Simulación con ejemplos. No registra pagos ni emite complementos.</p><ComplementosPpdView/></section>}
+      {portalLab && canCapture && cancelTarget && <CfdiCancelacionModal key={cancelTarget.uuid} cfdi={cancelTarget} canCapture onClose={()=>setCancelTarget(null)}/>}
+      {portalLab && canCapture && ['audit','directory'].includes(subView) &&
+        <CatalogReview key={subView} kind={subView} load={onLoadBillingCatalog} distributors={activeDistributors}
+          edit={c=>{handleEditClient(c);setSubView('clientes')}}
+          prepare={(proposal,profile_id='')=>{
+            if(!serverClientsMode)return;
+            setEditingClient(null);setClientError(null);
+            setClientForm({id:null,revision:0,profile_id,tax_id:proposal.tax_id||'',legal_name:proposal.legal_name||'',zip:proposal.zip||'',tax_system:proposal.tax_system||'',default_use:proposal.default_use||'',email:''});
+            setClientNotice('Revisa el receptor antes de guardar. El perfil comercial se conserva.');
+            setSubView('clientes');
+          }} />}
       {subView === 'productos' && (
         <FacturacionProductosView
           canCapture={canCapture}
@@ -3529,4 +3553,49 @@ export default function FacturacionCfdiTab({
       )}
     </div>
   );
+}
+
+function CatalogReview({kind,load,distributors,edit,prepare}){
+ const [result,setResult]=useState(null);
+ const [attempt,retry]=useState(0);
+ useEffect(()=>{
+   let current=true;
+   setResult(null);
+   async function readAll(){
+     const audit=kind==='audit', records=new Map(), cursors=new Set();
+     let after=null,total=null;
+     do {
+       if(cursors.has(after))throw Error();
+       cursors.add(after);
+       const res=await load({kind:audit?'products':'clients',filters:{},limit:100,after});
+       if(!current)return;
+       if(!res.ok || !Array.isArray(res.data?.items))throw Error();
+       const {items,total_count,next_cursor}=res.data;
+       if(total===null)total=Number(total_count);
+       if(total!==Number(total_count))throw Error();
+       for(const item of items){
+         if(!item.id||records.has(item.id))throw Error();
+         records.set(item.id,audit?normalizeBillingProductRow(item):normalizeBillingClientRow(item));
+       }
+       after=next_cursor;
+     }while(after);
+     if(records.size!==total)throw Error();
+     let pools=[];
+     if(audit){
+       const {createClient}=await import('@/utils/supabase/client');
+       const db=createClient();
+       const opening=await fetchAllCustomsOpeningPages(args=>db.rpc('customs_read',args));
+       if(!opening.ok||!opening.active||opening.incomplete||!opening.countMatchesTotals)throw Error();
+       pools=opening.items;
+     }
+     if(current)setResult({records:Array.from(records.values()),pools});
+   }
+   readAll().catch(()=>{if(current)setResult({error:true})});
+   return ()=>{current=false};
+ },[kind,attempt,load]);
+ if(!result)return <p>Consultando todas las páginas…</p>;
+ if(result.error)return <p role="alert">No se pudo verificar el catálogo completo. <button onClick={()=>retry(n=>n+1)}>Reintentar</button></p>;
+ return kind==='audit'?<AuditoriaProductosFiscalesView products={result.records} customsPools={result.pools}/>:
+ <ClientesFiscalesDirectorioPanel clients={result.records} distributors={distributors} onEditClient={edit}
+ onLoadXmlProposalToForm={p=>prepare(p)} onSelectDistributorForNewReceptor={d=>prepare({},d.distributor_id)}/>;
 }
