@@ -83,3 +83,15 @@ test('global diagnostic can only preview a stored global, never dispatch it',asy
  expect(global.fetch.mock.calls[0][0]).toBe('https://www.facturapi.io/v2/invoices/preview/pdf');
  expect(rpc.mock.calls.map(c=>c[0])).toEqual(['billing_test_lookup']);
 });
+
+test.each(['preview_global','issue'])('monthly global maps SAT 04 to month without mutating the saved dispatch: %s',async action=>{
+ const saved={...invoice,global:{periodicity:'04',months:'01',year:2027}};
+ rpc.mockResolvedValueOnce({data:{send:action==='issue',invoice:saved}});
+ global.fetch.mockResolvedValueOnce(new Response('',{status:400}));
+ await run({action});
+ expect(global.fetch).toHaveBeenCalledTimes(1);
+ const [url,opts]=global.fetch.mock.calls[0];
+ expect(url).toBe('https://www.facturapi.io/v2/invoices'+(action==='issue'?'':'/preview/pdf'));
+ expect(JSON.parse(opts.body)).toEqual({...saved,global:{periodicity:'month',months:'01',year:2027}});
+ expect(saved.global.periodicity).toBe('04');
+});

@@ -11,12 +11,19 @@ async function explain(response){
    ? body.message.replace(/sk_[a-zA-Z0-9_-]+/g,'[privado]').slice(0,240) : '';
   return 'Facturapi TEST HTTP '+response.status+' '+message;
 }
+// Keep the SAT code in the immutable dispatch. Map only at the provider boundary.
+function providerInvoice(invoice) {
+  if (!invoice?.global) return invoice;
+  const {periodicity} = invoice.global;
+  if (!['04', 'month'].includes(periodicity)) throw Error('Periodicidad mensual requerida');
+  return {...invoice, global: {...invoice.global, periodicity: 'month'}};
+}
 export function provider(key,send=fetch){
   if(!/^sk_test_[a-zA-Z0-9_-]+$/.test(key||'')) throw Error('TEST only');
   const call=(suffix,body)=>send(url+suffix,{
     method:body?'POST':'GET',redirect:'error',cache:'no-store',signal:AbortSignal.timeout(20000),
     headers:{Authorization:'Bearer '+key,...(body?{'Content-Type':'application/json'}:{})},
-    ...(body?{body:JSON.stringify(body)}:{})
+    ...(body?{body:JSON.stringify(providerInvoice(body))}:{})
   });
   return {
     async previewGlobal(invoice){
