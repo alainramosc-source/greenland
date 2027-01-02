@@ -46,11 +46,11 @@ export default function PedimentosConsulta({canCapture,onRunCustomsDiagnostic,st
   }
   return <section className="space-y-4 text-slate-800">
     <div className="flex flex-wrap gap-2 items-center">
-      {['Recepciones','Conciliar XLS / CSV'].map(v=><button key={v} type="button" onClick={()=>setView(v)}
+      {['Recepciones','Conciliar XLS / CSV','Apertura TEST'].map(v=><button key={v} type="button" onClick={()=>setView(v)}
         className={'rounded-full px-4 py-2 text-xs font-bold '+(view===v?'bg-slate-900 text-white':'bg-white border')}>{v}</button>)}
       <span className="ml-auto text-xs font-bold text-emerald-800">Solo consulta</span>
     </div>
-    {view==='Conciliar XLS / CSV'?<CustomsReconcileView localOnly={startWithReconciliation} {...diagnostic} loading={busy} canCapture={canCapture} onRunDiagnostic={run} onClearDiagnostic={()=>setDiagnostic(null)}/>:
+    {view==='Apertura TEST'?<OpeningBalances/>:view==='Conciliar XLS / CSV'?<CustomsReconcileView localOnly={startWithReconciliation} {...diagnostic} loading={busy} canCapture={canCapture} onRunDiagnostic={run} onClearDiagnostic={()=>setDiagnostic(null)}/>:
     <div className="rounded-2xl border bg-white/90 p-5 space-y-4">
       <div className="flex items-center justify-between gap-2">
         <h2 className="font-bold">Recepciones por pedimento</h2>
@@ -79,4 +79,43 @@ export default function PedimentosConsulta({canCapture,onRunCustomsDiagnostic,st
       </>}
     </div>}
   </section>;
+}
+
+function OpeningBalances(){
+  const [query,setQuery]=useState('');
+  const [request,setRequest]=useState({filter:'',pages:[0]});
+  const [result,setResult]=useState(null);
+  const [failed,setFailed]=useState(false);
+  const {pages,filter,rev}=request;
+  useEffect(()=>{
+    let current=true;
+    setResult(null);setFailed(false);
+    async function read(){
+      const args={p_after:pages.at(-1),p_limit:50,p_rev:rev??null};
+      if(filter)args[/^[0-9]{15}$/.test(filter)?'p_number':'p_sku']=filter;
+      const {data,error}=await createClient().rpc('customs_read',args);
+      if(error||!Array.isArray(data?.items))throw Error();
+      if(current)setResult(data);
+    }
+    read().catch(()=>{if(current)setFailed(true)});
+    return ()=>{current=false};
+  },[request]);
+  return <div className="rounded-2xl border bg-white p-5 space-y-4 text-sm">
+    <h2 className="font-bold text-lg">Saldos documentales · Apertura TEST</h2>
+    <p>Consulta guardada en el laboratorio. Las unidades se muestran por separado. Para facturar se requiere además el producto con su ficha fiscal.</p>
+    <form className="flex flex-wrap gap-2" onSubmit={e=>{e.preventDefault();setRequest({filter:norm(query),pages:[0]})}}>
+      <input className="border rounded-xl px-3 py-2 w-72" aria-label="SKU o pedimento completo" placeholder="SKU o pedimento completo" value={query} onChange={e=>setQuery(e.target.value)}/>
+      <button className="bg-slate-900 text-white rounded-xl px-4">Buscar</button>
+      <button type="button" className="border rounded-xl px-4" onClick={()=>{setQuery('');setRequest({filter:'',pages:[0]})}}>Ver todos</button>
+    </form>
+    {failed?<p role="alert">No se pudo consultar la apertura. Vuelve a buscar.</p>:!result?<p>Consultando saldos…</p>:<>
+      <p className="font-bold">Revisión {result.rev} · {result.active?'Activa en TEST':'Sin activar'} · Corte {new Date(result.cutoff).toLocaleDateString('es-MX',{timeZone:'America/Monterrey'})}</p>
+      {result.totals.map(t=><div key={t.unit} className="rounded-xl bg-emerald-50 p-3"><strong>{fmt(t.available)} {t.unit} disponibles</strong> · {fmt(t.reserved)} reservadas · {fmt(t.billed)} facturadas · {fmt(t.pools)} partidas</div>)}
+      {!result.items.length?<p>Sin coincidencias.</p>:<div className="overflow-auto"><table className="w-full text-left text-xs">
+        <thead><tr>{['Pedimento','Código','SKU asociados','Inicial','Reserva','Facturado','Disponible'].map(h=><th className="p-2" key={h}>{h}</th>)}</tr></thead>
+        <tbody>{result.items.map(p=><tr key={p.id} className="border-t"><td className="p-2 font-mono whitespace-pre">{parseCustomsNumber(p.number).formatted}</td><td>{p.code}</td><td>{p.skus.join(' / ')}</td><td>{fmt(p.qty)}</td><td>{fmt(p.reserved)}</td><td>{fmt(p.billed)}</td><td className="font-bold">{fmt(p.available)} {p.unit}</td></tr>)}</tbody>
+      </table></div>}
+      <div className="flex gap-4"><button className="disabled:opacity-40" disabled={pages.length===1} onClick={()=>setRequest({filter,rev:result.rev,pages:pages.slice(0,-1)})}>Anterior</button>Página {pages.length}<button className="disabled:opacity-40" disabled={!result.next_cursor} onClick={()=>setRequest({filter,rev:result.rev,pages:[...pages,result.next_cursor]})}>Siguiente</button></div>
+    </>}
+  </div>
 }

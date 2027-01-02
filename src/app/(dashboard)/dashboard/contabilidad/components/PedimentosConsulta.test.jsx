@@ -15,3 +15,15 @@ test('consulta paginada, busca también fuera de la página y no ofrece escritur
  expect(screen.queryByText(/activar|guardar/i)).toBeNull();
  expect(rpc.mock.calls.every(([name])=>name==='customs_inquiry_page')).toBe(true);
 });
+
+test('apertura TEST consulta saldo sin mezclar unidades y conserva revisión entre páginas',async()=>{
+ const rpc=jest.fn().mockResolvedValue({data:{rev:7,active:true,cutoff:'2027-01-01T05:59:59Z',items:[],totals:['SET','PZA'].map(unit=>({unit,available:12,reserved:0,billed:0,pools:1})),next_cursor:50}});
+ createClient.mockReturnValue({rpc});
+ render(<PedimentosConsulta canCapture startWithReconciliation/>);
+ fireEvent.click(screen.getByText('Apertura TEST'));
+ await screen.findByText('12 PZA disponibles');
+ expect(screen.getByText('12 SET disponibles')).toBeTruthy();
+ fireEvent.click(screen.getByText('Siguiente'));
+ expect(rpc).toHaveBeenLastCalledWith('customs_read',{p_limit:50,p_after:50,p_rev:7});
+ await screen.findByText('12 SET disponibles');
+});
