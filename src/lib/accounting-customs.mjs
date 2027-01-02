@@ -679,6 +679,7 @@ const CLARIFICATION_REASONS = new Set([
   'split_required',
   'already_in_erp',
   'unit_mismatch',
+  'unit_unverified',
   'purchase_mismatch',
   'code_missing',
   'usage_unknown',
@@ -712,6 +713,8 @@ export function classifyCustomsOpeningPool(pool = {}) {
     rawObs.includes('cotejar aduana') ||
     rawObs.includes('verificar con originales') ||
     rawObs.includes('verificar producto') ||
+    rawObs.includes('unidad portal por confirmar') ||
+    rawObs.includes('unidad por confirmar') ||
     rawObs.includes('pendiente') ||
     rawClass.includes('por vincular') ||
     rawClass.includes('aclaracion');
@@ -939,6 +942,7 @@ export function parseCustomsReconciliationCsv(csvText, { fileName = 'conciliacio
         reason: 'office_mismatch',
       });
     }
+    if (obsNorm.includes('unidad portal por confirmar') || obsNorm.includes('unidad por confirmar')) reasons.push('unit_unverified');
     if (isWithoutReceipt) reasons.push('erp_only');
     if (isAdditional) reasons.push('verify_other_movements');
     if (obsNorm.includes('verificar con originales')) reasons.push('split_required');

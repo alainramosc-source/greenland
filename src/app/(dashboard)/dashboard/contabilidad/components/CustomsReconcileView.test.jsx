@@ -202,3 +202,15 @@ describe('CustomsReconcileView (Phase 2 diagnostic UI)', () => {
     expect(screen.queryByText('Op100')).toBeNull();
   });
 });
+
+test('al abrir el CSV se retira el error del XLS y se marca la unidad pendiente',async()=>{
+ const clear=jest.fn();
+ render(<CustomsReconcileView canCapture localOnly onClearDiagnostic={clear} error={{status:404,message:'Fallo anterior'}}/>);
+ expect(screen.getByText(/Fallo anterior/)).toBeTruthy();
+ const csv='Pedimento,Código origen,Unidad,Clasificación,Compra ERP,Recibido portal,Disponible ERP,Por verificar fuera ERP,SKU recepción,Operación,Observación,Estado\n26 16 0001 6000006,ITEM-UNI,PZA,Compra cotejada,200,200,180,,ITEM-UNI,Op-S5,Unidad portal por confirmar,Sin activar';
+ const file={name:'prueba.csv',text:async()=>csv};
+ fireEvent.change(screen.getByLabelText('Seleccionar archivo CSV de cotejo documental'),{target:{files:[file]}});
+ await screen.findByText('prueba.csv');
+ expect(clear).toHaveBeenCalled();
+ expect(screen.queryByText(/Fallo anterior/)).toBeNull();
+});

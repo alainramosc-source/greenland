@@ -180,6 +180,8 @@ export default function CustomsReconcileView({
       setLocalFileError('Tu usuario no cuenta con permiso de captura para ejecutar prevalidaciones.');
       return;
     }
+    setCsvPreviewDiagnostic(null);
+    setCsvPreviewFileName('');
     const check = validateCustomsDiagnosticFile(file);
     if (!check.valid) {
       setLocalFileError(check.error);
@@ -258,6 +260,8 @@ export default function CustomsReconcileView({
         setLocalFileError(parsed.error);
         return;
       }
+      setSelectedFile(null);
+      onClearDiagnostic?.();
       setCsvPreviewDiagnostic(parsed.diagnostic);
       setCsvPreviewFileName(file.name);
       setOpeningCategoryFilter('ALL');
@@ -268,7 +272,7 @@ export default function CustomsReconcileView({
     }
   };
 
-  const displayError = localFileError || error?.message || null;
+  const displayError = localFileError || (csvPreviewDiagnostic ? null : error?.message) || null;
   const displayErrorStatus = !localFileError && error?.status ? error.status : null;
 
   const formatUnitQtySummary = (qtyByUnit = {}) => {
