@@ -8,19 +8,19 @@ import CustomsReconcileView from './CustomsReconcileView';
 const fmt=n=>Number(n).toLocaleString('es-MX');
 const norm=s=>String(s??'').toUpperCase().replace(/\s/g,'');
 const size=50;
-export default function PedimentosConsulta({canCapture,onRunCustomsDiagnostic}){
-  const [view,setView]=useState('Recepciones');
+export default function PedimentosConsulta({canCapture,onRunCustomsDiagnostic,startWithReconciliation=false}){
+  const [view,setView]=useState(startWithReconciliation ? 'Conciliar XLS / CSV' : 'Recepciones');
   const [data,setData]=useState(null), [error,setError]=useState('');
   const [refresh,setRefresh]=useState(0), [page,setPage]=useState(0), [search,setSearch]=useState('');
   const [diagnostic,setDiagnostic]=useState(null), [busy,setBusy]=useState(false);
   useEffect(()=>{
-    if(!canCapture)return;
+    if(!canCapture || view!=='Recepciones')return;
     let current=true;
     setData(null);setError('');setPage(0);
     fetchInquiry(createClient()).then(result=>{if(current)setData(result)})
       .catch(()=>{if(current)setError('No se pudo recuperar el corte completo. Vuelve a consultar.')});
     return ()=>{current=false};
-  },[refresh,canCapture]);
+  },[refresh,canCapture,view]);
   const rows=useMemo(()=> (data?.items||[]).flatMap(r=>{
     const parts=inquiryParts(r);
     return (parts.length?parts:[{number:null,qty:r.qty}]).map(p=>({

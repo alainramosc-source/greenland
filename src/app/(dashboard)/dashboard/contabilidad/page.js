@@ -234,7 +234,7 @@ export default function ContabilidadPage() {
       )}
 
       {/* Onboarding callout if company or periods not yet configured */}
-      {(!hasOrganization || !hasOpenPeriods) && activeTab !== 'cfdi' && activeTab !== 'catalogo' && (
+      {(!hasOrganization || !hasOpenPeriods) && activeTab !== 'cfdi' && activeTab !== 'pedimentos' && activeTab !== 'catalogo' && (
         <div className="p-4 rounded-2xl bg-blue-50/80 border border-blue-200 flex items-center justify-between flex-wrap gap-3 text-xs text-blue-950">
           <div>
             <p className="font-extrabold">
@@ -270,12 +270,13 @@ export default function ContabilidadPage() {
         {TABS.map((t) => {
           const Icon = t.icon;
           const active = activeTab === t.id;
+          const enabled = t.id === 'cfdi' || (t.id === 'pedimentos' && access.capture);
           return (
             <button
-              key={t.id} disabled={t.id!=='cfdi'} title={t.id==='cfdi'?'Facturación':'Fuera del ensayo'}
+              key={t.id} disabled={!enabled} aria-pressed={active} title={enabled ? t.label : 'Fuera del ensayo'}
               type="button"
               onClick={() => setActiveTab(t.id)}
-              className={`flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-extrabold whitespace-nowrap transition-all cursor-pointer border-none ${
+              className={`flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-extrabold whitespace-nowrap transition-all cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed border-none ${
                 active
                   ? 'bg-slate-900 text-white shadow-sm'
                   : 'bg-transparent text-slate-600 hover:bg-slate-100 hover:text-slate-900'
@@ -377,9 +378,9 @@ export default function ContabilidadPage() {
             />
           )}
           {activeTab === 'pedimentos' && (
-            <PedimentosConsulta canCapture={access.capture} onRunCustomsDiagnostic={runCustomsDiagnostic} />
+            <PedimentosConsulta startWithReconciliation canCapture={access.capture} onRunCustomsDiagnostic={runCustomsDiagnostic} />
           )}
-          {activeTab === 'cfdi' && (
+          <div hidden={activeTab !== 'cfdi'}>
             <FacturacionCfdiTab portalLab
               key={access.user_id}
               actorId={access.user_id}
@@ -400,7 +401,7 @@ export default function ContabilidadPage() {
               onIssueTestCfdi={issueTestCfdi}
               onDownloadTestCfdiFile={downloadTestCfdiFile}
             />
-          )}
+          </div>
           {activeTab === 'bsl' && (
             <BslTab
               bslSummary={bslSummary}
