@@ -2715,6 +2715,7 @@ export default function FacturacionCfdiTab({
                                   ZIP
                                 </button>
                                 {portalLab && canCapture && r.uuid && <button type="button" className="border rounded-lg px-2 text-xs" onClick={()=>setCancelTarget(r)}>Simular cancelación</button>}
+                                {portalLab && canCapture && r.uuid && <TestFollowup row={r} refresh={refreshHistory}/>}
                               </div>
                             ) : (
                               <span className="text-[10px] text-slate-400">—</span>
@@ -3598,4 +3599,39 @@ function CatalogReview({kind,load,distributors,edit,prepare}){
  return kind==='audit'?<AuditoriaProductosFiscalesView products={result.records} customsPools={result.pools}/>:
  <ClientesFiscalesDirectorioPanel clients={result.records} distributors={distributors} onEditClient={edit}
  onLoadXmlProposalToForm={p=>prepare(p)} onSelectDistributorForNewReceptor={d=>prepare({},d.distributor_id)}/>;
+}
+
+function TestFollowup({row,refresh}){
+  const [busy,setBusy]=useState(false);
+  const [amount,setAmount]=useState('');
+  const [message,setMessage]=useState('');
+  const [reason,setReason]=useState('');
+  async function run(action){
+    if(busy)return;
+    if(action==='cancel_test'&&!window.confirm('¿Cancelar en Facturapi TEST '+row.series+'-'+row.folio+' con motivo '+reason+'? Los saldos seguirán bloqueados.'))return;
+    setBusy(true);setMessage('');
+    try{
+      const res=await fetch('/api/contabilidad/facturapi/test/emision',{method:'POST',headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({action,request_id:row.request_id,amount,motive:reason,confirm_uuid:action==='cancel_test'?row.uuid:undefined})});
+      if(res.status!==200)throw Error();
+      const x=await res.json();
+      setMessage(action==='rep_balance'?'Parcialidad '+x.installment+' · Anterior $'+x.before.toFixed(2)+' · Restante $'+x.after.toFixed(2)+' MXN · Sin emitir':({
+        pending:'Pendiente de aceptación',rejected:'Rechazada',expired:'Vencida',canceled:'Cancelado en TEST',unknown:'Sin cancelación confirmada'
+      })[x.state]);
+    }catch{setMessage(action==='rep_balance'?'Verifica importe y saldo PPD.':'Sin confirmación. Consulta el estado antes de continuar.');}
+    finally{setBusy(false);refresh(v=>v+1);}
+  }
+  if(row.status==='canceled')return <small>Cancelado TEST · Saldos retenidos</small>;
+  return <details className="text-xs text-left whitespace-normal p-2"><summary>Seguimiento TEST</summary>
+    {row.payment_method==='PPD'&&<div><input aria-label="Abono MXN" placeholder="Abono MXN" disabled={busy} value={amount} onChange={e=>{setAmount(e.target.value);setMessage('')}}/>
+      <button disabled={busy||!amount} onClick={()=>run('rep_balance')}>Consultar parcialidad sin emitir</button></div>}
+    {row.payment_method==='PUE'&&!row.is_global&&!row.cancel_state&&<div>
+      <select aria-label="Motivo TEST" value={reason} disabled={busy} onChange={e=>setReason(e.target.value)}>
+        <option value="">Selecciona motivo</option><option value="02">02 · Error sin relación</option><option value="03">03 · Operación no realizada</option>
+      </select>
+      <button className="text-red-700" disabled={!reason||busy} onClick={()=>run('cancel_test')}>Cancelar en TEST</button>
+    </div>}
+    <button disabled={busy} onClick={()=>run('cancel_status')}>Consultar cancelación</button>
+    <p role="status">{busy?'Consultando…':message||({pending:'En espera',unknown:'Por confirmar',expired:'Vencida',rejected:'Rechazada'})[row.cancel_state]}</p>
+  </details>
 }
