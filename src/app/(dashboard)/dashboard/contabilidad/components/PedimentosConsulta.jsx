@@ -34,9 +34,14 @@ export default function PedimentosConsulta({canCapture,onRunCustomsDiagnostic,st
   async function run(file,opts){
     setBusy(true);setDiagnostic(null);
     try{
+      if(startWithReconciliation){
+        const {previewLocalXls}=await import('@/lib/customs-local-preview.mjs');
+        setDiagnostic({diagnostic:await previewLocalXls(file),fileName:file.name});
+        return;
+      }
       const res=await onRunCustomsDiagnostic(file,opts);
       setDiagnostic(res.ok?{diagnostic:res.data,fileName:file.name}:{error:{status:res.status,message:res.error}});
-    } catch {setDiagnostic({error:{status:0,message:'No se pudo consultar el reporte.'}})}
+    } catch {setDiagnostic({error:{status:0,message:'Revisa que sea el XLS binario de Pedimentos de CONTPAQi, con una sola hoja y saldos válidos.'}})}
     finally{setBusy(false)}
   }
   return <section className="space-y-4 text-slate-800">
@@ -45,7 +50,7 @@ export default function PedimentosConsulta({canCapture,onRunCustomsDiagnostic,st
         className={'rounded-full px-4 py-2 text-xs font-bold '+(view===v?'bg-slate-900 text-white':'bg-white border')}>{v}</button>)}
       <span className="ml-auto text-xs font-bold text-emerald-800">Solo consulta</span>
     </div>
-    {view==='Conciliar XLS / CSV'?<CustomsReconcileView {...diagnostic} loading={busy} canCapture={canCapture} onRunDiagnostic={run} onClearDiagnostic={()=>setDiagnostic(null)}/>:
+    {view==='Conciliar XLS / CSV'?<CustomsReconcileView localOnly={startWithReconciliation} {...diagnostic} loading={busy} canCapture={canCapture} onRunDiagnostic={run} onClearDiagnostic={()=>setDiagnostic(null)}/>:
     <div className="rounded-2xl border bg-white/90 p-5 space-y-4">
       <div className="flex items-center justify-between gap-2">
         <h2 className="font-bold">Recepciones por pedimento</h2>

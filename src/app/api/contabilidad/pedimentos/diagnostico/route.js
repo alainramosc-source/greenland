@@ -6,13 +6,7 @@ import { receiptPreview } from '@/lib/customs-server-preview.mjs';
 
 export const runtime = 'nodejs';
 const limit = 4 * 1024 * 1024;
-const offices = new Map([
-  ['MANZANILLO, MANZANILLO, COLIMA.', '16'],
-  ['LAZARO CARDENAS, LAZARO CARDENAS, MICHOACAN.', '51'],
-  ['ALTAMIRA, ALTAMIRA, TAMAULIPAS.', '81'],
-  ['MAZATLAN, MAZATLAN, SINALOA.', '18'],
-  ['PROGRESO, PROGRESO, YUCATAN.', '28'],
-]);
+import {offices} from '@/lib/customs-offices.mjs';
 const normalize = value => typeof value === 'string' ? value.trim().replace(/\s+/g,' ').toUpperCase() : '';
 const headers = {'Cache-Control':'private, no-store','Content-Type':'application/json'};
 const fail = (status,error) => Response.json({error},{status,headers});

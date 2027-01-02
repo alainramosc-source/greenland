@@ -1,5 +1,5 @@
 // Server-side proposal only. Balances in the ERP already include historical movements.
-import {customsNumber} from './customs-opening.mjs';
+import {customsNumber} from './customs-report.mjs';
 
 function token(value){
   if(typeof value!=='string'||!value.trim()) throw Error('Falta identificador');

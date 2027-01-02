@@ -40,6 +40,7 @@ const fmtInt = (val) => {
 
 export default function CustomsReconcileView({
   diagnostic = null,
+  localOnly = false,
   isSynthetic = false,
   fileName = '',
   canCapture = false,
@@ -285,10 +286,10 @@ export default function CustomsReconcileView({
             <FileSpreadsheet className="w-4 h-4 text-slate-700" />
             <div>
               <h3 className="text-xs font-extrabold uppercase tracking-wider text-slate-700">
-                Prevalidación XLS y Cruce Exacto Opcional al Corte (Solo lectura · Sin guardado)
+                {localOnly ? 'Revisión local de pedimentos · Solo lectura' : 'Prevalidación XLS y Cruce Exacto Opcional al Corte (Solo lectura · Sin guardado)'}
               </h3>
               <p className="text-[11px] text-slate-500">
-                Envía únicamente el archivo binario <code>.xls</code> sin formato (hoja única <code>Pedimentos</code>, máx. 4 MiB). El servidor valida razón social, estructura y aduanas sin modificar saldos ni enviar datos a <code>customs_save</code>.
+                {localOnly ? 'El XLS se lee en este navegador. Verifica la razón social del archivo. No se compara con la empresa TEST ni se guardan saldos. Máximo 4 MiB.' : <>Envía únicamente el archivo binario <code>.xls</code> sin formato (hoja única <code>Pedimentos</code>, máx. 4 MiB). El servidor valida razón social, estructura y aduanas sin modificar saldos ni enviar datos a <code>customs_save</code>.</>}
               </p>
             </div>
           </div>
@@ -329,7 +330,7 @@ export default function CustomsReconcileView({
                   : 'Se requiere permiso de captura (Dirección o Contabilidad) para cargar el reporte XLS'}
               </p>
               <p className="text-[11px] text-slate-500">
-                No se envían decisiones, evidencias, saldos ni recepciones desde el navegador. Ante límite excedido (413) o cambio entre páginas (409) se rechaza completo sin resultados parciales.
+                El archivo debe contener una sola hoja llamada Pedimentos.
               </p>
               {selectedFile && (
                 <p className="text-[11px] text-slate-700 pt-0.5">
@@ -371,14 +372,14 @@ export default function CustomsReconcileView({
           {/* Second action: Optional Exact Cross-Check with Server Receptions by Operator-Selected Cutoff Date */}
           <div className="pt-3 border-t border-slate-200/80 flex flex-wrap items-end justify-between gap-3">
             <div className="space-y-1 flex-1 min-w-[220px]">
-              <label
+              {!localOnly && <label
                 htmlFor="customs-cutoff-day"
                 className="block text-[10px] font-extrabold uppercase tracking-wider text-slate-600"
               >
                 Fecha de corte elegida por operador (no certificada por el XLS)
-              </label>
+              </label>}
               <div className="flex flex-wrap items-center gap-2">
-                <div className="relative">
+                {!localOnly && <><div className="relative">
                   <Calendar className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
                   <input
                     id="customs-cutoff-day"
@@ -401,7 +402,7 @@ export default function CustomsReconcileView({
                 >
                   <GitCompare className="w-3.5 h-3.5" />
                   <span>Cruzar con recepciones al corte</span>
-                </button>
+                </button></>}
                 <input
                   ref={csvInputRef}
                   type="file"
@@ -420,7 +421,7 @@ export default function CustomsReconcileView({
                 </button>
               </div>
               <p className="text-[10px] text-slate-500">
-                Consulta recepciones completadas con <code>reception_date &lt;= fecha</code> en servidor (<code>?cutoff=AAAA-MM-DD</code>) o carga localmente un CSV de cotejo/revisión para inspeccionar clasificaciones sin activar saldos.
+                {localOnly ? 'Para revisar el cruce con recepciones utiliza el CSV de cotejo.' : <>Consulta recepciones completadas con <code>reception_date &lt;= fecha</code> en servidor (<code>?cutoff=AAAA-MM-DD</code>) o carga localmente un CSV de cotejo/revisión para inspeccionar clasificaciones sin activar saldos.</>}
               </p>
             </div>
           </div>
@@ -480,7 +481,7 @@ export default function CustomsReconcileView({
           <GitCompare className="w-7 h-7 text-slate-400 mx-auto" />
           <p className="font-black text-slate-800">Sin diagnóstico de conciliación cargado todavía</p>
           <p className="max-w-lg mx-auto text-slate-500">
-            Carga el archivo binario <code>.xls</code> de CONTPAQi arriba para ejecutar la prevalidación (<code>Solo CONTPAQi · falta cruzar recepciones</code>), elige una fecha de corte para el cruce exacto o revisa localmente un CSV de cotejo documental.
+            {localOnly ? 'Selecciona el XLS de CONTPAQi o el CSV de cotejo.' : <>Carga el archivo binario <code>.xls</code> de CONTPAQi arriba para ejecutar la prevalidación (<code>Solo CONTPAQi · falta cruzar recepciones</code>), elige una fecha de corte para el cruce exacto o revisa localmente un CSV de cotejo documental.</>}
           </p>
         </div>
       ) : (
@@ -541,6 +542,7 @@ export default function CustomsReconcileView({
                     </span>
                   </div>
                   <p className="text-[11px] text-sky-900 leading-relaxed">
+                    {localOnly && <strong className="block">Empresa del XLS · {activeDiagnostic.companyLabel}</strong>}
                     Esta prevalidación refleja exclusivamente el archivo ERP. Las recepciones del portal, las equivalencias por familia y el cotejo documental aún no se han cruzado en servidor. Las cifras mostradas son <strong>propuestas bloqueadas</strong>, no saldos disponibles para facturar.
                   </p>
                 </div>
