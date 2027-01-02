@@ -26,3 +26,11 @@ test('monthly POS uses a server snapshot, requires confirmation and only checks 
  expect(issue.mock.calls.map(([b])=>b.action)).toEqual(['issue','status']);
  expect(issue.mock.calls[0][0].request_id).toBe(issue.mock.calls[1][0].request_id);
 });
+test('mixed forms use the deciding ticket from the entire period even off page',async()=>{
+ mockRpc.mockResolvedValueOnce({data:{items:[],count:3,total:406,form:'28',snapshot:'mix',excluded:0,blocked:0,deciding_ticket:'T3',breakdown:[{form:'01',amount:232,tickets:2},{form:'28',amount:174,tickets:1}]}});
+ render(<GlobalPosTest scope="mixed" series={{id:'s'}}/>);
+ fireEvent.click(screen.getByText('Revisar mes'));
+ expect(await screen.findByText(/T3 · 28/)).toBeTruthy();
+ expect(screen.getByText(/2 tickets/)).toBeTruthy();
+ expect(screen.getByText(/Reservar todos/).disabled).toBe(false);
+});

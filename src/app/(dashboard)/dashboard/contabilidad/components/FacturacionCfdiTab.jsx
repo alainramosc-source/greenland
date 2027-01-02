@@ -1061,7 +1061,7 @@ export default function FacturacionCfdiTab({
     const ticketPayment = !asGlobal && hydrated.length === 1 && !hydrated[0].synthetic;
     if (ticketPayment) {
       setPaymentMethod('PUE');
-      setPaymentForm(['01','03'].includes(hydrated[0].pos_form) ? hydrated[0].pos_form : '');
+      setPaymentForm(['01','03','04','28'].includes(hydrated[0].pos_form) ? hydrated[0].pos_form : '');
     }
     const pseudoRemisiones = hydrated.map((t) => ({
       synthetic: t.synthetic,

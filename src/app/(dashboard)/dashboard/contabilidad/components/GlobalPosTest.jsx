@@ -3,7 +3,7 @@ import React, {useEffect,useState,useRef} from 'react';
 import {deriveGlobalPeriodFromTickets} from '@/lib/accounting-cfdi.mjs';
 
 const money=n=>Number(n).toLocaleString('es-MX',{style:'currency',currency:'MXN'});
-const forms={'01':'01 · Efectivo','03':'03 · Transferencia'};
+const forms={'01':'01 · Efectivo','03':'03 · Transferencia','04':'04 · Tarjeta de crédito','28':'28 · Tarjeta de débito'};
 const reasons={eligible:'Incluido',invoiced:'Ya facturado',reserved:'Reservado',historical:'Histórico',partial:'Parcial'};
 const btn='rounded-xl bg-slate-900 px-4 py-2 text-white font-bold disabled:opacity-40';
 async function call(args){
@@ -52,14 +52,20 @@ export default function GlobalPosTest({scope,series,issue,download,onDone}){
  })}
  return <section className="bg-white border rounded-2xl p-5 space-y-4 text-sm">
   <h2 className="font-black text-lg">Factura global mensual · Mostrador TEST</h2>
-  <p>Solo tickets nacionales pendientes con IVA 16% y una forma de pago común. Se incluyen todas las páginas del mes en horario de Monterrey.</p>
+  <p>Solo tickets nacionales pendientes con IVA 16% y pago identificado. Se incluyen todas las páginas del mes en horario de Monterrey.</p>
   <div className="flex flex-wrap gap-3 items-center">
    <input aria-label="Mes de cierre" className="border rounded-xl p-2" type="month" value={month} disabled={busy||!!job} onChange={e=>{setMonth(e.target.value);setReview(null);setError('')}}/>
    {!job&&<button className={btn} disabled={!ready||busy||!month} onClick={()=>refresh([null])}>Revisar mes</button>}
    <b>PÚBLICO EN GENERAL · XAXX010101000 · 616 · S01 · PUE</b>
   </div>
   {review&&!job&&<>
-   <div className="bg-sky-50 rounded-xl p-4">Incluidos {review.count} · Excluidos {review.excluded} · En revisión {review.blocked} · <b>{money(review.total)} MXN</b> · {forms[review.form]||'Sin forma de pago común'} · Serie {series?.series} · CP {series?.expedition_zip}</div>
+   <div className="bg-sky-50 rounded-xl p-4">Incluidos {review.count} · Excluidos {review.excluded} · En revisión {review.blocked} · <b>{money(review.total)} MXN</b> · {forms[review.form]||'Sin pago seleccionado'} · Serie {series?.series} · CP {series?.expedition_zip}</div>
+   {review.deciding_ticket&&<div className="space-y-3">
+    <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-4">{review.breakdown.map(g=><div className="border rounded-xl p-3" key={g.form}>
+     <b>{forms[g.form]}</b><p>{g.tickets} {g.tickets===1?'ticket':'tickets'} · {money(g.amount)}</p>
+    </div>)}</div>
+    <p>Forma de pago del CFDI según el ticket de mayor importe · <b>{review.deciding_ticket} · {forms[review.form]}</b>. En empate se usa el primer folio en orden alfabético.</p>
+   </div>}
    <table className="w-full text-left"><thead><tr><th>Ticket</th><th>Pago</th><th>Importe</th><th>Estado</th></tr></thead>
     <tbody>{review.items.map(t=><tr key={t.id} className="border-t"><td className="py-2">{t.ticket}</td><td>{forms[t.form]||'Revisar'}</td><td>{money(t.gross)}</td><td>{reasons[t.reason]||t.reason}</td></tr>)}</tbody></table>
    <div className="flex gap-3">
